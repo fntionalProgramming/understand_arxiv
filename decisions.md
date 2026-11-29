@@ -13,6 +13,7 @@ what else was considered, why, and how to undo it.
   `h6` and paragraph titles an `h4`/`h5`, so the abstract would be indented four steps.
 - **Checked:** against the arXiv sidebar saved in each fixture: same entries, order and depth.
   The one difference is that DDPM's sidebar drops an unnumbered appendix.
+- **Undo:** remove `crates/document/src/toc.rs` and its export in `lib.rs`.
 
 ### TOC2. A panel left of the paper that hides and shows as a whole
 - **Chosen:**
@@ -22,8 +23,15 @@ what else was considered, why, and how to undo it.
   - ⌘\\ or the Hide / Show contents button toggles it. It starts open, and the choice is kept from
     paper to paper.
 - **Considered:** folding each section separately. Skipped as more than needed.
-- **Known limit:** in a long paper, the marked entry can scroll out of the panel; the panel
-  doesn't follow it.
+- **Known limits:**
+  - In a long paper, the marked entry can scroll out of the panel; the panel doesn't follow it.
+  - Figures and display formulas are a fixed 680 px wide. With the panel open they are clipped
+    in windows narrower than about 964 px (before, about 744 px). The default 980 px window fits.
+    Hide the panel in a narrow window.
+  - If the last section is shorter than the window, clicking it can't bring its heading to the
+    top, so the section before it stays marked.
+  - Entries can't be reached with the keyboard yet (only the panel toggle), like the rest of the
+    app's accessibility gap.
 - **Undo:** remove `crates/app/src/contents.rs` and its calls.
 
 ## 2026-11-29: round 2 (input, figures, cache, web shell)
