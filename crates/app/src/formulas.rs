@@ -19,10 +19,14 @@ pub async fn render(store: &Store, latex: &str, style: &Style) -> Option<Rendere
     Some(rendered)
 }
 
+/// Bump when the renderer's output changes, so pictures cached by an older version are redrawn.
+const RENDER_VERSION: &[u8] = b"2";
+
 /// FNV-1a: stable across builds and platforms (std's hasher isn't), so cache keys stay valid.
 fn cache_key(latex: &str, style: &Style) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let parts = [
+        RENDER_VERSION,
         latex.as_bytes(),
         &[u8::from(style.display)],
         &style.size.to_bits().to_le_bytes(),
@@ -66,7 +70,7 @@ mod tests {
     #[test]
     fn keys_are_stable_and_depend_on_the_look() {
         // A fixed value (computed independently): a change here would orphan every cached formula.
-        assert_eq!(cache_key("x", &STYLE), "math/2aceb3e8f7d09ce4.svg");
+        assert_eq!(cache_key("x", &STYLE), "math/762758851a026bf4.svg");
         assert_ne!(cache_key("x", &STYLE), cache_key("y", &STYLE));
         let dark = Style {
             color: 0xf2f2f7,
