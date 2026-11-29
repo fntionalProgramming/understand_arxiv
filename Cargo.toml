@@ -17,3 +17,4 @@ tokio = { version = "1", features = ["sync", "time"] }
 quick-xml = { version = "0.38", features = ["serialize"] }
 serde = { version = "1", features = ["derive"] }
 scraper = "0.24"
+serde_json = "1"

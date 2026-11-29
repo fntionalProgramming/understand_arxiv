@@ -1,0 +1,11 @@
+[package]
+name = "store"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+arxiv = { path = "../arxiv" }
+document = { path = "../document" }
+serde_json.workspace = true
+thiserror.workspace = true
