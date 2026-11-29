@@ -1189,7 +1189,169 @@ impl PaperView {
         }
     }
 
-    /// What to draw over one list item's text.
+    /// What the toolbar says to do next, for where the reader is.
+    fn hint(&self) -> &'static str {
+        match (self.tool, self.selection.is_some(), self.selected.is_some()) {
+            (Some(Mark::Highlight), ..) => "Highlighter on · Esc to stop",
+            (Some(Mark::Underline), ..) => "Underliner on · Esc to stop",
+            (None, true, _) => "Mark the selection",
+            (None, false, true) => "Recolour, note or delete",
+            (None, false, false) => "Select text to mark it",
+        }
+    }
+
+    /// The annotation tools, always on screen above the paper. Highlight and Underline mark the
+    /// selection, or with nothing selected turn that tool on or off; colours apply to the
+    /// selected mark and the next one. Outside the paper's own press area, so a click here
+    /// keeps the selection.
+    fn toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let button = move |id: &'static str, label: &'static str, keys: &'static str, on: bool| {
+            div()
+                .id(id)
+                .debug_selector(move || id.to_string())
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py(px(3.))
+                .rounded_md()
+                .border_1()
+                .border_color(if on { theme.accent } else { theme.divider })
+                .when(on, |b| b.bg(theme.accent.opacity(0.15)))
+                .text_color(theme.text)
+                .cursor_pointer()
+                .hover(|b| b.bg(theme.divider))
+                .child(label)
+                .when(!keys.is_empty(), |b| {
+                    b.child(div().text_color(theme.muted).child(keys))
+                })
+        };
+        let mark_or_tool = |mark: Mark| {
+            move |this: &mut Self, cx: &mut Context<Self>| {
+                if this.selection.is_some() {
+                    this.mark(mark, cx);
+                } else {
+                    this.toggle_tool(mark, cx);
+                }
+            }
+        };
+        let (highlight, underline) = (mark_or_tool(Mark::Highlight), mark_or_tool(Mark::Underline));
+        let swatches = Color::ALL.iter().enumerate().map(|(i, &color)| {
+            div()
+                .id(("color", i))
+                .debug_selector(move || format!("color-{i}"))
+                .size(px(18.))
+                .rounded_full()
+                .border_2()
+                .border_color(if self.color == color {
+                    theme.text
+                } else {
+                    gpui::transparent_black()
+                })
+                .bg(color_hsla(color))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_color(color, cx);
+                    window.focus(&this.focus, cx);
+                }))
+        });
+        div()
+            .flex_none()
+            .flex()
+            // With both side panels open there isn't room for one row.
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.divider)
+            .bg(theme.surface)
+            .text_xs()
+            .child(
+                button(
+                    "tool-highlight",
+                    "Highlight",
+                    "H",
+                    self.tool == Some(Mark::Highlight),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    highlight(this, cx);
+                    window.focus(&this.focus, cx);
+                })),
+            )
+            .child(
+                button(
+                    "tool-underline",
+                    "Underline",
+                    "U",
+                    self.tool == Some(Mark::Underline),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    underline(this, cx);
+                    window.focus(&this.focus, cx);
+                })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .children(swatches),
+            )
+            .child(
+                button("tool-note", "Add note", "N", false).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.add_note(&AddNote, window, cx);
+                        if this.editing.is_none() {
+                            // Nothing to attach a note to: say so where the reader is looking.
+                            this.notes_open = true;
+                            window.focus(&this.focus, cx);
+                        }
+                        cx.notify();
+                    },
+                )),
+            )
+            .when(self.selected.is_some(), |bar| {
+                bar.child(
+                    button("tool-delete", "Delete mark", "⌫", false).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.delete_annotation(&DeleteAnnotation, window, cx);
+                            window.focus(&this.focus, cx);
+                        },
+                    )),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.muted)
+                    .child(self.hint()),
+            )
+            .child(
+                button("tool-notes", "Notes", "⇧⌘N", self.notes_open).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.notes_open = !this.notes_open;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                button("tool-shortcuts", "Shortcuts", "⌘/", self.shortcuts_open).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.shortcuts_open = !this.shortcuts_open;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .into_any_element()
+    }
+
     /// Every mark to draw this frame, as positions and a style; the selection last, on top.
     fn spans(&self, theme: Theme) -> Vec<(Position, Position, HighlightStyle)> {
         let mut spans: Vec<_> = if self.show_marks {
@@ -1213,6 +1375,7 @@ impl PaperView {
         spans
     }
 
+    /// What to draw over one list item's text.
     fn paint_for(
         ix: usize,
         texts: &[String],
@@ -1377,55 +1540,75 @@ impl Render for PaperView {
             .child(contents)
             .child(
                 div()
-                    .key_context("PaperView")
-                    .track_focus(&self.focus)
-                    .on_action(cx.listener(Self::copy_selection))
-                    .on_action(cx.listener(Self::clear_selection))
-                    .on_action(cx.listener(Self::delete_annotation))
-                    .on_action(cx.listener(|v, _: &Highlight, _, cx| v.mark(Mark::Highlight, cx)))
-                    .on_action(cx.listener(|v, _: &Underline, _, cx| v.mark(Mark::Underline, cx)))
-                    .on_action(cx.listener(|v, _: &HighlighterTool, _, cx| {
-                        v.toggle_tool(Mark::Highlight, cx)
-                    }))
-                    .on_action(cx.listener(|v, _: &UnderlinerTool, _, cx| {
-                        v.toggle_tool(Mark::Underline, cx)
-                    }))
-                    .on_action(cx.listener(|v, _: &Color1, _, cx| v.set_color(Color::ALL[0], cx)))
-                    .on_action(cx.listener(|v, _: &Color2, _, cx| v.set_color(Color::ALL[1], cx)))
-                    .on_action(cx.listener(|v, _: &Color3, _, cx| v.set_color(Color::ALL[2], cx)))
-                    .on_action(cx.listener(|v, _: &Color4, _, cx| v.set_color(Color::ALL[3], cx)))
-                    .on_action(cx.listener(|v, _: &Color5, _, cx| v.set_color(Color::ALL[4], cx)))
-                    .on_action(cx.listener(Self::add_note))
-                    .on_action(cx.listener(|v, _: &ToggleShortcuts, _, cx| {
-                        v.shortcuts_open = !v.shortcuts_open;
-                        cx.notify();
-                    }))
-                    .on_action(cx.listener(|v, _: &ToggleNotes, _, cx| {
-                        v.notes_open = !v.notes_open;
-                        cx.notify();
-                    }))
-                    .on_action(cx.listener(|v, _: &ToggleMarks, _, cx| {
-                        v.show_marks = !v.show_marks;
-                        cx.notify();
-                    }))
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
-                    .on_mouse_down(MouseButton::Middle, cx.listener(Self::press))
-                    .on_mouse_move(cx.listener(Self::drag))
-                    .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
-                    .on_mouse_up(MouseButton::Middle, cx.listener(Self::release))
-                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
-                    .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::release))
-                    .relative()
-                    .when_some(self.tool, |area, tool| {
-                        area.child(tool_badge(tool, self.color, theme))
-                    })
-                    .when(self.shortcuts_open, |area| {
-                        area.child(shortcut_sheet(theme))
-                    })
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(paper),
+                    .flex()
+                    .flex_col()
+                    .child(self.toolbar(theme, cx))
+                    .child(
+                        div()
+                            .key_context("PaperView")
+                            .track_focus(&self.focus)
+                            .on_action(cx.listener(Self::copy_selection))
+                            .on_action(cx.listener(Self::clear_selection))
+                            .on_action(cx.listener(Self::delete_annotation))
+                            .on_action(
+                                cx.listener(|v, _: &Highlight, _, cx| v.mark(Mark::Highlight, cx)),
+                            )
+                            .on_action(
+                                cx.listener(|v, _: &Underline, _, cx| v.mark(Mark::Underline, cx)),
+                            )
+                            .on_action(cx.listener(|v, _: &HighlighterTool, _, cx| {
+                                v.toggle_tool(Mark::Highlight, cx)
+                            }))
+                            .on_action(cx.listener(|v, _: &UnderlinerTool, _, cx| {
+                                v.toggle_tool(Mark::Underline, cx)
+                            }))
+                            .on_action(
+                                cx.listener(|v, _: &Color1, _, cx| v.set_color(Color::ALL[0], cx)),
+                            )
+                            .on_action(
+                                cx.listener(|v, _: &Color2, _, cx| v.set_color(Color::ALL[1], cx)),
+                            )
+                            .on_action(
+                                cx.listener(|v, _: &Color3, _, cx| v.set_color(Color::ALL[2], cx)),
+                            )
+                            .on_action(
+                                cx.listener(|v, _: &Color4, _, cx| v.set_color(Color::ALL[3], cx)),
+                            )
+                            .on_action(
+                                cx.listener(|v, _: &Color5, _, cx| v.set_color(Color::ALL[4], cx)),
+                            )
+                            .on_action(cx.listener(Self::add_note))
+                            .on_action(cx.listener(|v, _: &ToggleShortcuts, _, cx| {
+                                v.shortcuts_open = !v.shortcuts_open;
+                                cx.notify();
+                            }))
+                            .on_action(cx.listener(|v, _: &ToggleNotes, _, cx| {
+                                v.notes_open = !v.notes_open;
+                                cx.notify();
+                            }))
+                            .on_action(cx.listener(|v, _: &ToggleMarks, _, cx| {
+                                v.show_marks = !v.show_marks;
+                                cx.notify();
+                            }))
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
+                            .on_mouse_down(MouseButton::Middle, cx.listener(Self::press))
+                            .on_mouse_move(cx.listener(Self::drag))
+                            .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
+                            .on_mouse_up(MouseButton::Middle, cx.listener(Self::release))
+                            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
+                            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::release))
+                            .relative()
+                            .when(self.shortcuts_open, |area| {
+                                area.child(shortcut_sheet(theme))
+                            })
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(paper),
+                    ),
             )
             .when(self.notes_open, |row| {
                 row.child(self.notes_panel(theme, cx))
@@ -1488,32 +1671,6 @@ fn shortcut_sheet(theme: Theme) -> AnyElement {
                 )
                 .children(rows),
         )
-        .into_any_element()
-}
-
-/// Shows which tool is on, top right of the paper, with how to turn it off.
-fn tool_badge(tool: Mark, color: Color, theme: Theme) -> AnyElement {
-    let name = match tool {
-        Mark::Highlight => "Highlighter on · ⌥1 or Esc to stop",
-        Mark::Underline => "Underliner on · ⌥2 or Esc to stop",
-    };
-    div()
-        .absolute()
-        .top_2()
-        .right_4()
-        .flex()
-        .items_center()
-        .gap_2()
-        .px_3()
-        .py_1()
-        .rounded_md()
-        .bg(theme.surface)
-        .border_1()
-        .border_color(theme.divider)
-        .text_xs()
-        .text_color(theme.text)
-        .child(div().size_3().rounded_sm().bg(color_hsla(color)))
-        .child(name)
         .into_any_element()
 }
 
@@ -2330,6 +2487,38 @@ mod tests {
             );
         });
 
+        // The toolbar's Highlight button marks the selection (the click doesn't clear it first).
+        let button = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            cx.debug_bounds(id)
+                .unwrap_or_else(|| panic!("{id} is on screen"))
+                .center()
+        };
+        let green = button(cx, "color-1");
+        cx.simulate_click(green, none);
+        let highlight = button(cx, "tool-highlight");
+        cx.simulate_click(highlight, none);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.annotations.len(), 1);
+            assert_eq!(
+                (v.annotations[0].mark, v.annotations[0].color),
+                (Mark::Highlight, Color::Green)
+            );
+        });
+        // With nothing selected it turns the highlighter on, and again off.
+        cx.simulate_click(highlight, none);
+        view.read_with(cx, |v, _| assert_eq!(v.tool, Some(Mark::Highlight)));
+        cx.simulate_click(highlight, none);
+        view.read_with(cx, |v, _| assert_eq!(v.tool, None));
+        // The selected mark gets a Delete mark button.
+        let delete = button(cx, "tool-delete");
+        cx.simulate_click(delete, none);
+        view.read_with(cx, |v, _| assert!(v.annotations.is_empty()));
+        // Re-select for the steps below.
+        cx.simulate_mouse_move(start, None, none);
+        cx.simulate_mouse_down(start, MouseButton::Left, none);
+        cx.simulate_mouse_move(end, MouseButton::Left, none);
+        cx.simulate_mouse_up(end, MouseButton::Left, none);
+
         // Moving on without a button doesn't drag; a click in the margin clears.
         cx.simulate_mouse_move(start, None, none);
         let margin = gpui::point(px(2.), first.center().y);
@@ -2350,6 +2539,36 @@ mod tests {
             );
             assert_eq!(a.mark, Mark::Highlight);
         });
+    }
+
+    #[gpui::test]
+    fn the_toolbar_fits_beside_both_panels(cx: &mut gpui::TestAppContext) {
+        let paper = crate::contents::tests::paper(1);
+        let (items, sections) = (Arc::new(prepare(&paper)), contents::sections(&paper.doc));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            PaperView::new(items, Images::new(), cx)
+                .with_contents(sections, true)
+                .with_texts(block_texts(&paper))
+        });
+        cx.simulate_resize(gpui::size(px(980.), px(760.)));
+        view.update(cx, |v, cx| {
+            v.selection = Some(((1, 0), (1, 4)));
+            v.mark(Mark::Highlight, cx);
+            v.notes_open = true;
+        });
+        cx.run_until_parked();
+        for id in [
+            "tool-highlight",
+            "tool-underline",
+            "color-4",
+            "tool-note",
+            "tool-delete",
+            "tool-notes",
+            "tool-shortcuts",
+        ] {
+            let right = cx.debug_bounds(id).expect(id).right();
+            assert!(right <= px(980. - NOTES_WIDTH), "{id} ends at {right}");
+        }
     }
 
     #[gpui::test]
