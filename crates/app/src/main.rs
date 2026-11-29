@@ -5,6 +5,7 @@ mod load;
 mod paper_view;
 mod perf;
 mod reader;
+mod text_field;
 mod theme;
 mod tokio_bridge;
 
@@ -16,8 +17,8 @@ use gpui::{
 };
 
 use reader::{
-    Back, Bottom, LineDown, LineUp, PageDown, PageUp, Paste, Reader, TogglePanel, Top, ZoomIn,
-    ZoomOut, ZoomReset,
+    Back, Bottom, LineDown, LineUp, PageDown, PageUp, Reader, TogglePanel, Top, ZoomIn, ZoomOut,
+    ZoomReset,
 };
 
 actions!(app, [Quit]);
@@ -65,8 +66,8 @@ fn run() {
     gpui_platform::application().run(move |cx: &mut App| {
         #[cfg(target_family = "wasm")]
         load_fonts(cx);
+        text_field::bind_keys(cx);
         cx.bind_keys([
-            KeyBinding::new("cmd-v", Paste, None),
             KeyBinding::new("cmd-[", Back, None),
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-j", TogglePanel, None),
