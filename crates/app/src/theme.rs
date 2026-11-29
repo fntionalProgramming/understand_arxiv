@@ -13,6 +13,9 @@ pub struct Theme {
     /// Focus rings and actions.
     pub accent: Hsla,
     pub error: Hsla,
+    /// Behind figure images, white in both modes: figures are often transparent PNGs drawn
+    /// in black, unreadable on a dark background.
+    pub figure_paper: Hsla,
 }
 
 impl Theme {
@@ -39,6 +42,7 @@ impl Theme {
             divider: rgb(0xe5e5ea).into(),
             accent: rgb(0x0a64d6).into(),
             error: rgb(0xc4271e).into(),
+            figure_paper: rgb(0xffffff).into(),
         }
     }
 
@@ -51,6 +55,7 @@ impl Theme {
             divider: rgb(0x38383a).into(),
             accent: rgb(0x4c9eff).into(),
             error: rgb(0xff6961).into(),
+            figure_paper: rgb(0xffffff).into(),
         }
     }
 }

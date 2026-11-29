@@ -7,9 +7,9 @@ use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use document::{BlockKind, Span};
 use gpui::{
-    AnyElement, Context, FontStyle, FontWeight, HighlightStyle, Image, ImageFormat, ImageSource,
-    ListAlignment, ListOffset, ListState, ObjectFit, SharedString, StyledImage, StyledText,
-    UnderlineStyle, Window, div, img, list, prelude::*, px, relative,
+    AnyElement, App, Context, FontStyle, FontWeight, HighlightStyle, Image, ImageFormat,
+    ImageSource, ListAlignment, ListOffset, ListState, ObjectFit, SharedString, StyledImage,
+    StyledText, UnderlineStyle, Window, div, img, list, prelude::*, px, relative,
 };
 use store::Paper;
 
@@ -463,7 +463,7 @@ impl Render for PaperView {
         let images = self.images.clone();
         let formulas = self.formulas.clone();
         let zoom = self.zoom;
-        list(self.list.clone(), move |ix, window, _cx| {
+        list(self.list.clone(), move |ix, window, cx| {
             let theme = Theme::for_window(window);
             let metrics = Metrics::for_window(window, zoom);
             div()
@@ -471,12 +471,9 @@ impl Render for PaperView {
                 .flex()
                 .justify_center()
                 .px_8()
-                .child(
-                    div()
-                        .w(px(COLUMN_WIDTH))
-                        .max_w_full()
-                        .child(render_item(&items[ix], &images, &formulas, theme, metrics)),
-                )
+                .child(div().w(px(COLUMN_WIDTH)).max_w_full().child(render_item(
+                    &items[ix], &images, &formulas, theme, metrics, window, cx,
+                )))
                 .into_any_element()
         })
         .size_full()
@@ -525,6 +522,8 @@ fn render_item(
     formulas: &Formulas,
     theme: Theme,
     metrics: Metrics,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let zoom = metrics.zoom;
     let block = div()
@@ -591,7 +590,11 @@ fn render_item(
             .flex_col()
             .items_center()
             .gap_2()
-            .children(parts.iter().map(|figure| figure_box(figure, images, theme)))
+            .children(
+                parts
+                    .iter()
+                    .map(|figure| figure_box(figure, images, theme, window, cx)),
+            )
             .child(
                 div()
                     .text_size(px(13. * zoom))
@@ -749,28 +752,57 @@ fn display_formula(formula: &Formula, zoom: f32) -> AnyElement {
         .into_any_element()
 }
 
-/// The figure from its cached bytes, fitted inside a box of the page's aspect ratio without
-/// stretching, or that box alone while the figure downloads.
-fn figure_box(figure: &Figure, images: &Images, theme: Theme) -> AnyElement {
+/// Margin of the white card around a figure image.
+const FIGURE_PAD: f32 = 4.;
+
+/// The figure on a white card fitted inside a box of the page's aspect ratio, or that box in the
+/// theme's colour while the figure downloads or decodes. The box keeps the list height steady.
+fn figure_box(
+    figure: &Figure,
+    images: &Images,
+    theme: Theme,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let (width, height) = display_size(figure.width, figure.height);
-    let placeholder = move || {
-        div()
-            .w(px(width))
-            .h(px(height))
-            .rounded_md()
-            .bg(theme.surface)
-            .into_any_element()
+    let frame = div().w(px(width)).h(px(height));
+    // Decoded once by gpui's asset cache, which redraws this view when it's ready.
+    let decoded = images
+        .get(&figure.src)
+        .and_then(|image| image.clone().use_render_image(window, cx));
+    let fitted = decoded.as_ref().and_then(|image| {
+        let size = image.size(0);
+        fit((width, height), (size.width.0 as f32, size.height.0 as f32))
+    });
+    let (Some(image), Some((w, h))) = (decoded, fitted) else {
+        return frame.rounded_md().bg(theme.surface).into_any_element();
     };
-    let Some(image) = images.get(&figure.src) else {
-        return placeholder();
-    };
-    img(ImageSource::Image(image.clone()))
-        .w(px(width))
-        .h(px(height))
-        .object_fit(ObjectFit::Contain)
-        .with_loading(placeholder)
-        .with_fallback(placeholder)
+    frame
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .p(px(FIGURE_PAD))
+                .rounded(px(FIGURE_PAD))
+                .bg(theme.figure_paper)
+                .child(img(ImageSource::Render(image)).w(px(w)).h(px(h))),
+        )
         .into_any_element()
+}
+
+/// The image's size scaled to fit the box less the card's margin, keeping its aspect ratio;
+/// `None` for an empty image.
+fn fit((box_w, box_h): (f32, f32), (w, h): (f32, f32)) -> Option<(f32, f32)> {
+    if w <= 0. || h <= 0. {
+        return None;
+    }
+    let room = (
+        (box_w - 2. * FIGURE_PAD).max(1.),
+        (box_h - 2. * FIGURE_PAD).max(1.),
+    );
+    let scale = (room.0 / w).min(room.1 / h);
+    Some((w * scale, h * scale))
 }
 
 /// Fit the image into the column, keeping its aspect ratio (4:3 when the page didn't say).
@@ -884,5 +916,20 @@ mod tests {
         );
         assert_eq!(display_size(Some(300), Some(100)), (300., 100.));
         assert_eq!(display_size(None, None), (680., 510.));
+    }
+
+    #[test]
+    fn figures_fit_their_box_without_empty_bands() {
+        let pad = 2. * FIGURE_PAD;
+        // Same aspect: fills the box less the margin.
+        assert_eq!(fit((308., 208.), (600., 400.)), Some((300., 200.)));
+        // A square image in a tall box (declared 188×402): square, not 402 tall.
+        assert_eq!(
+            fit((188., 402.), (678., 678.)),
+            Some((188. - pad, 188. - pad))
+        );
+        // A wide image in a square box.
+        assert_eq!(fit((408., 408.), (800., 200.)), Some((400., 100.)));
+        assert_eq!(fit((300., 200.), (0., 0.)), None);
     }
 }
