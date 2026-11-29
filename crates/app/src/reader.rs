@@ -448,7 +448,7 @@ fn download_figures(
             let (client, store, id) = (client.clone(), store.clone(), id.clone());
             let fetched = tokio_bridge::spawn(async move {
                 let bytes = client.fetch_bytes(&src).await?;
-                store.write_figure(&id, &src, &bytes)?;
+                store.write_figure(&id, &src, &bytes).await?;
                 Ok::<_, load::LoadError>(())
             })
             .await;

@@ -32,8 +32,13 @@ fn temp_store(name: &str) -> Store {
 }
 
 fn round_trip(store: &Store, paper: &Paper) -> Paper {
-    store.write(paper).unwrap();
-    store.read(&paper.meta.id).unwrap_or_else(|e| panic!("{e}"))
+    pollster::block_on(async {
+        store.write(paper).await.unwrap();
+        store
+            .read(&paper.meta.id)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"))
+    })
 }
 
 #[test]
@@ -61,7 +66,7 @@ fn every_fixture_round_trips_exactly() {
             assert_eq!(got, want, "{name}: block {}", want.id);
         }
     }
-    fs::remove_dir_all(store.root()).unwrap();
+    fs::remove_dir_all(store.cache().root()).unwrap();
 }
 
 fn text(s: &str) -> Span {
@@ -221,6 +226,12 @@ fn awkward_content_round_trips() {
         assert_eq!(got, want, "block {}", want.id);
     }
     assert_eq!(back, paper);
-    assert!(store.root().join("math_0601001v3.md").is_file());
-    fs::remove_dir_all(store.root()).unwrap();
+    assert!(
+        store
+            .cache()
+            .root()
+            .join("v1/papers/math_0601001v3.md")
+            .is_file()
+    );
+    fs::remove_dir_all(store.cache().root()).unwrap();
 }

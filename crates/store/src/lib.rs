@@ -1,25 +1,22 @@
-//! Local storage: one Markdown file per paper, plus its raw HTML and figures beside it.
+//! The paper store: one Markdown file per paper, plus its raw HTML and figures, kept in the
+//! [`Cache`] under these keys:
 //!
 //! ```text
-//! cache/2402.08954v1.md                      metadata + body + ## Notes
-//! cache/2402.08954v1/source.html             the HTML as fetched from arXiv
-//! cache/2402.08954v1/figures/<name>.png      figures, downloaded once
+//! papers/2402.08954v1.md                      metadata + body + ## Notes
+//! papers/2402.08954v1/source.html             the HTML as fetched from arXiv
+//! papers/2402.08954v1/figures/<name>          figure bytes, downloaded once
 //! ```
 
-#[cfg_attr(not(target_family = "wasm"), path = "disk.rs")]
-#[cfg_attr(target_family = "wasm", path = "browser.rs")]
-mod files;
+mod cache;
 mod markdown;
 mod read;
 
-use std::{
-    io,
-    path::{Path, PathBuf},
-};
+use std::{io, path::PathBuf};
 
 use arxiv::{ArxivId, Metadata};
 use document::Document;
 
+pub use cache::Cache;
 pub use markdown::{FORMAT_VERSION, to_markdown};
 pub use read::{FormatError, from_markdown};
 
@@ -32,15 +29,15 @@ pub struct Paper {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("Couldn't access {}: {source}", path.display())]
-    Io {
-        path: PathBuf,
+    #[error("Couldn't access the saved copy ({key}): {source}")]
+    Cache {
+        key: String,
         #[source]
         source: io::Error,
     },
-    #[error("The saved paper {} can't be read: {source}", path.display())]
+    #[error("The saved paper {key} can't be read: {source}")]
     Format {
-        path: PathBuf,
+        key: String,
         #[source]
         source: FormatError,
     },
@@ -49,96 +46,115 @@ pub enum StoreError {
 pub const CACHE_DIR: &str = "cache";
 
 pub struct Store {
-    root: PathBuf,
+    cache: Cache,
 }
 
 impl Store {
-    /// The `cache/` folder in the directory the app runs from; in the browser, `cache/…` keys.
-    #[cfg(target_family = "wasm")]
+    /// The `cache/` folder in the directory the app runs from; in the browser, the IndexedDB
+    /// database named `cache`.
     pub fn open_default() -> Result<Self, StoreError> {
-        Ok(Self::at(CACHE_DIR))
-    }
-
-    /// The `cache/` folder in the directory the app runs from; in the browser, `cache/…` keys.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn open_default() -> Result<Self, StoreError> {
-        let here = std::env::current_dir().map_err(|source| StoreError::Io {
-            path: PathBuf::from("."),
-            source,
-        })?;
-        Ok(Self::at(here.join(CACHE_DIR)))
+        #[cfg(not(target_family = "wasm"))]
+        let root = std::env::current_dir()
+            .map_err(|source| StoreError::Cache {
+                key: CACHE_DIR.into(),
+                source,
+            })?
+            .join(CACHE_DIR);
+        #[cfg(target_family = "wasm")]
+        let root = PathBuf::from(CACHE_DIR);
+        Ok(Self::at(root))
     }
 
     pub fn at(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            cache: Cache::at(root),
+        }
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
+    pub fn cache(&self) -> &Cache {
+        &self.cache
     }
 
-    pub fn paper_path(&self, id: &ArxivId) -> PathBuf {
-        self.root.join(format!("{}.md", stem(id)))
+    pub async fn has(&self, id: &ArxivId) -> bool {
+        self.cache.has(&paper_key(id)).await
     }
 
-    pub fn has(&self, id: &ArxivId) -> bool {
-        files::exists(&self.paper_path(id))
+    pub async fn read(&self, id: &ArxivId) -> Result<Paper, StoreError> {
+        let key = paper_key(id);
+        let bytes = self
+            .cache
+            .get(&key)
+            .await?
+            .ok_or_else(|| StoreError::Cache {
+                key: key.clone(),
+                source: io::ErrorKind::NotFound.into(),
+            })?;
+        let text = String::from_utf8_lossy(&bytes);
+        from_markdown(&text).map_err(|source| StoreError::Format { key, source })
     }
 
-    pub fn read(&self, id: &ArxivId) -> Result<Paper, StoreError> {
-        let path = self.paper_path(id);
-        let text = files::read(&path).map_err(|source| StoreError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        from_markdown(&text).map_err(|source| StoreError::Format { path, source })
+    pub async fn write(&self, paper: &Paper) -> Result<(), StoreError> {
+        let key = paper_key(&paper.meta.id);
+        self.cache.put(&key, to_markdown(paper).as_bytes()).await
     }
 
-    pub fn write(&self, paper: &Paper) -> Result<(), StoreError> {
-        atomic_write(
-            &self.paper_path(&paper.meta.id),
-            to_markdown(paper).as_bytes(),
-        )
+    pub async fn write_source(&self, id: &ArxivId, html: &str) -> Result<(), StoreError> {
+        self.cache.put(&source_key(id), html.as_bytes()).await
     }
 
-    pub fn write_source(&self, id: &ArxivId, html: &str) -> Result<(), StoreError> {
-        atomic_write(&self.paper_dir(id).join("source.html"), html.as_bytes())
+    pub async fn read_figure(
+        &self,
+        id: &ArxivId,
+        src: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        self.cache.get(&figure_key(id, src)).await
     }
 
-    /// Where the figure at arXiv URL `src` is kept. Unique per URL: the path under `/html/`
-    /// with `/` replaced, e.g. `1706.03762v7_Figures_ModalNet-21.png`.
+    pub async fn write_figure(
+        &self,
+        id: &ArxivId,
+        src: &str,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        self.cache.put(&figure_key(id, src), bytes).await
+    }
+
+    /// Native only: the file holding a figure, for loading it straight from disk.
+    #[cfg(not(target_family = "wasm"))]
     pub fn figure_path(&self, id: &ArxivId, src: &str) -> PathBuf {
-        let name = src.strip_prefix("https://arxiv.org/html/").unwrap_or(src);
-        self.paper_dir(id)
-            .join("figures")
-            .join(name.replace(['/', ':'], "_"))
-    }
-
-    pub fn write_figure(&self, id: &ArxivId, src: &str, bytes: &[u8]) -> Result<(), StoreError> {
-        atomic_write(&self.figure_path(id, src), bytes)
-    }
-
-    fn paper_dir(&self, id: &ArxivId) -> PathBuf {
-        self.root.join(stem(id))
+        self.cache.file(&figure_key(id, src))
     }
 }
 
-/// File-name form of an ID: old-style IDs contain a `/`, e.g. `math/0601001v1` → `math_0601001v1`.
+/// Key-safe form of an ID: old-style IDs contain a `/`, e.g. `math/0601001v1` → `math_0601001v1`.
 fn stem(id: &ArxivId) -> String {
     id.to_string().replace('/', "_")
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
-    files::write(path, bytes).map_err(|source| StoreError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
+pub fn paper_key(id: &ArxivId) -> String {
+    format!("papers/{}.md", stem(id))
+}
+
+fn source_key(id: &ArxivId) -> String {
+    format!("papers/{}/source.html", stem(id))
+}
+
+/// Unique per figure URL: the path under `/html/` with `/` replaced, e.g.
+/// `papers/1706.03762v7/figures/1706.03762v7_Figures_ModalNet-21.png`.
+pub fn figure_key(id: &ArxivId, src: &str) -> String {
+    let name = src.strip_prefix("https://arxiv.org/html/").unwrap_or(src);
+    format!(
+        "papers/{}/figures/{}",
+        stem(id),
+        name.replace(['/', ':'], "_")
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use arxiv::parse_id;
+    use pollster::block_on;
     use std::fs;
 
     fn temp_store(name: &str) -> Store {
@@ -148,30 +164,64 @@ mod tests {
     }
 
     #[test]
-    fn paths_follow_the_layout() {
-        let store = Store::at("/papers");
+    fn keys_follow_the_layout() {
         let old = parse_id("math/0601001v1").unwrap();
-        assert_eq!(
-            store.paper_path(&old),
-            Path::new("/papers/math_0601001v1.md")
-        );
+        assert_eq!(paper_key(&old), "papers/math_0601001v1.md");
         let new = parse_id("1706.03762v7").unwrap();
         assert_eq!(
-            store.figure_path(
+            figure_key(
                 &new,
                 "https://arxiv.org/html/1706.03762v7/Figures/ModalNet-21.png"
             ),
-            Path::new("/papers/1706.03762v7/figures/1706.03762v7_Figures_ModalNet-21.png")
+            "papers/1706.03762v7/figures/1706.03762v7_Figures_ModalNet-21.png"
+        );
+        let store = Store::at("/c");
+        assert_eq!(
+            store.figure_path(&new, "https://arxiv.org/html/1706.03762v7/x1.png"),
+            PathBuf::from("/c/v1/papers/1706.03762v7/figures/1706.03762v7_x1.png")
         );
     }
 
     #[test]
-    fn atomic_write_replaces_and_leaves_no_temp_file() {
+    fn cache_keeps_raw_bytes_and_reports_missing_entries() {
+        let store = temp_store("bytes");
+        let id = parse_id("2402.08954v1").unwrap();
+        let png = [0x89, b'P', b'N', b'G', 0, 0xff, 0x00, 0x10];
+        block_on(async {
+            assert_eq!(
+                store
+                    .read_figure(&id, "https://arxiv.org/html/a.png")
+                    .await
+                    .unwrap(),
+                None
+            );
+            store
+                .write_figure(&id, "https://arxiv.org/html/a.png", &png)
+                .await
+                .unwrap();
+            let back = store
+                .read_figure(&id, "https://arxiv.org/html/a.png")
+                .await
+                .unwrap();
+            assert_eq!(back.as_deref(), Some(png.as_slice()));
+            assert!(!store.has(&id).await);
+            assert!(matches!(
+                store.read(&id).await,
+                Err(StoreError::Cache { .. })
+            ));
+        });
+        fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[test]
+    fn writes_replace_whole_entries_and_leave_no_temp_files() {
         let store = temp_store("atomic");
         let id = parse_id("2402.08954v1").unwrap();
-        store.write_source(&id, "first").unwrap();
-        store.write_source(&id, "second").unwrap();
-        let dir = store.root().join("2402.08954v1");
+        block_on(async {
+            store.write_source(&id, "first").await.unwrap();
+            store.write_source(&id, "second").await.unwrap();
+        });
+        let dir = store.cache().root().join("v1/papers/2402.08954v1");
         assert_eq!(
             fs::read_to_string(dir.join("source.html")).unwrap(),
             "second"
@@ -181,6 +231,6 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["source.html"]);
-        fs::remove_dir_all(store.root()).unwrap();
+        fs::remove_dir_all(store.cache().root()).unwrap();
     }
 }

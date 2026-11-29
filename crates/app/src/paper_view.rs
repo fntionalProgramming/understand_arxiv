@@ -109,7 +109,7 @@ pub fn prepare(paper: &Paper, store: &Store) -> Vec<Item> {
                     .iter()
                     .map(|image| Figure {
                         src: image.src.clone(),
-                        path: store.figure_path(&paper.meta.id, &image.src).into(),
+                        path: figure_file(store, &paper.meta.id, &image.src).into(),
                         width: image.width,
                         height: image.height,
                     })
@@ -195,6 +195,17 @@ fn flatten(spans: &[Span], style: HighlightStyle, text: &mut String, out: &mut R
             out.mono.push(range);
         }
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn figure_file(store: &Store, id: &arxiv::ArxivId, src: &str) -> std::path::PathBuf {
+    store.figure_path(id, src)
+}
+
+/// The browser loads figures by URL, so there's no file.
+#[cfg(target_family = "wasm")]
+fn figure_file(_: &Store, _: &arxiv::ArxivId, _: &str) -> std::path::PathBuf {
+    std::path::PathBuf::new()
 }
 
 /// The figures whose files are already on disk. Does file I/O: call it off the UI thread.
@@ -562,9 +573,12 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("arxiv-figs-{}", std::process::id()));
         let store = Store::at(&dir);
-        store
-            .write_figure(&paper.meta.id, &image("a.png").src, b"png")
-            .unwrap();
+        crate::tokio_bridge::block_on(store.write_figure(
+            &paper.meta.id,
+            &image("a.png").src,
+            b"png",
+        ))
+        .unwrap();
 
         let items = prepare(&paper, &store);
         let saved = saved_figures(&items);

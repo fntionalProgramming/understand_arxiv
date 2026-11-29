@@ -32,8 +32,8 @@ pub enum Origin {
 
 /// A versioned ID that is already saved opens with no network call. An unversioned one asks
 /// arXiv for the latest version first, so a newer version is never missed.
-fn opens_offline(id: &ArxivId, store: &Store) -> bool {
-    id.version().is_some() && store.has(id)
+async fn opens_offline(id: &ArxivId, store: &Store) -> bool {
+    id.version().is_some() && store.has(id).await
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -43,19 +43,19 @@ pub async fn open(
     input: &str,
 ) -> Result<(Paper, Origin), LoadError> {
     let id = parse_id(input)?;
-    if opens_offline(&id, store) {
-        return Ok((store.read(&id)?, Origin::Saved));
+    if opens_offline(&id, store).await {
+        return Ok((store.read(&id).await?, Origin::Saved));
     }
     let meta = client.fetch_meta(&id).await?;
-    if store.has(&meta.id) {
-        return Ok((store.read(&meta.id)?, Origin::Saved));
+    if store.has(&meta.id).await {
+        return Ok((store.read(&meta.id).await?, Origin::Saved));
     }
     let html = client.fetch_html(&meta.id).await?;
     // Keep the raw HTML even if parsing fails, so a parser fix never needs a re-download.
-    store.write_source(&meta.id, &html)?;
+    store.write_source(&meta.id, &html).await?;
     let doc = parse_html(&html)?;
     let paper = Paper { meta, doc };
-    store.write(&paper)?;
+    store.write(&paper).await?;
     Ok((paper, Origin::Downloaded))
 }
 
@@ -69,16 +69,16 @@ pub async fn open(
     input: &str,
 ) -> Result<(Paper, Origin), LoadError> {
     let id = parse_id(input)?;
-    if opens_offline(&id, store) {
-        return Ok((store.read(&id)?, Origin::Saved));
+    if opens_offline(&id, store).await {
+        return Ok((store.read(&id).await?, Origin::Saved));
     }
     let html = client.fetch_html(&id).await?;
     let version = arxiv::version_in_page(&html, &id)
         .or(id.version())
         .ok_or_else(|| LoadError::UnknownVersion { id: id.to_string() })?;
     let id = id.with_version(version);
-    if store.has(&id) {
-        return Ok((store.read(&id)?, Origin::Saved));
+    if store.has(&id).await {
+        return Ok((store.read(&id).await?, Origin::Saved));
     }
     let front = document::parse_front(&html)?;
     let doc = parse_html(&html)?;
@@ -92,7 +92,7 @@ pub async fn open(
         updated: String::new(),
     };
     let paper = Paper { meta, doc };
-    store.write(&paper)?;
+    store.write(&paper).await?;
     Ok((paper, Origin::Downloaded))
 }
 
@@ -120,22 +120,30 @@ mod tests {
             published: String::new(),
             updated: String::new(),
         };
-        store
-            .write(&Paper {
-                meta,
-                doc: Document::default(),
-            })
-            .unwrap();
+        let paper = Paper {
+            meta,
+            doc: Document::default(),
+        };
+        block_on(store.write(&paper)).unwrap();
     }
 
     #[test]
     fn only_saved_versioned_ids_skip_the_network() {
         let store = temp_store("offline");
         save(&store, "2402.08954v1");
-        assert!(opens_offline(&parse_id("2402.08954v1").unwrap(), &store));
-        assert!(!opens_offline(&parse_id("2402.08954").unwrap(), &store));
-        assert!(!opens_offline(&parse_id("2402.08954v2").unwrap(), &store));
-        std::fs::remove_dir_all(store.root()).unwrap();
+        assert!(block_on(opens_offline(
+            &parse_id("2402.08954v1").unwrap(),
+            &store
+        )));
+        assert!(!block_on(opens_offline(
+            &parse_id("2402.08954").unwrap(),
+            &store
+        )));
+        assert!(!block_on(opens_offline(
+            &parse_id("2402.08954v2").unwrap(),
+            &store
+        )));
+        std::fs::remove_dir_all(store.cache().root()).unwrap();
     }
 
     #[test]
@@ -155,7 +163,7 @@ mod tests {
             (paper.meta.title.as_str(), origin),
             ("Saved", Origin::Saved)
         );
-        std::fs::remove_dir_all(store.root()).unwrap();
+        std::fs::remove_dir_all(store.cache().root()).unwrap();
     }
 
     #[test]
