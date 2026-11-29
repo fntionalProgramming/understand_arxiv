@@ -37,6 +37,10 @@ Any of these forms work: `https://arxiv.org/abs/2402.08954`, `…/abs/2402.08954
 Only papers with an arXiv HTML version can be shown (most papers since December 2023, and many
 older ones). For the rest, the app shows an error.
 
+A contents panel left of the paper lists its sections, marks the one you are reading, and jumps to
+a section when you click it. Figures are drawn on a white card, so dark line art stays readable in
+dark mode.
+
 | Keys | Action |
 |---|---|
 | ⌘V in the link field | Paste a link (it doesn't open yet) |
@@ -72,7 +76,7 @@ in any page); gpui draws the paper below it. Differences on the web:
 Formulas are typeset with [Typst](https://typst.app)'s math engine: `crates/math` converts each
 formula's LaTeX to Typst math with mitex, lays it out in New Computer Modern Math and draws the result
 as an image. Display equations are centred with their number; inline formulas sit on the text's
-baseline. Formulas render in the background after the paper opens and are cached (`cache/v1/math/`),
+baseline, in paragraphs, lists, headings, captions, table cells, footnotes and references. Formulas render in the background after the paper opens and are cached (`cache/v1/math/`),
 so reopening is instant. A formula that can't be rendered (about 0.4% of those in the test papers,
 e.g. `\textsc`) is shown as its LaTeX. The paper file itself always keeps the LaTeX.
 

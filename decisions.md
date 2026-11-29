@@ -3,13 +3,14 @@
 Choices made without asking, for you to review. Newest first. Each entry says what was chosen,
 what else was considered, why, and how to undo it.
 
-## Status of round 2 branches (not merged into `main` yet)
+## Status of branches (not merged into `main` yet)
 
-Each branch builds on the one before it, so `try/math` contains all five. Try that one:
+`try/round3` holds everything: the five round 2 branches (stacked, ending in `try/math`) plus the
+three round 3 branches merged on top. Try that one:
 
 ```sh
-git switch try/math
-cargo run --release -p app -- 2402.08954        # Mac app: real link field, figures from cache
+git switch try/round3
+cargo run --release -p app -- 1706.03762v7      # Mac app: contents panel, footnote math, figure cards
 cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
 ```
 
@@ -19,10 +20,14 @@ cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
 | `try/figures` | Figures cached as bytes and drawn from them | Native: 4 figures cached as PNG bytes. Not yet seen in a browser |
 | `try/input` | Real gpui link field; paste no longer opens; Open paper button | Simulated-keystroke tests (type, select all, copy, cut, paste, Return) |
 | `try/web-shell` | HTML bar in the browser, gpui draws only the paper | wasm build, lint and a JS syntax check. **Not opened in a browser** |
-| `try/math` (on top of `try/web-shell`) | Real math rendering (Typst): display and inline formulas | Fixture test: 450 of 452 formulas render. Mac runs: DDPM, Transformer. **Not yet seen on screen** |
+| `try/math` (on top of `try/web-shell`) | Real math rendering (Typst): display and inline formulas | Fixture test: 450 of 452 formulas render. Seen on screen in round 3 (below) |
+| `try/caption-math` | Math in captions, notes, table cells, references and headings; Book weight (D14, D15) | Tests |
+| `try/white-figures` | Figure images on a white card (D16) | Tests, including a gpui window test of the card size |
+| `try/toc` | Contents panel, ⌘\\ to hide or show (TOC1, TOC2, D17) | Tests against arXiv's own sidebar in all four fixtures; click and key tests |
+| `try/round3` | All of the above, merged | All checks pass. Offscreen Metal screenshots (dark and light) of the Transformer and DDPM. **Not opened in a browser; clicks and keys checked only in tests** |
 
-Say "merge" once you've tried them, or turn on Safari's remote automation (D8) and I'll check
-the web side myself first.
+Say "merge" once you've tried `try/round3`, or turn on Safari's remote automation (D8) and I'll
+check the web side myself first.
 
 ## 2026-11-29: round 3 (bolder math, math in captions, contents, white figures)
 
@@ -82,6 +87,30 @@ the web side myself first.
     app's accessibility gap.
 - **Undo:** remove `crates/app/src/contents.rs` and its calls.
 
+### D16. Figures on a white card the size of the decoded image
+- **Chosen:** each figure image is drawn on a white card (`figure_paper` theme role, white in both
+  modes) with a 4 px margin and 4 px corners. Many figures are transparent PNGs drawn in black,
+  unreadable on the dark background. The card takes the decoded image's size (`fit()`), not the
+  size the page declares, so a wrongly declared aspect leaves no white band. The outer box keeps
+  the declared size, so the list height doesn't change when a figure decodes (D6).
+- **Considered:** a white background on the `img` itself. Rejected because gpui paints it over
+  the whole box in every load state, so dark mode would flash white while the image decodes.
+- **Known limit:** DDPM declares Figure 6 as 1×1 px, so it shows as a small white dot in dark
+  mode (it was an invisible 1 px image before). The declared size is the bug; it is left as is.
+- **Undo:** in `figure_box`, draw `img(...)` without the card, and remove `figure_paper`.
+
+### D17. Contents titles keep a heading's math as LaTeX
+- **Chosen:** a contents entry shows the heading's plain text, with inline math as its LaTeX
+  source. Only DDPM in the fixtures has this: "Forward process and L_{T}", "Reverse process and
+  L_{1:T-1}" and "…, and L_{0}". The reading column renders those formulas (D15).
+- **Considered:**
+  - Rendering the math in the panel too. That needs the panel's entries to be `Body`s, a fourth
+    text size for formulas, and the formula collector to walk the contents. It is the right fix
+    if this reads as a bug, but it is more than a merge should add.
+  - Dropping the math, as arXiv's sidebar does. That leaves titles ending in "and".
+- **Undo / upgrade:** make `contents::Section.title` a `paper_view::Body` built from the
+  heading's spans, and add the contents to `paper_view::formulas`.
+
 ## 2026-11-29: math rendering
 
 ### D9. Typst's math engine, with mitex converting LaTeX
@@ -106,15 +135,18 @@ the web side myself first.
 ### D11. Size cost: bundle one font instead of Typst's 9.6 MB set
 - Measured, release builds:
 
-  | Build | Before math | With math |
-  |---|---|---|
-  | Mac binary | 17.5 MB | **58.5 MB** |
-  | Web bundle | 13.2 MB | **39.0 MB** (14.7 MB gzipped) |
+  | Build | Before math | With math | Round 3 (`try/round3`) |
+  |---|---|---|---|
+  | Mac binary | 17.5 MB | **58.5 MB** | 58.7 MB |
+  | Web bundle | 13.2 MB | **39.0 MB** (14.7 MB gzipped) | 39.1 MB (14.8 MB gzipped) |
+
+  MB is 10⁶ bytes: `target/release/arxiv-reader` and the `.wasm` from `trunk build --release`,
+  gzip at its default level. Round 3 adds 0.13 MB of font (Book weight, D14) and the contents code.
 
 - Most of the increase is Typst's own code. Its bibliography, syntax-highlighting and image modules
   can't be switched off.
-- The 1.4 MB font (New Computer Modern Math Book since D14, GUST licence) is also used for `\text{…}`. The GPL-licensed
-  text font is not bundled.
+- The 1.4 MB font (New Computer Modern Math Book since D14, GUST licence) is also used for
+  `\text{…}`. The GPL-licensed text font is not bundled.
 - **If size matters later:** D9's alternative (our own MathML renderer) removes Typst entirely.
 
 ### D12. Inline math as wrapped word and formula pieces
