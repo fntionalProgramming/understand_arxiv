@@ -1,8 +1,8 @@
 //! The window's root view: top bar with the link input, and the paper area.
 
-use std::{sync::Arc, time::Instant};
+use std::{path::Path, sync::Arc, time::Instant};
 
-use arxiv::Client;
+use arxiv::{ArxivId, Client};
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Task, Window,
     actions, div, prelude::*, px,
@@ -46,6 +46,8 @@ pub struct Reader {
     store: Arc<Store>,
     /// The paper being opened; replacing it drops (cancels) the previous one.
     loading: Option<Task<()>>,
+    /// Figure downloads for the open paper; dropped (stopped) when another paper opens.
+    figures: Option<Task<()>>,
 }
 
 impl Reader {
@@ -58,6 +60,7 @@ impl Reader {
             client,
             store,
             loading: None,
+            figures: None,
         }
     }
 
@@ -106,23 +109,40 @@ impl Reader {
         let started = Instant::now();
         self.loading = Some(cx.spawn_in(window, async move |this, cx| {
             // Fetch, parse and prepare the display items all off the UI thread.
+            let net_store = store.clone();
+            let net_client = client.clone();
             let result = tokio_bridge::spawn(async move {
-                let (paper, origin) = load::open(&client, &store, &input).await?;
-                let items = paper_view::prepare(&paper);
-                Ok::<_, load::LoadError>((paper, origin, items))
+                let (paper, origin) = load::open(&net_client, &net_store, &input).await?;
+                let items = Arc::new(paper_view::prepare(&paper, &net_store));
+                let saved = paper_view::saved_figures(&items);
+                Ok::<_, load::LoadError>((paper, origin, items, saved))
             })
             .await;
-            this.update_in(cx, |this, _window, cx| {
+            this.update_in(cx, |this, window, cx| {
                 this.view = match result {
-                    Ok((paper, origin, items)) => {
+                    Ok((paper, origin, items, saved)) => {
                         eprintln!(
                             "opened {} ({origin:?}) in {:?}",
                             paper.meta.id,
                             started.elapsed()
                         );
+                        let missing: Vec<_> = paper_view::figures(&items)
+                            .filter(|f| !saved.contains(&f.path))
+                            .map(|f| (f.src.clone(), f.path.clone()))
+                            .collect();
+                        let view = cx.new(|_| PaperView::new(items, saved));
+                        this.figures = Some(download_figures(
+                            paper.meta.id,
+                            missing,
+                            view.clone(),
+                            client,
+                            store,
+                            window,
+                            cx,
+                        ));
                         View::Paper {
                             title: paper.meta.title.clone().into(),
-                            view: cx.new(|_| PaperView::new(items)),
+                            view,
                         }
                     }
                     Err(e) => View::Error(e.to_string().into()),
@@ -209,6 +229,34 @@ impl Reader {
             View::Paper { view, .. } => div().flex_1().min_h_0().child(view.clone()),
         }
     }
+}
+
+/// Downloads each missing figure once (the client's rate limit spaces them), showing each as
+/// soon as its file is saved. A failed figure keeps its placeholder.
+fn download_figures(
+    id: ArxivId,
+    missing: Vec<(String, Arc<Path>)>,
+    view: Entity<PaperView>,
+    client: Arc<Client>,
+    store: Arc<Store>,
+    window: &Window,
+    cx: &mut Context<Reader>,
+) -> Task<()> {
+    cx.spawn_in(window, async move |_, cx| {
+        for (src, path) in missing {
+            let (client, store, id) = (client.clone(), store.clone(), id.clone());
+            let fetched = tokio_bridge::spawn(async move {
+                let bytes = client.fetch_bytes(&src).await?;
+                store.write_figure(&id, &src, &bytes)?;
+                Ok::<_, load::LoadError>(())
+            })
+            .await;
+            match fetched {
+                Ok(()) => view.update(cx, |view, cx| view.figure_saved(path, cx)),
+                Err(e) => eprintln!("figure not downloaded: {e}"),
+            }
+        }
+    })
 }
 
 impl Focusable for Reader {

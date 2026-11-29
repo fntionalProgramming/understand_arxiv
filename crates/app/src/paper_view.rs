@@ -3,14 +3,15 @@
 //! [`prepare`] turns the paper into display items once per open, off the UI thread; rendering
 //! only lays out the blocks near the viewport (gpui's virtualized `list`).
 
-use std::{ops::Range, sync::Arc};
+use std::{collections::HashSet, ops::Range, path::Path, sync::Arc};
 
-use document::{BlockKind, Image, Span};
+use document::{BlockKind, Span};
 use gpui::{
-    AnyElement, Context, FontStyle, FontWeight, HighlightStyle, ListAlignment, ListState,
-    SharedString, StyledText, UnderlineStyle, Window, div, list, prelude::*, px, relative,
+    AnyElement, Context, FontStyle, FontWeight, HighlightStyle, ImageSource, ListAlignment,
+    ListState, SharedString, StyledImage, StyledText, UnderlineStyle, Window, div, img, list,
+    prelude::*, px, relative,
 };
-use store::Paper;
+use store::{Paper, Store};
 
 use crate::theme::Theme;
 
@@ -23,6 +24,14 @@ pub struct Rich {
     styles: Vec<(Range<usize>, HighlightStyle)>,
     /// Ranges shown in the monospace font (math, as raw LaTeX in Phase 1).
     mono: Vec<Range<usize>>,
+}
+
+/// One image of a figure: where it lives on arXiv and where its local copy goes.
+pub struct Figure {
+    pub src: String,
+    pub path: Arc<Path>,
+    width: Option<u32>,
+    height: Option<u32>,
 }
 
 pub enum Item {
@@ -41,7 +50,7 @@ pub enum Item {
         rich: Rich,
     },
     Figure {
-        images: Vec<Image>,
+        images: Vec<Figure>,
         caption: Rich,
     },
     Table {
@@ -58,62 +67,72 @@ pub enum Item {
     },
 }
 
-/// One display item per block, plus the title. Pure; call it off the UI thread.
-pub fn prepare(paper: &Paper) -> Vec<Item> {
+/// One display item per block, plus the title. Call it off the UI thread.
+pub fn prepare(paper: &Paper, store: &Store) -> Vec<Item> {
     let mut items = vec![Item::Title {
         title: paper.meta.title.clone().into(),
         authors: paper.meta.authors.join(", ").into(),
     }];
-    items.extend(paper.doc.blocks.iter().map(|block| match &block.kind {
-        BlockKind::Heading {
-            level,
-            number,
-            spans,
-        } => {
-            let mut all = number
-                .iter()
-                .map(|n| Span::Text(format!("{n}  ")))
-                .collect::<Vec<_>>();
-            all.extend(spans.iter().cloned());
-            Item::Heading {
-                level: *level,
-                rich: rich(&all),
+    items.extend(paper.doc.blocks.iter().map(|block| {
+        match &block.kind {
+            BlockKind::Heading {
+                level,
+                number,
+                spans,
+            } => {
+                let mut all = number
+                    .iter()
+                    .map(|n| Span::Text(format!("{n}  ")))
+                    .collect::<Vec<_>>();
+                all.extend(spans.iter().cloned());
+                Item::Heading {
+                    level: *level,
+                    rich: rich(&all),
+                }
             }
+            BlockKind::Paragraph(spans) => Item::Paragraph(rich(spans)),
+            BlockKind::ListItem {
+                depth,
+                marker,
+                spans,
+            } => Item::Bullet {
+                depth: *depth,
+                marker: marker.clone().into(),
+                rich: rich(spans),
+            },
+            BlockKind::Figure { images, caption } => Item::Figure {
+                images: images
+                    .iter()
+                    .map(|image| Figure {
+                        src: image.src.clone(),
+                        path: store.figure_path(&paper.meta.id, &image.src).into(),
+                        width: image.width,
+                        height: image.height,
+                    })
+                    .collect(),
+                caption: rich(caption),
+            },
+            BlockKind::Table { caption, rows } => Item::Table {
+                caption: rich(caption),
+                rows: rows.as_ref().map(|rows| {
+                    rows.iter()
+                        .map(|r| r.iter().map(|c| rich(c)).collect())
+                        .collect()
+                }),
+            },
+            BlockKind::DisplayMath { latex, number } => Item::Math {
+                latex: latex.clone().into(),
+                number: number.clone().map(Into::into),
+            },
+            BlockKind::Footnote { mark, spans } => Item::Note {
+                label: mark.clone().into(),
+                rich: rich(spans),
+            },
+            BlockKind::Reference { label, spans } => Item::Note {
+                label: label.clone().into(),
+                rich: rich(spans),
+            },
         }
-        BlockKind::Paragraph(spans) => Item::Paragraph(rich(spans)),
-        BlockKind::ListItem {
-            depth,
-            marker,
-            spans,
-        } => Item::Bullet {
-            depth: *depth,
-            marker: marker.clone().into(),
-            rich: rich(spans),
-        },
-        BlockKind::Figure { images, caption } => Item::Figure {
-            images: images.clone(),
-            caption: rich(caption),
-        },
-        BlockKind::Table { caption, rows } => Item::Table {
-            caption: rich(caption),
-            rows: rows.as_ref().map(|rows| {
-                rows.iter()
-                    .map(|r| r.iter().map(|c| rich(c)).collect())
-                    .collect()
-            }),
-        },
-        BlockKind::DisplayMath { latex, number } => Item::Math {
-            latex: latex.clone().into(),
-            number: number.clone().map(Into::into),
-        },
-        BlockKind::Footnote { mark, spans } => Item::Note {
-            label: mark.clone().into(),
-            rich: rich(spans),
-        },
-        BlockKind::Reference { label, spans } => Item::Note {
-            label: label.clone().into(),
-            rich: rich(spans),
-        },
     }));
     items
 }
@@ -174,24 +193,48 @@ fn flatten(spans: &[Span], style: HighlightStyle, text: &mut String, out: &mut R
     }
 }
 
+/// The figures whose files are already on disk. Does file I/O: call it off the UI thread.
+pub fn saved_figures(items: &[Item]) -> HashSet<Arc<Path>> {
+    figures(items)
+        .filter(|f| f.path.is_file())
+        .map(|f| f.path.clone())
+        .collect()
+}
+
+pub fn figures(items: &[Item]) -> impl Iterator<Item = &Figure> {
+    items.iter().flat_map(|item| match item {
+        Item::Figure { images, .. } => images.as_slice(),
+        _ => &[],
+    })
+}
+
 pub struct PaperView {
     items: Arc<Vec<Item>>,
+    /// Figures with a local file; the rest show placeholders until downloaded.
+    saved: Arc<HashSet<Arc<Path>>>,
     list: ListState,
 }
 
 impl PaperView {
-    pub fn new(items: Vec<Item>) -> Self {
+    pub fn new(items: Arc<Vec<Item>>, saved: HashSet<Arc<Path>>) -> Self {
         let list = ListState::new(items.len(), ListAlignment::Top, px(1000.));
         Self {
-            items: Arc::new(items),
+            items,
+            saved: Arc::new(saved),
             list,
         }
+    }
+
+    pub fn figure_saved(&mut self, path: Arc<Path>, cx: &mut Context<Self>) {
+        Arc::make_mut(&mut self.saved).insert(path);
+        cx.notify();
     }
 }
 
 impl Render for PaperView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let items = self.items.clone();
+        let saved = self.saved.clone();
         list(self.list.clone(), move |ix, window, _cx| {
             let theme = Theme::for_window(window);
             div()
@@ -203,7 +246,7 @@ impl Render for PaperView {
                     div()
                         .w(px(COLUMN_WIDTH))
                         .max_w_full()
-                        .child(render_item(&items[ix], theme)),
+                        .child(render_item(&items[ix], &saved, theme)),
                 )
                 .into_any_element()
         })
@@ -217,7 +260,7 @@ fn styled(rich: &Rich) -> StyledText {
         .with_font_family_overrides(rich.mono.iter().map(|r| (r.clone(), MONO_FONT.into())))
 }
 
-fn render_item(item: &Item, theme: Theme) -> AnyElement {
+fn render_item(item: &Item, saved: &HashSet<Arc<Path>>, theme: Theme) -> AnyElement {
     let block = div()
         .pb(px(14.))
         .text_size(px(15.))
@@ -272,7 +315,11 @@ fn render_item(item: &Item, theme: Theme) -> AnyElement {
             .flex_col()
             .items_center()
             .gap_2()
-            .children(images.iter().map(|image| figure_placeholder(image, theme)))
+            .children(
+                images
+                    .iter()
+                    .map(|figure| figure_image(figure, saved, theme)),
+            )
             .child(
                 div()
                     .text_size(px(13.))
@@ -360,20 +407,32 @@ fn render_item(item: &Item, theme: Theme) -> AnyElement {
     }
 }
 
-/// A box of the image's aspect ratio, shown until the figure file is on disk.
-fn figure_placeholder(image: &Image, theme: Theme) -> AnyElement {
-    let (width, height) = display_size(image);
-    div()
+/// The figure from its local file (decoded off the UI thread by gpui), or a box of its aspect
+/// ratio while it downloads.
+fn figure_image(figure: &Figure, saved: &HashSet<Arc<Path>>, theme: Theme) -> AnyElement {
+    let (width, height) = display_size(figure.width, figure.height);
+    let placeholder = move || {
+        div()
+            .w(px(width))
+            .h(px(height))
+            .rounded_md()
+            .bg(theme.surface)
+            .into_any_element()
+    };
+    if !saved.contains(&figure.path) {
+        return placeholder();
+    }
+    img(ImageSource::from(figure.path.clone()))
         .w(px(width))
         .h(px(height))
-        .rounded_md()
-        .bg(theme.surface)
+        .with_loading(placeholder)
+        .with_fallback(placeholder)
         .into_any_element()
 }
 
 /// Fit the image into the column, keeping its aspect ratio (4:3 when the page didn't say).
-fn display_size(image: &Image) -> (f32, f32) {
-    let (w, h) = match (image.width, image.height) {
+fn display_size(width: Option<u32>, height: Option<u32>) -> (f32, f32) {
+    let (w, h) = match (width, height) {
         (Some(w), Some(h)) if w > 0 && h > 0 => (w as f32, h as f32),
         _ => (COLUMN_WIDTH, COLUMN_WIDTH * 0.75),
     };
@@ -408,17 +467,57 @@ mod tests {
     }
 
     #[test]
-    fn figures_fit_the_column() {
-        let image = |w, h| Image {
-            src: String::new(),
-            width: w,
-            height: h,
+    fn saved_figures_are_the_ones_on_disk() {
+        use arxiv::{Metadata, parse_id};
+        use document::{Block, Document, Image};
+        let image = |name: &str| Image {
+            src: format!("https://arxiv.org/html/2402.08954v1/{name}"),
+            width: None,
+            height: None,
         };
+        let meta = Metadata {
+            id: parse_id("2402.08954v1").unwrap(),
+            title: String::new(),
+            authors: vec![],
+            abstract_text: String::new(),
+            categories: vec![],
+            published: String::new(),
+            updated: String::new(),
+        };
+        let figure = Block {
+            id: "S1.F1".into(),
+            kind: BlockKind::Figure {
+                images: vec![image("a.png"), image("b.png")],
+                caption: vec![],
+            },
+        };
+        let paper = Paper {
+            meta,
+            doc: Document {
+                blocks: vec![figure],
+            },
+        };
+        let dir = std::env::temp_dir().join(format!("arxiv-figs-{}", std::process::id()));
+        let store = Store::at(&dir);
+        store
+            .write_figure(&paper.meta.id, &image("a.png").src, b"png")
+            .unwrap();
+
+        let items = prepare(&paper, &store);
+        let saved = saved_figures(&items);
+        let all: Vec<_> = figures(&items).map(|f| f.path.clone()).collect();
+        assert_eq!(all.len(), 2);
+        assert!(saved.contains(&all[0]) && !saved.contains(&all[1]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn figures_fit_the_column() {
         assert_eq!(
-            display_size(&image(Some(912), Some(1344))),
+            display_size(Some(912), Some(1344)),
             (680., 680. * 1344. / 912.)
         );
-        assert_eq!(display_size(&image(Some(300), Some(100))), (300., 100.));
-        assert_eq!(display_size(&image(None, None)), (680., 510.));
+        assert_eq!(display_size(Some(300), Some(100)), (300., 100.));
+        assert_eq!(display_size(None, None), (680., 510.));
     }
 }
