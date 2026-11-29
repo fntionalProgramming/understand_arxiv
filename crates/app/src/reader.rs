@@ -10,6 +10,7 @@ use gpui::{
 use store::Store;
 
 use crate::{
+    history::History,
     load,
     paper_view::{self, PaperView, Scroll},
     perf,
@@ -21,6 +22,7 @@ actions!(
     reader,
     [
         Paste,
+        Back,
         TogglePanel,
         ZoomIn,
         ZoomOut,
@@ -61,6 +63,7 @@ pub struct Reader {
     input_focus: FocusHandle,
     /// Why the typed link can't be opened (`field.invalid`), shown at the field.
     field_error: Option<SharedString>,
+    history: History,
     mode: Mode,
     /// The link input's text.
     input: String,
@@ -89,6 +92,7 @@ impl Reader {
             focus: cx.focus_handle(),
             input_focus: cx.focus_handle(),
             field_error: None,
+            history: History::default(),
             mode: Mode::Focus,
             input: String::new(),
             view: View::Empty,
@@ -108,6 +112,23 @@ impl Reader {
     pub fn open_input(&mut self, input: String, window: &mut Window, cx: &mut Context<Self>) {
         self.input = input;
         self.open(window, cx);
+    }
+
+    /// ⌘[ or the Back button: the previous paper (from disk), or the start screen.
+    fn back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        let showing_paper = matches!(self.view, View::Paper { .. });
+        match self.history.back(showing_paper) {
+            Some(id) => self.open_input(id.to_string(), window, cx),
+            None => {
+                self.view = View::Empty;
+                self.input.clear();
+                self.field_error = None;
+                self.loading = None;
+                self.figures = None;
+                window.focus(&self.input_focus, cx);
+                cx.notify();
+            }
+        }
     }
 
     /// ⌘V anywhere: paste replaces the input and opens it right away.
@@ -195,6 +216,7 @@ impl Reader {
                             .filter(|f| !saved.contains(&f.path))
                             .map(|f| (f.src.clone(), f.path.clone()))
                             .collect();
+                        this.history.opened(paper.meta.id.clone());
                         let view = cx.new(|_| PaperView::new(items, saved));
                         if perf::enabled() {
                             perf::after_open(view.clone(), started, window);
@@ -242,6 +264,23 @@ impl Reader {
             .bg(theme.surface)
             // The title bar is transparent, so this bar is what the user drags the window by.
             .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+            .when(!matches!(self.view, View::Empty), |bar| {
+                bar.child(
+                    div()
+                        .id("back")
+                        .flex_none()
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .text_sm()
+                        .text_color(theme.accent)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.divider))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, window, cx| this.back(&Back, window, cx)))
+                        .child("‹ Back"),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -468,6 +507,7 @@ impl Render for Reader {
             .key_context("Reader")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::back))
             .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
                 this.panel_open = !this.panel_open;
                 cx.notify();

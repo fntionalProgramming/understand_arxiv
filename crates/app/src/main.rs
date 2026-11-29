@@ -1,3 +1,4 @@
+mod history;
 mod load;
 mod paper_view;
 mod perf;
@@ -13,8 +14,8 @@ use gpui::{
 };
 
 use reader::{
-    Bottom, LineDown, LineUp, PageDown, PageUp, Paste, Reader, TogglePanel, Top, ZoomIn, ZoomOut,
-    ZoomReset,
+    Back, Bottom, LineDown, LineUp, PageDown, PageUp, Paste, Reader, TogglePanel, Top, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 
 actions!(app, [Quit]);
@@ -32,6 +33,7 @@ fn main() {
     gpui_platform::application().run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("cmd-v", Paste, None),
+            KeyBinding::new("cmd-[", Back, None),
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-j", TogglePanel, None),
             KeyBinding::new("cmd-=", ZoomIn, None),
