@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use arxiv::{Metadata, parse_id};
-use document::{Block, BlockKind, Document, Image, Span};
+use document::{Align, Block, BlockKind, Cell, Document, Grid, Image, Rule, Span};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -19,6 +19,9 @@ pub enum FormatError {
     Newer(u64),
     #[error("{0}")]
     Corrupt(String),
+    /// An older format the app can rebuild from the paper's saved HTML; carries its metadata.
+    #[error("it was saved in an older file format")]
+    Outdated(Box<Metadata>),
 }
 
 fn corrupt(reason: impl Into<String>) -> FormatError {
@@ -76,7 +79,7 @@ fn front_matter(front: &str) -> Result<Metadata, FormatError> {
     if format > u64::from(FORMAT_VERSION) {
         return Err(FormatError::Newer(format));
     }
-    if format != u64::from(FORMAT_VERSION) {
+    if format == 0 || format > u64::from(FORMAT_VERSION) {
         return Err(corrupt(format!("unknown format_version {format}")));
     }
     let id: String = field(&fields, "id")?;
@@ -84,7 +87,7 @@ fn front_matter(front: &str) -> Result<Metadata, FormatError> {
         Some(v) => format!("{id}v{v}"),
         None => id,
     };
-    Ok(Metadata {
+    let meta = Metadata {
         id: parse_id(&raw).map_err(|e| corrupt(e.to_string()))?,
         title: field(&fields, "title")?,
         authors: field(&fields, "authors")?,
@@ -92,7 +95,12 @@ fn front_matter(front: &str) -> Result<Metadata, FormatError> {
         categories: field(&fields, "categories")?,
         published: field(&fields, "published")?,
         updated: field(&fields, "updated")?,
-    })
+    };
+    // The front matter is the same in every version; only the body changed.
+    if format < u64::from(FORMAT_VERSION) {
+        return Err(FormatError::Outdated(Box::new(meta)));
+    }
+    Ok(meta)
 }
 
 /// One `<id> <kind>[ <json>] -->\n<markdown>` part.
@@ -187,17 +195,48 @@ fn block(part: &str) -> Result<Block, FormatError> {
         "table" => {
             let mut lines = content.split('\n');
             let caption = spans(lines.next().unwrap_or_default())?;
-            let rows = if attrs.get("complex") == Some(&Value::Bool(true)) {
-                None
-            } else {
-                // Line 1 of the grid is the `|---|` separator under the header row.
-                let rows = lines.enumerate().filter(|(i, _)| *i != 1);
-                Some(
-                    rows.map(|(_, l)| row(l).map_err(|e| bad(&e)))
-                        .collect::<Result<_, _>>()?,
-                )
-            };
-            BlockKind::Table { caption, rows }
+            let meta: Vec<Vec<Vec<Value>>> =
+                serde_json::from_value(attrs.get("grids").cloned().unwrap_or_default())
+                    .map_err(|_| bad("bad table attributes"))?;
+            let rest: Vec<&str> = lines.collect();
+            let chunks: Vec<&[&str]> = rest
+                .split(|l| l.is_empty())
+                .filter(|c| !c.is_empty())
+                .collect();
+            if chunks.len() != meta.len() {
+                return Err(bad("table grids don't match their attributes"));
+            }
+            let mut grids = Vec::new();
+            for (chunk, grid_meta) in chunks.into_iter().zip(meta) {
+                // Line 1 of a grid is the `|---|` separator under the first row.
+                let row_lines: Vec<&str> = chunk
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != 1)
+                    .map(|(_, l)| *l)
+                    .collect();
+                if row_lines.len() != grid_meta.len() {
+                    return Err(bad("table rows don't match their attributes"));
+                }
+                let mut rows = Vec::new();
+                for (line, row_meta) in row_lines.into_iter().zip(grid_meta) {
+                    let mut pipe_cells = row(line).map_err(|e| bad(&e))?.into_iter();
+                    let mut cells = Vec::new();
+                    for cell_meta in row_meta {
+                        let mut cell =
+                            cell_from_meta(&cell_meta).ok_or_else(|| bad("bad cell attributes"))?;
+                        cell.spans = pipe_cells.next().ok_or_else(|| bad("missing table cell"))?;
+                        // Skip the empty cells that pad a merged cell across its columns.
+                        for _ in 1..cell.colspan {
+                            pipe_cells.next();
+                        }
+                        cells.push(cell);
+                    }
+                    rows.push(cells);
+                }
+                grids.push(Grid { rows });
+            }
+            BlockKind::Table { caption, grids }
         }
         "math" => BlockKind::DisplayMath {
             latex: content
@@ -228,6 +267,30 @@ fn block(part: &str) -> Result<Block, FormatError> {
     Ok(Block {
         id: id.to_string(),
         kind,
+    })
+}
+
+fn cell_from_meta(meta: &Value) -> Option<Cell> {
+    let number = |key: &str, default: u64| meta.get(key).map_or(Some(default), Value::as_u64);
+    let rule = |key: &str| match number(key, 0)? {
+        0 => Some(Rule::None),
+        1 => Some(Rule::Thin),
+        2 => Some(Rule::Thick),
+        _ => None,
+    };
+    Some(Cell {
+        spans: Vec::new(),
+        colspan: u16::try_from(number("cs", 1)?).ok()?,
+        rowspan: u16::try_from(number("rs", 1)?).ok()?,
+        header: meta.get("h").and_then(Value::as_bool).unwrap_or(false),
+        align: match meta.get("a").and_then(Value::as_str) {
+            None => Align::Left,
+            Some("c") => Align::Center,
+            Some("r") => Align::Right,
+            Some(_) => return None,
+        },
+        rule_above: rule("t")?,
+        rule_below: rule("b")?,
     })
 }
 
@@ -401,7 +464,7 @@ mod tests {
     use super::*;
 
     const HAND_WRITTEN: &str = r#"---
-format_version: 1
+format_version: 2
 id: "math/0601001"
 version: 2
 title: "Codepth \"Two\""
@@ -427,11 +490,12 @@ a \\
 b
 $$
 
-<!-- block: S1.T1 table -->
+<!-- block: S1.T1 table {"grids":[[[{"h":true},{"h":true,"a":"c"}],[{"cs":2,"t":1}]]]} -->
 Table 1: \| pipes
+
 | _h_ | $|x|$ |
 |---|---|
-|  | 2 |
+| merged |  |
 
 ## Notes
 - my note
@@ -462,22 +526,31 @@ Table 1: \| pipes
             text: "x".into()
         }));
         assert!(matches!(kinds[2], BlockKind::DisplayMath { latex, .. } if latex == "a \\\\\nb"));
-        let BlockKind::Table {
-            caption,
-            rows: Some(rows),
-        } = kinds[3]
-        else {
+        let BlockKind::Table { caption, grids } = kinds[3] else {
             panic!()
         };
         assert_eq!(caption, &[Span::Text("Table 1: | pipes".into())]);
-        assert_eq!(rows[0][1], [Span::Math("|x|".into())]);
-        assert_eq!(rows[1], [vec![], vec![Span::Text("2".into())]]);
+        let rows = &grids[0].rows;
+        assert_eq!(rows[0][1].spans, [Span::Math("|x|".into())]);
+        assert!(rows[0][1].header && rows[0][1].align == Align::Center);
+        // The merged cell's padding isn't a cell of its own.
+        assert_eq!(rows[1].len(), 1);
+        assert_eq!((rows[1][0].colspan, rows[1][0].rule_above), (2, Rule::Thin));
     }
 
     #[test]
     fn newer_format_is_reported() {
-        let md = HAND_WRITTEN.replace("format_version: 1", "format_version: 7");
+        let md = HAND_WRITTEN.replace("format_version: 2", "format_version: 7");
         assert_eq!(from_markdown(&md).unwrap_err(), FormatError::Newer(7));
+    }
+
+    #[test]
+    fn older_format_is_reported_with_its_metadata() {
+        let md = HAND_WRITTEN.replace("format_version: 2", "format_version: 1");
+        let Err(FormatError::Outdated(meta)) = from_markdown(&md) else {
+            panic!("a version 1 file should be reported as outdated");
+        };
+        assert_eq!(meta.id.to_string(), "math/0601001v2");
     }
 
     #[test]

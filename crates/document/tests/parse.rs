@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use document::{Block, BlockKind, Document, Span, parse_html};
+use document::{Align, Block, BlockKind, Cell, Document, Grid, Rule, Span, parse_html};
 
 const FIXTURES: &[&str] = &[
     "1706.03762v7",
@@ -171,29 +171,77 @@ fn figures_have_absolute_images_and_caption() {
 }
 
 #[test]
-fn simple_tables_are_grids_and_merged_cells_are_placeholders() {
+fn tables_keep_merged_cells_headers_and_rules() {
     let doc = parse("1706.03762v7");
-    let BlockKind::Table { caption, rows } = &block(&doc, "S6.T3").kind else {
+    let BlockKind::Table { caption, grids } = &block(&doc, "S6.T3").kind else {
         panic!("S6.T3 is not a table");
     };
-    assert!(rows.is_none(), "Table 3 has rowspans");
     assert!(matches!(&caption[0], Span::Text(t) if t.starts_with("Table 3: Variations")));
+    assert_eq!(grids.len(), 1);
+    let cells: Vec<&Cell> = grids[0].rows.iter().flatten().collect();
+    assert!(
+        cells.iter().any(|c| c.rowspan == 2),
+        "Table 3 merges cells across rows"
+    );
+    assert!(
+        cells
+            .iter()
+            .any(|c| c.rule_above != Rule::None || c.rule_below != Rule::None)
+    );
+    assert!(cells.iter().any(|c| c.align == Align::Center));
 
+    // Every Llama 2 table keeps its content: no placeholders, merged cells included.
     let doc = parse("2307.09288v2");
-    let tables: Vec<_> = doc
+    let grids: Vec<&Grid> = doc
         .blocks
         .iter()
-        .filter_map(|b| match &b.kind {
-            BlockKind::Table { rows, .. } => Some(rows),
-            _ => None,
+        .flat_map(|b| match &b.kind {
+            BlockKind::Table { grids, .. } => grids.iter().collect(),
+            _ => Vec::new(),
         })
         .collect();
-    assert!(tables.len() >= 40, "only {} tables", tables.len());
-    let grid = tables
+    // 54 top-level tabulars in the source, one of them empty (24 more are nested in cells).
+    assert_eq!(grids.len(), 53);
+    assert!(grids.iter().all(|g| !g.rows.is_empty()));
+    let merged = grids
         .iter()
-        .find_map(|r| r.as_ref())
-        .expect("a simple table");
-    assert!(grid.len() > 1 && grid.iter().all(|row| !row.is_empty()));
+        .filter(|g| {
+            g.rows
+                .iter()
+                .flatten()
+                .any(|c| c.colspan > 1 || c.rowspan > 1)
+        })
+        .count();
+    assert!(merged >= 20, "only {merged} grids with merged cells");
+}
+
+#[test]
+fn nested_tabulars_stay_inside_their_cell() {
+    let html = r#"<article class="ltx_document"><figure id="T1" class="ltx_table">
+        <table class="ltx_tabular"><tr>
+          <td class="ltx_td ltx_th">a</td>
+          <td class="ltx_td"><table class="ltx_tabular"><tr><td>b1</td></tr><tr><td>b2</td></tr></table></td>
+        </tr></table></figure></article>"#;
+    let doc = parse_html(html).unwrap();
+    let BlockKind::Table { grids, .. } = &doc.blocks[0].kind else {
+        panic!("not a table");
+    };
+    assert_eq!(grids.len(), 1, "the inner tabular isn't a grid of its own");
+    assert_eq!(
+        grids[0].rows.len(),
+        1,
+        "the inner rows don't become outer rows"
+    );
+    let row = &grids[0].rows[0];
+    assert!(row[0].header);
+    assert_eq!(
+        Block {
+            id: String::new(),
+            kind: BlockKind::Paragraph(row[1].spans.clone())
+        }
+        .plain_text(),
+        "b1b2"
+    );
 }
 
 #[test]
@@ -289,10 +337,10 @@ fn inline_content_never_spans_lines() {
     for name in FIXTURES {
         for b in &parse(name).blocks {
             match &b.kind {
-                BlockKind::Table { caption, rows } => {
+                BlockKind::Table { caption, grids } => {
                     check(caption, name);
-                    for cell in rows.iter().flatten().flatten() {
-                        check(cell, name);
+                    for cell in grids.iter().flat_map(|g| g.rows.iter().flatten()) {
+                        check(&cell.spans, name);
                     }
                 }
                 BlockKind::Heading { spans, .. }

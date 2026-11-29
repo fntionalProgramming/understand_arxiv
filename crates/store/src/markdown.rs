@@ -2,7 +2,7 @@
 //!
 //! ```markdown
 //! ---
-//! format_version: 1
+//! format_version: 2
 //! id: "2402.08954"
 //! title: "…"                         (every value is JSON, which is also valid YAML)
 //! ---
@@ -21,12 +21,13 @@
 //! Each block is a marker comment (id, kind, and JSON for anything the Markdown alone can't say
 //! unambiguously) followed by its Markdown. Text escapes `\ * _ $ [ ] | <` with a backslash.
 
-use document::{Block, BlockKind, Span};
+use document::{Align, Block, BlockKind, Cell, Rule, Span};
 use serde_json::{Value, json};
 
 use crate::Paper;
 
-pub const FORMAT_VERSION: u32 = 1;
+/// 2: tables keep merged cells, headers, alignment and rules (1 had a "complex" placeholder).
+pub const FORMAT_VERSION: u32 = 2;
 
 pub(crate) const NOTES_HEADING: &str = "## Notes";
 
@@ -106,22 +107,30 @@ fn block_parts(block: &Block) -> (&'static str, Option<Value>, String) {
             }
             ("figure", Some(json!({ "sizes": sizes })), lines.join("\n"))
         }
-        BlockKind::Table { caption, rows } => {
+        BlockKind::Table { caption, grids } => {
+            // The caption, then each grid after a blank line as a pipe table. A merged cell is
+            // padded with empty cells across its columns so editors still line the table up;
+            // spans, headers, alignment and rules go in the attributes.
             let mut lines = vec![inline(caption)];
-            match rows {
-                None => lines.push("*(This table is too complex to show here.)*".into()),
-                Some(rows) => {
-                    for (i, row) in rows.iter().enumerate() {
-                        let cells: Vec<_> = row.iter().map(|c| inline(c)).collect();
-                        lines.push(format!("| {} |", cells.join(" | ")));
-                        if i == 0 {
-                            lines.push(format!("|{}", "---|".repeat(row.len())));
-                        }
+            let mut meta = Vec::new();
+            for grid in grids {
+                lines.push(String::new());
+                let mut grid_meta = Vec::new();
+                for (i, row) in grid.rows.iter().enumerate() {
+                    let mut cells = Vec::new();
+                    for cell in row {
+                        cells.push(inline(&cell.spans));
+                        cells.extend((1..cell.colspan).map(|_| String::new()));
                     }
+                    lines.push(format!("| {} |", cells.join(" | ")));
+                    if i == 0 {
+                        lines.push(format!("|{}", "---|".repeat(cells.len())));
+                    }
+                    grid_meta.push(row.iter().map(cell_meta).collect::<Vec<_>>());
                 }
+                meta.push(grid_meta);
             }
-            let attrs = rows.is_none().then(|| json!({ "complex": true }));
-            ("table", attrs, lines.join("\n"))
+            ("table", Some(json!({ "grids": meta })), lines.join("\n"))
         }
         BlockKind::DisplayMath { latex, number } => {
             let attrs = number.as_ref().map(|n| json!({ "number": n }));
@@ -136,6 +145,33 @@ fn block_parts(block: &Block) -> (&'static str, Option<Value>, String) {
             ("reference", Some(json!({ "label": label })), md)
         }
     }
+}
+
+/// A cell's layout, leaving out defaults (one column, one row, data cell, left, no rules).
+fn cell_meta(cell: &Cell) -> Value {
+    let mut meta = serde_json::Map::new();
+    if cell.colspan != 1 {
+        meta.insert("cs".into(), json!(cell.colspan));
+    }
+    if cell.rowspan != 1 {
+        meta.insert("rs".into(), json!(cell.rowspan));
+    }
+    if cell.header {
+        meta.insert("h".into(), json!(true));
+    }
+    match cell.align {
+        Align::Left => {}
+        Align::Center => _ = meta.insert("a".into(), json!("c")),
+        Align::Right => _ = meta.insert("a".into(), json!("r")),
+    }
+    for (key, rule) in [("t", cell.rule_above), ("b", cell.rule_below)] {
+        match rule {
+            Rule::None => {}
+            Rule::Thin => _ = meta.insert(key.into(), json!(1)),
+            Rule::Thick => _ = meta.insert(key.into(), json!(2)),
+        }
+    }
+    Value::Object(meta)
 }
 
 /// `- ` for bullets, the printed marker otherwise, indented two spaces per level.
@@ -226,7 +262,7 @@ mod tests {
     #[test]
     fn front_matter_values_are_json_lines() {
         let md = to_markdown(&paper(vec![]));
-        assert!(md.starts_with("---\nformat_version: 1\nid: \"2402.08954\"\nversion: 1\n"));
+        assert!(md.starts_with("---\nformat_version: 2\nid: \"2402.08954\"\nversion: 1\n"));
         assert!(md.contains("\ntitle: \"Say \\\"hi\\\": a título\\nsplit\"\n"));
         assert!(md.contains("\nauthors: [\"A. Author\",\"B. Ñandú\"]\n"));
         assert!(md.contains("\nurl: \"https://arxiv.org/abs/2402.08954v1\"\n---\n"));

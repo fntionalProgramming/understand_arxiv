@@ -121,8 +121,8 @@ fn bodies(item: &Item) -> Vec<&Body> {
         | Item::Bullet { body, .. }
         | Item::Note { body, .. } => vec![body],
         Item::Figure { caption, .. } => vec![caption],
-        Item::Table { caption, rows } => std::iter::once(caption)
-            .chain(rows.iter().flatten().flatten())
+        Item::Table { caption, grids } => std::iter::once(caption)
+            .chain(grids.iter().flat_map(|g| g.cells.iter().map(|c| &c.body)))
             .collect(),
         Item::Title { .. } | Item::Math { .. } => Vec::new(),
     }
@@ -241,6 +241,87 @@ fn link_style(style: HighlightStyle) -> HighlightStyle {
     }
 }
 
+/// One tabular laid out for gpui's grid: every cell with its row, column and spans.
+pub struct TableGrid {
+    /// Unique per table on the page, for the grid's sideways scroll state.
+    key: SharedString,
+    columns: u16,
+    cells: Vec<TableCell>,
+}
+
+pub struct TableCell {
+    body: Body,
+    row: u16,
+    col: u16,
+    colspan: u16,
+    rowspan: u16,
+    header: bool,
+    align: document::Align,
+    rule_above: document::Rule,
+    rule_below: document::Rule,
+}
+
+/// Where each cell goes, in reading order: the first free slot in its row after the cells to its
+/// left, skipping slots taken by merged cells from rows above. Also returns the column count.
+fn place(rows: &[Vec<document::Cell>]) -> (u16, Vec<(u16, u16)>) {
+    let mut taken: Vec<Vec<bool>> = Vec::new();
+    let mut slots = Vec::new();
+    let mut columns = 0;
+    for (r, row) in rows.iter().enumerate() {
+        let mut c = 0;
+        for cell in row {
+            while taken
+                .get(r)
+                .and_then(|t| t.get(c))
+                .copied()
+                .unwrap_or(false)
+            {
+                c += 1;
+            }
+            slots.push((r as u16, c as u16));
+            for rr in r..r + usize::from(cell.rowspan) {
+                if taken.len() <= rr {
+                    taken.resize(rr + 1, Vec::new());
+                }
+                let cols = &mut taken[rr];
+                if cols.len() < c + usize::from(cell.colspan) {
+                    cols.resize(c + usize::from(cell.colspan), false);
+                }
+                cols[c..c + usize::from(cell.colspan)].fill(true);
+            }
+            c += usize::from(cell.colspan);
+            columns = columns.max(c);
+        }
+    }
+    (columns as u16, slots)
+}
+
+fn table_grid(key: String, grid: &document::Grid) -> TableGrid {
+    let (columns, slots) = place(&grid.rows);
+    let cells = grid
+        .rows
+        .iter()
+        .flatten()
+        .zip(slots)
+        .map(|(cell, (row, col))| TableCell {
+            body: body(&cell.spans, SMALL),
+            row,
+            col,
+            colspan: cell.colspan,
+            rowspan: cell.rowspan,
+            header: cell.header,
+            align: cell.align,
+            rule_above: cell.rule_above,
+            rule_below: cell.rule_below,
+        })
+        .collect();
+    TableGrid {
+        key: key.into(),
+        columns,
+        cells,
+    }
+}
+
 pub enum Item {
     Title {
         title: SharedString,
@@ -262,7 +343,7 @@ pub enum Item {
     },
     Table {
         caption: Body,
-        rows: Option<Vec<Vec<Body>>>,
+        grids: Vec<TableGrid>,
     },
     Math {
         latex: SharedString,
@@ -318,13 +399,13 @@ pub fn prepare(paper: &Paper) -> Vec<Item> {
                     .collect(),
                 caption: body(caption, SMALL),
             },
-            BlockKind::Table { caption, rows } => Item::Table {
+            BlockKind::Table { caption, grids } => Item::Table {
                 caption: body(caption, SMALL),
-                rows: rows.as_ref().map(|rows| {
-                    rows.iter()
-                        .map(|r| r.iter().map(|c| body(c, SMALL)).collect())
-                        .collect()
-                }),
+                grids: grids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, g)| table_grid(format!("{}#{i}", block.id), g))
+                    .collect(),
             },
             BlockKind::DisplayMath { latex, number } => Item::Math {
                 latex: latex.clone().into(),
@@ -708,49 +789,22 @@ fn render_item(
                     .child(render_body(caption, formulas, metrics)),
             )
             .into_any_element(),
-        Item::Table { caption, rows } => {
-            let grid = match rows {
-                None => div()
-                    .p_3()
+        Item::Table { caption, grids } => block
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
                     .text_size(px(SMALL.size * zoom))
                     .text_color(theme.muted)
-                    .bg(theme.surface)
-                    .rounded_md()
-                    .child("This table is too complex to show here. See the paper on arXiv.")
-                    .into_any_element(),
-                Some(rows) => div()
-                    .flex()
-                    .flex_col()
-                    .text_size(px(SMALL.size * zoom))
-                    .children(rows.iter().map(|row| {
-                        div()
-                            .flex()
-                            .border_b_1()
-                            .border_color(theme.divider)
-                            .children(row.iter().map(|cell| {
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .px_1()
-                                    .py(px(3.))
-                                    .child(render_body(cell, formulas, metrics))
-                            }))
-                    }))
-                    .into_any_element(),
-            };
-            block
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(px(SMALL.size * zoom))
-                        .text_color(theme.muted)
-                        .child(render_body(caption, formulas, metrics)),
-                )
-                .child(grid)
-                .into_any_element()
-        }
+                    .child(render_body(caption, formulas, metrics)),
+            )
+            .children(
+                grids
+                    .iter()
+                    .map(|grid| render_table(grid, formulas, metrics, theme)),
+            )
+            .into_any_element(),
         Item::Math { latex, number } => block
             .flex()
             .items_center()
@@ -845,6 +899,61 @@ fn flow(pieces: &[Piece], ty: Type, formulas: &Formulas, metrics: Metrics) -> An
         .gap_y(px(deepest))
         .pb(px(deepest))
         .children(children)
+        .into_any_element()
+}
+
+/// A tabular as a gpui grid: columns shrink to their content and share spare width, merged cells
+/// span their rows and columns, and the source's rules (`\hline`, booktabs) become borders. A
+/// table wider than the column scrolls sideways in its own box.
+fn render_table(
+    grid: &TableGrid,
+    formulas: &Formulas,
+    metrics: Metrics,
+    theme: Theme,
+) -> AnyElement {
+    use document::{Align, Rule};
+    let cells = grid.cells.iter().map(|cell| {
+        let mut slot = div()
+            .col_start(cell.col as i16 + 1)
+            .col_span(cell.colspan)
+            .row_start(cell.row as i16 + 1)
+            .row_span(cell.rowspan)
+            .px_2()
+            .py(px(3.))
+            .flex()
+            .items_center()
+            .border_color(theme.muted);
+        slot = match cell.align {
+            Align::Left => slot,
+            Align::Center => slot.justify_center(),
+            Align::Right => slot.justify_end(),
+        };
+        slot = match cell.rule_above {
+            Rule::None => slot,
+            Rule::Thin => slot.border_t_1(),
+            Rule::Thick => slot.border_t_2(),
+        };
+        slot = match cell.rule_below {
+            Rule::None => slot,
+            Rule::Thin => slot.border_b_1(),
+            Rule::Thick => slot.border_b_2(),
+        };
+        if cell.header {
+            slot = slot.font_weight(FontWeight::SEMIBOLD);
+        }
+        slot.child(render_body(&cell.body, formulas, metrics))
+    });
+    div()
+        .id(gpui::ElementId::Name(grid.key.clone()))
+        .w_full()
+        .overflow_x_scroll()
+        .child(
+            div()
+                .grid()
+                .grid_cols_min_content(grid.columns.max(1))
+                .text_size(px(SMALL.size * metrics.zoom))
+                .children(cells),
+        )
         .into_any_element()
 }
 
@@ -1006,7 +1115,21 @@ mod tests {
             },
             Item::Table {
                 caption: body(&math("z"), SMALL),
-                rows: Some(vec![vec![body(&math("x"), SMALL), body(&math("w"), SMALL)]]),
+                grids: vec![table_grid(
+                    "T#0".into(),
+                    &document::Grid {
+                        rows: vec![vec![
+                            document::Cell {
+                                spans: math("x"),
+                                ..Default::default()
+                            },
+                            document::Cell {
+                                spans: math("w"),
+                                ..Default::default()
+                            },
+                        ]],
+                    },
+                )],
             },
             Item::Math {
                 latex: "E".into(),
@@ -1057,6 +1180,29 @@ mod tests {
         }));
         // Table 1's cells.
         assert!(wanted.iter().any(|f| f.latex == r"O(n^{2}\cdot d)"));
+    }
+
+    #[test]
+    fn merged_cells_take_their_slots() {
+        let cell = |colspan, rowspan| document::Cell {
+            colspan,
+            rowspan,
+            ..Default::default()
+        };
+        // | A (2 rows) | B | C     |      row 0
+        // |            | D (2 cols) |     row 1: D starts after A's slot
+        // | E | F | G |                   row 2
+        let rows = vec![
+            vec![cell(1, 2), cell(1, 1), cell(1, 1)],
+            vec![cell(2, 1)],
+            vec![cell(1, 1), cell(1, 1), cell(1, 1)],
+        ];
+        let (columns, slots) = place(&rows);
+        assert_eq!(columns, 3);
+        assert_eq!(
+            slots,
+            [(0, 0), (0, 1), (0, 2), (1, 1), (2, 0), (2, 1), (2, 2)]
+        );
     }
 
     #[test]

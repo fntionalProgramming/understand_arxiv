@@ -36,10 +36,10 @@ pub enum BlockKind {
         images: Vec<Image>,
         caption: Vec<Span>,
     },
-    /// `rows` is `None` for a table too complex for a simple grid (merged cells, nesting).
+    /// One or more tabulars (side by side in the source) sharing a caption.
     Table {
         caption: Vec<Span>,
-        rows: Option<Vec<Vec<Vec<Span>>>>,
+        grids: Vec<Grid>,
     },
     /// LaTeX source of a display equation; `number` is the printed tag, e.g. `(1)`.
     DisplayMath {
@@ -55,6 +55,56 @@ pub enum BlockKind {
         label: String,
         spans: Vec<Span>,
     },
+}
+
+/// One tabular: rows of cells as written in the source (a merged cell appears once, with its spans).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Grid {
+    pub rows: Vec<Vec<Cell>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cell {
+    pub spans: Vec<Span>,
+    pub colspan: u16,
+    pub rowspan: u16,
+    /// A header cell (`th`, or LaTeXML's `ltx_th`).
+    pub header: bool,
+    pub align: Align,
+    /// Horizontal rules drawn on the cell's edges (`\hline`, booktabs).
+    pub rule_above: Rule,
+    pub rule_below: Rule,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Self {
+            spans: Vec::new(),
+            colspan: 1,
+            rowspan: 1,
+            header: false,
+            align: Align::Left,
+            rule_above: Rule::None,
+            rule_below: Rule::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rule {
+    #[default]
+    None,
+    Thin,
+    /// booktabs' `\toprule` / `\bottomrule`.
+    Thick,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

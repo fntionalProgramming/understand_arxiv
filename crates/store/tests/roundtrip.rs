@@ -3,7 +3,7 @@
 use std::fs;
 
 use arxiv::{Metadata, parse_id};
-use document::{Block, BlockKind, Document, Image, Span, parse_html};
+use document::{Align, Block, BlockKind, Cell, Document, Grid, Image, Rule, Span, parse_html};
 use store::{Paper, Store};
 
 const FIXTURES: &[&str] = &[
@@ -165,25 +165,66 @@ fn awkward_content_round_trips() {
             "S1.T1",
             BlockKind::Table {
                 caption: vec![text("| leading pipe")],
-                rows: Some(vec![
-                    vec![tricky.clone(), vec![]],
-                    vec![vec![Span::Math("p(a|b)".into())], vec![text("---")]],
-                    vec![vec![text("ragged")]],
-                ]),
+                grids: vec![Grid {
+                    rows: vec![
+                        vec![
+                            Cell {
+                                spans: tricky.clone(),
+                                header: true,
+                                rule_above: Rule::Thick,
+                                ..Cell::default()
+                            },
+                            Cell::default(),
+                        ],
+                        vec![
+                            Cell {
+                                spans: vec![Span::Math("p(a|b)".into())],
+                                colspan: 2,
+                                rowspan: 3,
+                                align: Align::Center,
+                                rule_below: Rule::Thin,
+                                ..Cell::default()
+                            },
+                            Cell {
+                                spans: vec![text("---")],
+                                align: Align::Right,
+                                ..Cell::default()
+                            },
+                        ],
+                        vec![Cell {
+                            spans: vec![text("ragged")],
+                            ..Cell::default()
+                        }],
+                    ],
+                }],
             },
         ),
         block(
             "S1.T2",
             BlockKind::Table {
                 caption: vec![],
-                rows: None,
+                grids: vec![
+                    Grid {
+                        rows: vec![vec![Cell {
+                            spans: vec![text("left grid")],
+                            ..Cell::default()
+                        }]],
+                    },
+                    Grid {
+                        rows: vec![vec![Cell {
+                            spans: vec![text("right grid")],
+                            colspan: 3,
+                            ..Cell::default()
+                        }]],
+                    },
+                ],
             },
         ),
         block(
             "S1.T3",
             BlockKind::Table {
-                caption: vec![],
-                rows: Some(vec![]),
+                caption: vec![text("no grids")],
+                grids: vec![],
             },
         ),
         block(

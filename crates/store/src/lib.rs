@@ -98,6 +98,12 @@ impl Store {
         self.cache.put(&key, to_markdown(paper).as_bytes()).await
     }
 
+    /// The paper's HTML as fetched from arXiv, if it was kept.
+    pub async fn read_source(&self, id: &ArxivId) -> Result<Option<String>, StoreError> {
+        let bytes = self.cache.get(&source_key(id)).await?;
+        Ok(bytes.map(|b| String::from_utf8_lossy(&b).into_owned()))
+    }
+
     pub async fn write_source(&self, id: &ArxivId, html: &str) -> Result<(), StoreError> {
         self.cache.put(&source_key(id), html.as_bytes()).await
     }

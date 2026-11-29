@@ -36,11 +36,11 @@ fn at_least_95_percent_of_fixture_formulas_render() {
         for block in &doc.blocks {
             match &block.kind {
                 BlockKind::DisplayMath { latex, .. } => formulas.push((latex.clone(), true)),
-                BlockKind::Table { caption, rows } => {
+                BlockKind::Table { caption, grids } => {
                     let mut inline = Vec::new();
                     inline_math(caption, &mut inline);
-                    for cell in rows.iter().flatten().flatten() {
-                        inline_math(cell, &mut inline);
+                    for cell in grids.iter().flat_map(|g| g.rows.iter().flatten()) {
+                        inline_math(&cell.spans, &mut inline);
                     }
                     formulas.extend(inline.into_iter().map(|l| (l, false)));
                 }

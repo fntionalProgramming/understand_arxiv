@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use scraper::{ElementRef, Html, Node, Selector, node::Element};
 
-use crate::{Block, BlockKind, Document, Image, Span};
+use crate::{Align, Block, BlockKind, Cell, Document, Grid, Image, Rule, Span};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
@@ -105,12 +105,13 @@ impl Parser {
             "table" if class(e, "ltx_equation") => self.display_math(el),
             "figure" => self.figure(el),
             "table" if class(e, "ltx_tabular") => {
-                let rows = table_rows(&[el], |cell| finish(self.inline(cell)));
+                let grid = grid(el, |cell| finish(self.inline(cell)));
                 // Layout-only tabulars (rules, spacing) have no content worth a block.
-                if rows.as_ref().is_none_or(|r| !r.is_empty()) {
+                if !grid.rows.is_empty() {
                     let id = self.id_of(el);
                     let caption = Vec::new();
-                    self.push(id, BlockKind::Table { caption, rows });
+                    let grids = vec![grid];
+                    self.push(id, BlockKind::Table { caption, grids });
                 }
             }
             _ => self.children(el),
@@ -223,12 +224,19 @@ impl Parser {
             .find(|c| c.value().name() == "figcaption")
             .map(|c| finish(self.inline(c)))
             .unwrap_or_default();
+        // Top-level tabulars only: a tabular inside a cell is part of that cell's text.
         let tabulars: Vec<_> = descendants(el, "table")
-            .filter(|t| class(t.value(), "ltx_tabular"))
+            .filter(|t| {
+                class(t.value(), "ltx_tabular") && enclosing_table(*t).is_none_or(|o| o == el)
+            })
             .collect();
         let kind = if !tabulars.is_empty() {
-            let rows = table_rows(&tabulars, |cell| finish(self.inline(cell)));
-            BlockKind::Table { caption, rows }
+            let grids = tabulars
+                .into_iter()
+                .map(|t| grid(t, |cell| finish(self.inline(cell))))
+                .filter(|g| !g.rows.is_empty())
+                .collect();
+            BlockKind::Table { caption, grids }
         } else {
             let images: Vec<_> = descendants(el, "img").filter_map(image).collect();
             if images.is_empty() {
@@ -351,33 +359,67 @@ fn image(img: ElementRef) -> Option<Image> {
     })
 }
 
-/// A simple grid, or `None` when the table needs more than one: merged cells, several tabulars
-/// in one float, or a tabular nested in a cell.
-fn table_rows(
-    tabulars: &[ElementRef],
-    mut cell_spans: impl FnMut(ElementRef) -> Vec<Span>,
-) -> Option<Vec<Vec<Vec<Span>>>> {
-    let [table] = tabulars else { return None };
-    if descendants(*table, "table").count() > 1 {
-        return None;
-    }
+/// The nearest enclosing `table` element (or the float, for a top-level tabular), so rows and
+/// nested tabulars are attributed to the right table.
+fn enclosing_table(el: ElementRef<'_>) -> Option<ElementRef<'_>> {
+    el.ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|a| matches!(a.value().name(), "table" | "figure"))
+}
+
+/// A tabular's own rows (not those of a tabular nested in a cell) and their cells, with spans,
+/// header flags, alignment and horizontal rules as LaTeXML marks them.
+fn grid(table: ElementRef, mut cell_spans: impl FnMut(ElementRef) -> Vec<Span>) -> Grid {
     let mut rows = Vec::new();
-    for tr in descendants(*table, "tr") {
-        let mut row = Vec::new();
-        for cell in tr.children().filter_map(ElementRef::wrap) {
-            let merged = ["rowspan", "colspan"]
-                .iter()
-                .any(|a| cell.value().attr(a).is_some_and(|v| v != "1"));
-            if merged {
-                return None;
-            }
-            row.push(cell_spans(cell));
-        }
-        if row.iter().any(|cell| !cell.is_empty()) {
+    for tr in descendants(table, "tr").filter(|tr| enclosing_table(*tr) == Some(table)) {
+        let in_head = tr
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|a| a.value().name() == "thead");
+        let row: Vec<Cell> = tr
+            .children()
+            .filter_map(ElementRef::wrap)
+            .filter(|c| matches!(c.value().name(), "td" | "th"))
+            .map(|c| {
+                let e = c.value();
+                let span = |name| {
+                    e.attr(name)
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(1u16)
+                        .max(1)
+                };
+                let rule = |thin, thick| {
+                    if class(e, thick) {
+                        Rule::Thick
+                    } else if class(e, thin) {
+                        Rule::Thin
+                    } else {
+                        Rule::None
+                    }
+                };
+                Cell {
+                    spans: cell_spans(c),
+                    colspan: span("colspan"),
+                    rowspan: span("rowspan"),
+                    header: in_head || e.name() == "th" || class(e, "ltx_th"),
+                    align: if class(e, "ltx_align_center") {
+                        Align::Center
+                    } else if class(e, "ltx_align_right") {
+                        Align::Right
+                    } else {
+                        Align::Left
+                    },
+                    rule_above: rule("ltx_border_t", "ltx_border_tt"),
+                    rule_below: rule("ltx_border_b", "ltx_border_bb"),
+                }
+            })
+            .collect();
+        // Rows that only draw rules or spacing carry no cells worth showing.
+        if row.iter().any(|cell| !cell.spans.is_empty()) {
             rows.push(row);
         }
     }
-    Some(rows)
+    Grid { rows }
 }
 
 fn descendants<'a>(el: ElementRef<'a>, name: &'a str) -> impl Iterator<Item = ElementRef<'a>> {
