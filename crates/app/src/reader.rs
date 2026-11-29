@@ -4,12 +4,17 @@ use std::{sync::Arc, time::Instant};
 
 use arxiv::Client;
 use gpui::{
-    App, Context, FocusHandle, Focusable, KeyDownEvent, SharedString, Task, Window, actions, div,
-    prelude::*, px,
+    App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Task, Window,
+    actions, div, prelude::*, px,
 };
 use store::Store;
 
-use crate::{load, theme::Theme, tokio_bridge};
+use crate::{
+    load,
+    paper_view::{self, PaperView},
+    theme::Theme,
+    tokio_bridge,
+};
 
 actions!(reader, [Paste]);
 
@@ -24,7 +29,10 @@ pub enum Mode {
 enum View {
     Empty,
     Loading(SharedString),
-    Paper { title: SharedString, blocks: usize },
+    Paper {
+        title: SharedString,
+        view: Entity<PaperView>,
+    },
     Error(SharedString),
 }
 
@@ -53,11 +61,16 @@ impl Reader {
         }
     }
 
+    /// Opens `input` as if it had been pasted.
+    pub fn open_input(&mut self, input: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.input = input;
+        self.open(window, cx);
+    }
+
     /// ⌘V anywhere: paste replaces the input and opens it right away.
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.input = text.trim().to_string();
-            self.open(window, cx);
+            self.open_input(text.trim().to_string(), window, cx);
         }
     }
 
@@ -92,11 +105,16 @@ impl Reader {
         let (client, store) = (self.client.clone(), self.store.clone());
         let started = Instant::now();
         self.loading = Some(cx.spawn_in(window, async move |this, cx| {
-            let result =
-                tokio_bridge::spawn(async move { load::open(&client, &store, &input).await }).await;
+            // Fetch, parse and prepare the display items all off the UI thread.
+            let result = tokio_bridge::spawn(async move {
+                let (paper, origin) = load::open(&client, &store, &input).await?;
+                let items = paper_view::prepare(&paper);
+                Ok::<_, load::LoadError>((paper, origin, items))
+            })
+            .await;
             this.update_in(cx, |this, _window, cx| {
                 this.view = match result {
-                    Ok((paper, origin)) => {
+                    Ok((paper, origin, items)) => {
                         eprintln!(
                             "opened {} ({origin:?}) in {:?}",
                             paper.meta.id,
@@ -104,7 +122,7 @@ impl Reader {
                         );
                         View::Paper {
                             title: paper.meta.title.clone().into(),
-                            blocks: paper.doc.blocks.len(),
+                            view: cx.new(|_| PaperView::new(items)),
                         }
                     }
                     Err(e) => View::Error(e.to_string().into()),
@@ -188,7 +206,7 @@ impl Reader {
                     .text_color(theme.error)
                     .child(message.clone()),
             ),
-            View::Paper { blocks, .. } => centered.child(format!("{blocks} blocks")),
+            View::Paper { view, .. } => div().flex_1().min_h_0().child(view.clone()),
         }
     }
 }

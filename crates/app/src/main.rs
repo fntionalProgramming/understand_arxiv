@@ -1,4 +1,5 @@
 mod load;
+mod paper_view;
 mod reader;
 mod theme;
 mod tokio_bridge;
@@ -44,6 +45,10 @@ fn main() {
         let opened = cx.open_window(options, |window, cx| {
             let reader = cx.new(|cx| Reader::new(client, store, cx));
             window.focus(&reader.focus_handle(cx), cx);
+            // `arxiv-reader <link>` opens a paper at launch.
+            if let Some(link) = std::env::args().nth(1) {
+                reader.update(cx, |reader, cx| reader.open_input(link, window, cx));
+            }
             reader
         });
         if let Err(e) = opened {
