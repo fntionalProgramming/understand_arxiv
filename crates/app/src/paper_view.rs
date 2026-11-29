@@ -76,8 +76,8 @@ impl FormulaRef {
     }
 }
 
-/// Every formula once: display equations first, then inline ones (in paragraphs, lists,
-/// captions, table cells and notes) in reading order.
+/// Every formula once: display equations first, then inline ones (in headings, paragraphs,
+/// lists, captions, table cells and notes) in reading order.
 pub fn formulas(items: &[Item]) -> Vec<FormulaRef> {
     let display = items.iter().filter_map(|item| match item {
         Item::Math { latex, .. } => Some(FormulaRef {
@@ -113,12 +113,15 @@ pub fn formulas(items: &[Item]) -> Vec<FormulaRef> {
 /// The texts of an item that can hold inline math.
 fn bodies(item: &Item) -> Vec<&Body> {
     match item {
-        Item::Paragraph(body) | Item::Bullet { body, .. } | Item::Note { body, .. } => vec![body],
+        Item::Heading { body, .. }
+        | Item::Paragraph(body)
+        | Item::Bullet { body, .. }
+        | Item::Note { body, .. } => vec![body],
         Item::Figure { caption, .. } => vec![caption],
         Item::Table { caption, rows } => std::iter::once(caption)
             .chain(rows.iter().flatten().flatten())
             .collect(),
-        Item::Title { .. } | Item::Heading { .. } | Item::Math { .. } => Vec::new(),
+        Item::Title { .. } | Item::Math { .. } => Vec::new(),
     }
 }
 
@@ -137,7 +140,19 @@ const BODY: Type = Type {
 /// Captions, table cells and notes.
 const SMALL: Type = Type { size: 13., ..BODY };
 
-/// A text that can hold inline math: a paragraph, list item, caption, table cell or note.
+fn heading_type(level: u8) -> Type {
+    let size = match level {
+        1 => 21.,
+        2 => 18.,
+        _ => 16.,
+    };
+    Type {
+        size,
+        line_height: 1.3,
+    }
+}
+
+/// A text that can hold inline math: a heading, paragraph, list item, caption, table cell or note.
 pub enum Body {
     /// No math: one styled text, laid out by gpui's text system.
     Text(Rich),
@@ -230,7 +245,7 @@ pub enum Item {
     },
     Heading {
         level: u8,
-        rich: Rich,
+        body: Body,
     },
     Paragraph(Body),
     Bullet {
@@ -276,7 +291,7 @@ pub fn prepare(paper: &Paper) -> Vec<Item> {
                 all.extend(spans.iter().cloned());
                 Item::Heading {
                     level: *level,
-                    rich: rich(&all),
+                    body: body(&all, heading_type(*level)),
                 }
             }
             BlockKind::Paragraph(spans) => Item::Paragraph(body(spans, BODY)),
@@ -599,18 +614,14 @@ fn render_item(
             )
             .child(div().pt_2().text_color(theme.muted).child(authors.clone()))
             .into_any_element(),
-        Item::Heading { level, rich } => {
-            let size = match level {
-                1 => 21.,
-                2 => 18.,
-                _ => 16.,
-            };
+        Item::Heading { level, body } => {
+            let ty = heading_type(*level);
             block
                 .pt(px(if *level == 1 { 18. } else { 8. }))
-                .text_size(px(size * zoom))
-                .line_height(relative(1.3))
+                .text_size(px(ty.size * zoom))
+                .line_height(relative(ty.line_height))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(styled(rich))
+                .child(render_body(body, formulas, metrics))
                 .into_any_element()
         }
         Item::Paragraph(body) => block
@@ -907,6 +918,10 @@ mod tests {
     fn formulas_come_from_every_text_at_its_own_size() {
         let math = |latex: &str| vec![Span::Math(latex.into())];
         let items = [
+            Item::Heading {
+                level: 2,
+                body: body(&math("L_T"), heading_type(2)),
+            },
             Item::Paragraph(body(&math("x"), BODY)),
             Item::Note {
                 label: "1".into(),
@@ -934,6 +949,7 @@ mod tests {
             found,
             [
                 row("E", true, 15.),
+                row("L_T", false, 18.),
                 row("x", false, 15.),
                 // The same formula in smaller text gets its own picture, once.
                 row("x", false, 13.),
