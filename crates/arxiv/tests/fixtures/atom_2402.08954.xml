@@ -1,0 +1,37 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns="http://www.w3.org/2005/Atom">
+  <id>https://arxiv.org/api/sTooG96bYiDqLpeZXFeVGTW3KUw</id>
+  <title>arXiv Query: search_query=&amp;id_list=2402.08954&amp;start=0&amp;max_results=10</title>
+  <updated>2026-11-29T07:17:21Z</updated>
+  <link href="https://arxiv.org/api/query?search_query=&amp;start=0&amp;max_results=10&amp;id_list=2402.08954" type="application/atom+xml"/>
+  <opensearch:itemsPerPage>10</opensearch:itemsPerPage>
+  <opensearch:totalResults>1</opensearch:totalResults>
+  <opensearch:startIndex>0</opensearch:startIndex>
+  <entry>
+    <id>http://arxiv.org/abs/2402.08954v1</id>
+    <title>HTML papers on arXiv -- why it is important, and how we made it happen</title>
+    <updated>2024-02-14T05:49:29Z</updated>
+    <link href="https://arxiv.org/abs/2402.08954v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2402.08954v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>In October 2023, arXiv made HTML formatted papers available to readers. This was the exciting outcome of over a year of accessibility research and development with the scientific community. Currently, only 2.4% of research outputs meet accessibility guidelines. Informed by scientists who rely on assistive technology, our analysis demonstrates that offering HTML is the most impactful step arXiv can take. Scientists need HTML now, and emphasize to not let perfect be the enemy of good enough. In this paper we share with you how arXiv is achieving HTML conversions from LaTeX now, and our plans for future improvements.</summary>
+    <category term="cs.DL" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2024-02-14T05:49:29Z</published>
+    <arxiv:comment>The 5th International Workshop on "Digitization and E-Inclusion in Mathematics and Science 2024" (DEIMS2024). https://workshop.sciaccess.net/deims2024/</arxiv:comment>
+    <arxiv:primary_category term="cs.DL"/>
+    <author>
+      <name>Charles Frankston</name>
+    </author>
+    <author>
+      <name>Jonathan Godfrey</name>
+    </author>
+    <author>
+      <name>Shamsi Brinn</name>
+    </author>
+    <author>
+      <name>Alison Hofer</name>
+    </author>
+    <author>
+      <name>Mark Nazzaro</name>
+    </author>
+  </entry>
+</feed>

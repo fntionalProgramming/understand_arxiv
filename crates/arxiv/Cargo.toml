@@ -6,3 +6,10 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+quick-xml.workspace = true
+serde.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
