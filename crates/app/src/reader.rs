@@ -135,9 +135,32 @@ impl Reader {
 
     /// ⌘V anywhere: paste replaces the input and opens it right away.
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.open_input(text.trim().to_string(), window, cx);
-        }
+        // The async read is the one that works in the browser (the sync read is always empty
+        // there). It starts now, inside the key press or click, as browsers require.
+        let read = cx.read_from_clipboard_async();
+        cx.spawn_in(window, async move |this, cx| {
+            let text = match read.await {
+                Ok(item) => item.and_then(|item| item.text()),
+                Err(e) => {
+                    let message = format!("Couldn't read the clipboard: {e}");
+                    return this
+                        .update(cx, |this, cx| {
+                            this.field_error = Some(message.into());
+                            cx.notify();
+                        })
+                        .ok();
+                }
+            };
+            this.update_in(cx, |this, window, cx| match text {
+                Some(text) => this.open_input(text.trim().to_string(), window, cx),
+                None => {
+                    this.field_error = Some("The clipboard has no text to paste.".into());
+                    cx.notify();
+                }
+            })
+            .ok()
+        })
+        .detach();
     }
 
     // shortcut: no cursor movement, selection or IME in the input; paste is the main way in.
