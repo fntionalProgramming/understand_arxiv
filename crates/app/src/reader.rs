@@ -55,7 +55,12 @@ enum View {
 }
 
 pub struct Reader {
+    /// The window's root focus: paper scrolling and shortcuts.
     focus: FocusHandle,
+    /// The link input; clicking it focuses it.
+    input_focus: FocusHandle,
+    /// Why the typed link can't be opened (`field.invalid`), shown at the field.
+    field_error: Option<SharedString>,
     mode: Mode,
     /// The link input's text.
     input: String,
@@ -82,6 +87,8 @@ impl Reader {
     ) -> Self {
         Self {
             focus: cx.focus_handle(),
+            input_focus: cx.focus_handle(),
+            field_error: None,
             mode: Mode::Focus,
             input: String::new(),
             view: View::Empty,
@@ -110,20 +117,20 @@ impl Reader {
         }
     }
 
-    // shortcut: no cursor, selection or IME in the input; paste is the main way in.
+    // shortcut: no cursor movement, selection or IME in the input; paste is the main way in.
     // Upgrade to an EntityInputHandler-based field when editing links by hand matters.
-    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn input_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let keystroke = &event.keystroke;
         if keystroke.modifiers.platform || keystroke.modifiers.control {
             return;
         }
         match keystroke.key.as_str() {
-            "enter" => self.open(window, cx),
-            // Space pages down, like Preview, unless the user is typing a link.
-            "space" if self.input.is_empty() => {
-                let page = if keystroke.modifiers.shift { -1. } else { 1. };
-                return self.scroll(Scroll::Page(page), cx);
-            }
+            "enter" => return self.open(window, cx),
             "backspace" => {
                 self.input.pop();
             }
@@ -133,7 +140,19 @@ impl Reader {
                 None => return,
             },
         }
+        // Typing fixes the problem, so the message about the old text goes.
+        self.field_error = None;
+        cx.stop_propagation();
         cx.notify();
+    }
+
+    /// Space pages down, like Preview, whenever the link input isn't focused.
+    fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        if keystroke.key == "space" && !keystroke.modifiers.platform {
+            let page = if keystroke.modifiers.shift { -1. } else { 1. };
+            self.scroll(Scroll::Page(page), cx);
+        }
     }
 
     fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -141,6 +160,14 @@ impl Reader {
         if input.is_empty() {
             return;
         }
+        // A link that can't be an arXiv ID is reported at the field; the typed text stays.
+        if let Err(e) = arxiv::parse_id(&input) {
+            self.field_error = Some(e.to_string().into());
+            window.focus(&self.input_focus, cx);
+            return cx.notify();
+        }
+        self.field_error = None;
+        window.focus(&self.focus, cx);
         self.view = View::Loading(format!("Opening {input}…").into());
         cx.notify();
         let (client, store) = (self.client.clone(), self.store.clone());
@@ -195,10 +222,11 @@ impl Reader {
         }));
     }
 
-    fn top_bar(&self, theme: Theme) -> impl IntoElement {
-        let title: SharedString = match &self.view {
-            View::Paper { title, .. } => title.clone(),
-            _ => "aRxiv".into(),
+    fn top_bar(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (title, title_color): (SharedString, _) = match (&self.field_error, &self.view) {
+            (Some(error), _) => (error.clone(), theme.error),
+            (None, View::Paper { title, .. }) => (title.clone(), theme.text),
+            (None, _) => ("aRxiv".into(), theme.text),
         };
         div()
             .h(px(38.))
@@ -221,38 +249,90 @@ impl Reader {
                     .truncate()
                     .text_sm()
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.text)
+                    .text_color(title_color)
                     .child(title),
             )
             // The empty state has its own, centered input: show only one.
             .when(!matches!(self.view, View::Empty), |bar| {
-                bar.child(self.input_field(theme, px(320.)))
+                bar.child(self.input_field(theme, px(360.), window, cx))
             })
     }
 
-    fn input_field(&self, theme: Theme, width: gpui::Pixels) -> impl IntoElement {
+    /// The link input (`field.focus`: accent ring and caret while focused) with a Paste button.
+    fn input_field(
+        &self,
+        theme: Theme,
+        width: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let focused = self.input_focus.is_focused(window);
         let (text, color) = if self.input.is_empty() {
             ("Paste an arXiv link or ID".to_string(), theme.muted)
         } else {
             (self.input.clone(), theme.text)
         };
+        let border = match (&self.field_error, focused) {
+            (Some(_), _) => theme.error,
+            (None, true) => theme.accent,
+            (None, false) => theme.divider,
+        };
         div()
+            .id("link-input")
+            .track_focus(&self.input_focus)
+            .on_key_down(cx.listener(Self::input_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.input_focus, cx);
+                    cx.stop_propagation(); // Don't start a window drag from the top bar.
+                    cx.notify();
+                }),
+            )
             .w(width)
-            .h(px(26.))
-            .px_2()
+            .h(px(28.))
+            .pl_2()
+            .pr(px(3.))
             .flex()
             .items_center()
+            .gap_1()
             .rounded_md()
             .border_1()
-            .border_color(theme.divider)
+            .border_color(border)
             .bg(theme.background)
+            .cursor_text()
             .text_sm()
-            .text_color(color)
-            .truncate()
-            .child(text)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .text_color(color)
+                    .child(div().truncate().child(text))
+                    .when(focused, |row| {
+                        row.child(div().w(px(1.)).h(px(15.)).bg(theme.text))
+                    }),
+            )
+            .child(
+                div()
+                    .id("paste-link")
+                    .flex_none()
+                    .px_2()
+                    .py(px(2.))
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(theme.accent)
+                    .bg(theme.surface)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.divider))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, window, cx| this.paste(&Paste, window, cx)))
+                    .child("Paste link"),
+            )
     }
 
-    fn body(&self, theme: Theme) -> impl IntoElement {
+    fn body(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let centered = div()
             .flex_1()
             .flex()
@@ -263,8 +343,13 @@ impl Reader {
             .text_color(theme.muted);
         match &self.view {
             View::Empty => centered
-                .child(self.input_field(theme, px(420.)))
-                .child(div().text_xs().child("⌘V to paste · Return to open")),
+                .child(self.input_field(theme, px(460.), window, cx))
+                .child(match &self.field_error {
+                    Some(error) => div().text_xs().text_color(theme.error).child(error.clone()),
+                    None => div()
+                        .text_xs()
+                        .child("⌘V pastes and opens · Return opens what you typed"),
+                }),
             View::Loading(message) => centered.child(message.clone()),
             View::Error(message) => centered.child(
                 div()
@@ -370,8 +455,9 @@ impl Reader {
 }
 
 impl Focusable for Reader {
+    /// The link input: the first thing to do in an empty window.
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus.clone()
+        self.input_focus.clone()
     }
 }
 
@@ -406,10 +492,10 @@ impl Render for Reader {
             .flex_col()
             .bg(theme.background)
             .text_color(theme.text)
-            .child(self.top_bar(theme))
+            .child(self.top_bar(theme, window, cx))
             .child(match self.mode {
                 // Canvas mode will zoom out to the whiteboard; until then it shows the paper.
-                Mode::Focus | Mode::Canvas => self.body(theme),
+                Mode::Focus | Mode::Canvas => self.body(theme, window, cx),
             })
             .when(self.panel_open, |root| {
                 root.child(self.bottom_panel(theme, cx))

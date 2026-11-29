@@ -10,6 +10,8 @@ pub struct Theme {
     pub text: Hsla,
     pub muted: Hsla,
     pub divider: Hsla,
+    /// Focus rings and actions.
+    pub accent: Hsla,
     pub error: Hsla,
 }
 
@@ -28,6 +30,7 @@ impl Theme {
             text: rgb(0x1d1d1f).into(),
             muted: rgb(0x6e6e73).into(),
             divider: rgb(0xe5e5ea).into(),
+            accent: rgb(0x0a64d6).into(),
             error: rgb(0xc4271e).into(),
         }
     }
@@ -39,6 +42,7 @@ impl Theme {
             text: rgb(0xf2f2f7).into(),
             muted: rgb(0x98989d).into(),
             divider: rgb(0x38383a).into(),
+            accent: rgb(0x4c9eff).into(),
             error: rgb(0xff6961).into(),
         }
     }
