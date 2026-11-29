@@ -12,7 +12,9 @@ use typst::{
     Library, LibraryExt, World,
     diag::{FileError, FileResult},
     foundations::{Bytes, Datetime, Duration},
+    introspection::Tag,
     layout::{Abs, Frame, FrameItem},
+    math::EquationElem,
     syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot},
     text::{Font, FontBook},
     utils::LazyHash,
@@ -48,6 +50,21 @@ pub enum MathError {
 }
 
 pub fn render(latex: &str, style: &Style) -> Result<Rendered, MathError> {
+    // mitex and Typst see arbitrary LaTeX from arXiv: a panic in either must become a formula
+    // shown as LaTeX, not a crashed app. (In the browser panics abort and can't be caught.)
+    std::panic::catch_unwind(|| render_unguarded(latex, style)).unwrap_or_else(|panic| {
+        let reason = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown");
+        Err(MathError::Layout(format!(
+            "the renderer crashed ({reason})"
+        )))
+    })
+}
+
+fn render_unguarded(latex: &str, style: &Style) -> Result<Rendered, MathError> {
     let typst_math = mitex::convert_math(latex, None).map_err(MathError::Convert)?;
     let world = Formula::new(typst_math, style);
     let document: PagedDocument = typst::compile(&world).output.map_err(|errors| {
@@ -67,18 +84,35 @@ pub fn render(latex: &str, style: &Style) -> Result<Rendered, MathError> {
         svg: typst_svg::svg(page, &Default::default()),
         width: frame.width().to_pt() as f32,
         height: frame.height().to_pt() as f32,
-        baseline: first_baseline(frame).unwrap_or(frame.height()).to_pt() as f32,
+        baseline: if style.display {
+            declared_baseline(frame)
+        } else {
+            first_baseline(frame)
+        }
+        .unwrap_or(frame.height())
+        .to_pt() as f32,
     })
 }
 
-/// The baseline of the first line in a frame, searching nested groups.
-fn first_baseline(frame: &Frame) -> Option<Abs> {
+/// A display equation's baseline: the first frame that declares one. (Block equations start at
+/// their top, so their start tag doesn't mark the baseline.)
+fn declared_baseline(frame: &Frame) -> Option<Abs> {
     frame.items().find_map(|(pos, item)| match item {
         FrameItem::Group(group) if group.frame.has_baseline() => {
             Some(pos.y + group.frame.baseline())
         }
-        FrameItem::Group(group) => first_baseline(&group.frame).map(|b| pos.y + b),
-        FrameItem::Text(_) => Some(pos.y),
+        FrameItem::Group(group) => declared_baseline(&group.frame).map(|y| pos.y + y),
+        _ => None,
+    })
+}
+
+/// An inline formula's baseline. Typst places an element's start tag where the element sits on its
+/// line, i.e. on the baseline, so the equation's start tag gives it exactly (a frame's own
+/// baseline isn't always set: simple formulas are flattened into the page).
+fn first_baseline(frame: &Frame) -> Option<Abs> {
+    frame.items().find_map(|(pos, item)| match item {
+        FrameItem::Tag(Tag::Start(element, _)) if element.is::<EquationElem>() => Some(pos.y),
+        FrameItem::Group(group) => first_baseline(&group.frame).map(|y| pos.y + y),
         _ => None,
     })
 }
@@ -135,7 +169,7 @@ impl Formula {
         let main = format!(
             "#import \"/mitex/mod.typ\": mitex-scope\n\
              #set page(width: auto, height: auto, margin: 0pt, fill: none)\n\
-             #set text(font: \"New Computer Modern Math\", size: {size}pt, fill: rgb({r}, {g}, {b}))\n\
+             #set text(font: \"New Computer Modern Math\", size: {size}pt, fill: rgb({r}, {g}, {b}), top-edge: \"bounds\", bottom-edge: \"bounds\")\n\
              #math.equation(block: {display}, eval(read(\"/formula.txt\"), mode: \"math\", scope: mitex-scope))\n",
             size = style.size,
             display = style.display,
@@ -254,6 +288,21 @@ mod tests {
             word.width,
             letter.width
         );
+    }
+
+    #[test]
+    fn inline_baselines_leave_room_for_what_hangs_below() {
+        // Checked by eye on rasterized output (red baseline under the letters, nothing clipped).
+        let depth = |latex: &str| {
+            let r = render(latex, &INLINE).unwrap();
+            (r.height - r.baseline, r)
+        };
+        assert!(depth("x").0 < 0.5, "x sits on the baseline");
+        assert!(depth("y").0 > 2., "y's descender hangs below");
+        assert!(depth("x_t").0 > 2., "the subscript hangs below");
+        // A fraction's baseline is below its bar: the denominator straddles it.
+        let (below, frac) = depth(r"\frac{a}{b}");
+        assert!(below > 3. && frac.baseline > frac.height / 2., "{frac:?}");
     }
 
     #[test]
