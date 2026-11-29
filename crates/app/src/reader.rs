@@ -1,0 +1,221 @@
+//! The window's root view: top bar with the link input, and the paper area.
+
+use std::{sync::Arc, time::Instant};
+
+use arxiv::Client;
+use gpui::{
+    App, Context, FocusHandle, Focusable, KeyDownEvent, SharedString, Task, Window, actions, div,
+    prelude::*, px,
+};
+use store::Store;
+
+use crate::{load, theme::Theme, tokio_bridge};
+
+actions!(reader, [Paste]);
+
+/// What the window shows. Canvas (the whiteboard) is designed for but not built in Phase 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Focus,
+    #[allow(dead_code)]
+    Canvas,
+}
+
+enum View {
+    Empty,
+    Loading(SharedString),
+    Paper { title: SharedString, blocks: usize },
+    Error(SharedString),
+}
+
+pub struct Reader {
+    focus: FocusHandle,
+    mode: Mode,
+    /// The link input's text.
+    input: String,
+    view: View,
+    client: Arc<Client>,
+    store: Arc<Store>,
+    /// The paper being opened; replacing it drops (cancels) the previous one.
+    loading: Option<Task<()>>,
+}
+
+impl Reader {
+    pub fn new(client: Arc<Client>, store: Arc<Store>, cx: &mut Context<Self>) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            mode: Mode::Focus,
+            input: String::new(),
+            view: View::Empty,
+            client,
+            store,
+            loading: None,
+        }
+    }
+
+    /// ⌘V anywhere: paste replaces the input and opens it right away.
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.input = text.trim().to_string();
+            self.open(window, cx);
+        }
+    }
+
+    // shortcut: no cursor, selection or IME in the input; paste is the main way in.
+    // Upgrade to an EntityInputHandler-based field when editing links by hand matters.
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        if keystroke.modifiers.platform || keystroke.modifiers.control {
+            return;
+        }
+        match keystroke.key.as_str() {
+            "enter" => self.open(window, cx),
+            "backspace" => {
+                self.input.pop();
+            }
+            "escape" => self.input.clear(),
+            _ => match &keystroke.key_char {
+                Some(text) => self.input.push_str(text),
+                None => return,
+            },
+        }
+        cx.notify();
+    }
+
+    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.input.trim().to_string();
+        if input.is_empty() {
+            return;
+        }
+        self.view = View::Loading(format!("Opening {input}…").into());
+        cx.notify();
+        let (client, store) = (self.client.clone(), self.store.clone());
+        let started = Instant::now();
+        self.loading = Some(cx.spawn_in(window, async move |this, cx| {
+            let result =
+                tokio_bridge::spawn(async move { load::open(&client, &store, &input).await }).await;
+            this.update_in(cx, |this, _window, cx| {
+                this.view = match result {
+                    Ok((paper, origin)) => {
+                        eprintln!(
+                            "opened {} ({origin:?}) in {:?}",
+                            paper.meta.id,
+                            started.elapsed()
+                        );
+                        View::Paper {
+                            title: paper.meta.title.clone().into(),
+                            blocks: paper.doc.blocks.len(),
+                        }
+                    }
+                    Err(e) => View::Error(e.to_string().into()),
+                };
+                this.loading = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn top_bar(&self, theme: Theme) -> impl IntoElement {
+        let title: SharedString = match &self.view {
+            View::Paper { title, .. } => title.clone(),
+            _ => "aRxiv".into(),
+        };
+        div()
+            .h(px(38.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_3()
+            // Room for the traffic lights of the transparent title bar.
+            .pl(px(80.))
+            .pr_3()
+            .border_b_1()
+            .border_color(theme.divider)
+            .bg(theme.surface)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child(title),
+            )
+            .child(self.input_field(theme, px(320.)))
+    }
+
+    fn input_field(&self, theme: Theme, width: gpui::Pixels) -> impl IntoElement {
+        let (text, color) = if self.input.is_empty() {
+            ("Paste an arXiv link or ID".to_string(), theme.muted)
+        } else {
+            (self.input.clone(), theme.text)
+        };
+        div()
+            .w(width)
+            .h(px(26.))
+            .px_2()
+            .flex()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.divider)
+            .bg(theme.background)
+            .text_sm()
+            .text_color(color)
+            .truncate()
+            .child(text)
+    }
+
+    fn body(&self, theme: Theme) -> impl IntoElement {
+        let centered = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .text_color(theme.muted);
+        match &self.view {
+            View::Empty => centered
+                .child(self.input_field(theme, px(420.)))
+                .child(div().text_xs().child("⌘V to paste · Return to open")),
+            View::Loading(message) => centered.child(message.clone()),
+            View::Error(message) => centered.child(
+                div()
+                    .max_w(px(520.))
+                    .text_color(theme.error)
+                    .child(message.clone()),
+            ),
+            View::Paper { blocks, .. } => centered.child(format!("{blocks} blocks")),
+        }
+    }
+}
+
+impl Focusable for Reader {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Reader {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::for_window(window);
+        div()
+            .key_context("Reader")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::paste))
+            .on_key_down(cx.listener(Self::key_down))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .text_color(theme.text)
+            .child(self.top_bar(theme))
+            .child(match self.mode {
+                // Canvas mode will zoom out to the whiteboard; until then it shows the paper.
+                Mode::Focus | Mode::Canvas => self.body(theme),
+            })
+    }
+}

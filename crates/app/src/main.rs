@@ -1,29 +1,55 @@
-use gpui::{App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, size};
+mod load;
+mod reader;
+mod theme;
+mod tokio_bridge;
 
-struct Root;
+use std::sync::Arc;
 
-impl Render for Root {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child("Paste an arXiv link or ID")
-    }
-}
+use gpui::{
+    App, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions,
+    prelude::*, px, size,
+};
+
+use reader::{Paste, Reader};
+
+actions!(app, [Quit]);
 
 fn main() {
-    gpui_platform::application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(900.), px(700.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            |_, cx| cx.new(|_| Root),
-        )
-        .expect("failed to open the main window");
+    let client = match arxiv::Client::new() {
+        Ok(client) => Arc::new(client),
+        Err(e) => return eprintln!("{e}"),
+    };
+    let store = match store::Store::open_default() {
+        Ok(store) => Arc::new(store),
+        Err(e) => return eprintln!("{e}"),
+    };
+
+    gpui_platform::application().run(move |cx: &mut App| {
+        cx.bind_keys([
+            KeyBinding::new("cmd-v", Paste, None),
+            KeyBinding::new("cmd-q", Quit, None),
+        ]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+
+        let bounds = Bounds::centered(None, size(px(980.), px(760.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("aRxiv".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(gpui::point(px(12.), px(12.))),
+            }),
+            ..Default::default()
+        };
+        let opened = cx.open_window(options, |window, cx| {
+            let reader = cx.new(|cx| Reader::new(client, store, cx));
+            window.focus(&reader.focus_handle(cx), cx);
+            reader
+        });
+        if let Err(e) = opened {
+            eprintln!("Couldn't open the window: {e}");
+            cx.quit();
+        }
         cx.activate(true);
     });
 }
