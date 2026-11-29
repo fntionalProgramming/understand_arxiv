@@ -1,0 +1,12 @@
+# Claude / AI tooling (local only)
+CLAUDE.md
+.claude/
+graphify-out/
+master_spec.txt
+
+# Rust
+/target/
+**/*.rs.bk
+
+# macOS
+.DS_Store
