@@ -446,6 +446,17 @@ fn normalize(spans: Vec<Span>) -> Vec<Span> {
                 continue;
             }
         };
+        // Emphasis directly inside the same emphasis adds nothing (and `__x__` would be
+        // ambiguous in Markdown), so splice its children into the parent.
+        let is_emph = matches!(wrap(Vec::new()), Span::Emph(_));
+        let inner: Vec<_> = normalize(inner)
+            .into_iter()
+            .flat_map(|s| match s {
+                Span::Emph(c) if is_emph => c,
+                Span::Strong(c) if !is_emph => c,
+                other => vec![other],
+            })
+            .collect();
         let mut inner = normalize(inner);
         let lead = take_edge_space(&mut inner, true);
         let trail = take_edge_space(&mut inner, false);
@@ -532,6 +543,19 @@ mod tests {
         assert_eq!(
             spans,
             [text("a b "), Span::Emph(vec![text("c")]), text(" d e")]
+        );
+    }
+
+    #[test]
+    fn nested_same_emphasis_is_flattened() {
+        let spans = finish(vec![Span::Emph(vec![
+            text("a "),
+            Span::Emph(vec![text("b")]),
+            Span::Strong(vec![Span::Strong(vec![text("c")])]),
+        ])]);
+        assert_eq!(
+            spans,
+            [Span::Emph(vec![text("a b"), Span::Strong(vec![text("c")])])]
         );
     }
 
