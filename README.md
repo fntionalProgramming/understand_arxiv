@@ -57,7 +57,9 @@ dark mode.
 
 ### Annotating
 
-Select text by dragging (double-click a word, triple-click a paragraph), then mark it. Marks and
+Select text by dragging (double-click a word, triple-click a paragraph), then mark it with the
+toolbar above the paper or the keys below. With nothing selected, Highlight and Underline in the
+toolbar turn that tool on or off. Marks and
 notes are kept only while the paper is open: nothing is saved yet, and there is no undo. ⌘/ shows
 these keys in the app.
 

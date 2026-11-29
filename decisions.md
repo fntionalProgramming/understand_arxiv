@@ -87,6 +87,19 @@ check the web side myself first.
   ("Highlight", "Underline"), so colour isn't the only cue for the kind.
 - **Checked:** dark mode, by screenshot. Light mode hasn't been looked at.
 
+### A7. A toolbar that is always on screen
+- **Chose:** a row above the paper, on the Mac and the web: Highlight, Underline, five colours, Add
+  note, Delete mark (only when a mark is selected), Notes and Shortcuts. Each button shows its key,
+  and a short hint says what's possible now. With text selected, Highlight and Underline mark it;
+  otherwise they turn that tool on or off. This replaces the floating tool badge.
+- **Alternatives:** a popover at the selection (needs its position on screen, and shows nothing
+  until you select); buttons in the top bar (that bar is HTML on the web, so they'd be built twice).
+- **Why:** the tools were keyboard-only, so nothing on screen showed they existed.
+- **Checked:** real clicks in gpui window tests; the buttons wrap and stay clear of the Notes panel
+  at 980 px with both panels open; a dark-mode Mac screenshot (taken before wrapping was added).
+  The web build contains the toolbar, but **nobody has clicked it in a browser**.
+- **Undo:** remove `PaperView::toolbar` from `render`; the keys still work.
+
 ## 2026-11-30: tables (`try/tables`, on top of `try/round3`)
 
 ### T3. Tables keep merged cells, headers and rules
