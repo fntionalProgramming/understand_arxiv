@@ -1,0 +1,86 @@
+# aRxiv
+
+A local, native macOS reader for arXiv papers, written in Rust with [gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui).
+Paste an arXiv link, and the paper opens in a clean reading column. It is fetched once, saved as a
+Markdown file, and opens instantly from disk after that. No server, no account: the only network
+traffic goes to arXiv.
+
+Phase 1: fetch, store and render. Highlights, notes, the AI prompt terminal and the whiteboard
+come later.
+
+## Build
+
+You need:
+
+- macOS with Xcode and its Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`)
+- [rustup](https://rustup.rs). The pinned toolchain in `rust-toolchain.toml` (Rust 1.100.1)
+  installs itself on the first build.
+
+```sh
+cargo build --release
+```
+
+The first build fetches Zed's repository, which takes a while because gpui is pinned to a
+commit of it.
+
+## Run
+
+```sh
+cargo run --release -p app                    # empty window: paste a link with ⌘V
+cargo run --release -p app -- 2402.08954      # open a paper at launch
+```
+
+Any of these forms work: `https://arxiv.org/abs/2402.08954`, `…/abs/2402.08954v1`,
+`…/pdf/2402.08954`, `…/html/2402.08954v1`, `2402.08954`, and old-style IDs like
+`math/0601001`. A link without a version opens the latest version.
+
+Only papers with an arXiv HTML version can be shown (most papers since December 2023, and many
+older ones). For the rest, the app shows an error.
+
+| Keys | Action |
+|---|---|
+| ⌘V | Paste a link and open it |
+| Return / Esc | Open the typed link / clear it |
+| Space, Shift-Space, PageDown, PageUp | Scroll by a page |
+| ↓ / ↑ | Scroll by a line |
+| ⌘↓ / ⌘↑, End / Home | Jump to the end / top |
+| ⌘= / ⌘- / ⌘0 | Bigger / smaller / default text |
+| ⌘J | Toggle the bottom panel (placeholder for the prompt terminal) |
+| ⌘Q | Quit |
+
+## Where papers are stored
+
+```text
+~/Library/Application Support/aRxiv/papers/
+  2402.08954v1.md                 metadata (front matter), the paper body, and ## Notes
+  2402.08954v1/source.html        the HTML exactly as fetched from arXiv
+  2402.08954v1/figures/*.png      figures, downloaded once
+```
+
+Old-style IDs use `_` for `/` in file names, e.g. `math_0601001v1.md`.
+
+Each `.md` file opens in any Markdown editor. Front-matter values are JSON (which is valid YAML),
+and each block is preceded by a comment such as `<!-- block: S2.p3.1 paragraph -->` that holds
+its stable ID, so the app can rebuild the exact same document from the file.
+
+Delete a paper's `.md` file (and its folder) to fetch it again.
+
+## Develop
+
+```sh
+cargo test                                    # all tests; no network
+cargo test -p arxiv -- --ignored              # live fetch from arxiv.org
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+ARXIV_PERF=1 cargo run --release -p app -- 2307.09288v2   # time to first frame + scroll fps
+```
+
+| Crate | Role |
+|---|---|
+| `crates/arxiv` | ID parsing, the rate-limited arXiv client, metadata and HTML fetching |
+| `crates/document` | The document IR and the LaTeXML HTML → IR parser |
+| `crates/store` | The per-paper Markdown file: writing, reading, file layout |
+| `crates/app` | The gpui application |
+
+The test fixtures in `crates/document/tests/fixtures/` are arXiv HTML pages of four papers,
+kept so the parser tests run without the network. Each paper stays under its authors' license.
