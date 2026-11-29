@@ -24,6 +24,64 @@ cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
 Say "merge" once you've tried them, or turn on Safari's remote automation (D8) and I'll check
 the web side myself first.
 
+## 2026-11-29: round 3 (bolder math, math in captions, contents, white figures)
+
+### D14. Bolder math: the font's Book weight, not a stroke
+- **Chosen:** bundle New Computer Modern Math **Book** in place of Regular. It has the same family
+  name and metrics, and it is the heavier weight the font's authors made for screens.
+- **Considered:**
+  - A thin text stroke in Typst (`#set text(stroke: …)`). The stroke is in points, so it doesn't
+    scale with the formula, it thickens joins unevenly, and it grows the glyphs past their measured
+    bounds.
+  - Bundling both weights (2.7 MB) to switch later. Not needed.
+- **Measured** at 15 pt, rasterized at 8×: 13.6% more ink over five sample formulas, identical
+  widths and baselines, nothing clipped. Fixture coverage unchanged (450 of 452).
+- **Undo:** put `NewCMMath-Regular.otf` back (from `typst-assets` 0.15.1) and bump `RENDER_VERSION`.
+
+### D15. Inline math everywhere text appears, each text size with its own pictures
+- **The report:** "below 3.2.2, a small description with LaTeX rendering missing" in *Attention Is
+  All You Need*. The Figure 2 caption there has no math. The small text is footnote 4, shown just
+  above the 3.2.2 heading: its `q`, `k` and `q·k = Σ qᵢkᵢ` were raw LaTeX, because only paragraphs
+  and list items used the word/formula flow (D12).
+- **Chosen:** figure and table captions, table cells, footnotes, references and headings all use
+  the same `Body` as paragraphs. A flow carries its text type (size, line height) and sets it
+  itself, so its words, its formulas and its baseline can't disagree. One collector,
+  `paper_view::formulas`, walks every text, so everything it finds is rendered.
+- **Considered:** drawing the 15 px pictures scaled down to 13 px in captions. gpui rasterizes an
+  SVG once at its own size and then scales the bitmap, so that would be softer (and headings would
+  be scaled *up*). Each size is rendered instead (13 px for captions, 16–21 px for headings),
+  cached per size like the zoom levels (D13). A formula used at two sizes renders twice.
+- **Undo:** make `body()` return `Body::Text` for the small types; their math goes back to LaTeX.
+
+### TOC1. Every heading, nested by the paper's structure, as on arXiv
+- **Chosen:** `document::table_of_contents` lists every heading: the abstract, sections,
+  subsections, run-in paragraph titles and References. This is the same set as arXiv's own sidebar.
+  An entry's depth is one below the nearest earlier heading of a lower level.
+- **Considered:** using the raw heading level. Rejected because LaTeXML gives the abstract an
+  `h6` and paragraph titles an `h4`/`h5`, so the abstract would be indented four steps.
+- **Checked:** against the arXiv sidebar saved in each fixture: same entries, order and depth.
+  The one difference is that DDPM's sidebar drops an unnumbered appendix.
+- **Undo:** remove `crates/document/src/toc.rs` and its export in `lib.rs`.
+
+### TOC2. A panel left of the paper that hides and shows as a whole
+- **Chosen:**
+  - 220 px wide, so the 680 px column still fits the default window.
+  - Clicking an entry puts its heading at the top of the view.
+  - The section at the top of the view is marked with an accent bar and bold text.
+  - ⌘\\ or the Hide / Show contents button toggles it. It starts open, and the choice is kept from
+    paper to paper.
+- **Considered:** folding each section separately. Skipped as more than needed.
+- **Known limits:**
+  - In a long paper, the marked entry can scroll out of the panel; the panel doesn't follow it.
+  - Figures and display formulas are a fixed 680 px wide. With the panel open they are clipped
+    in windows narrower than about 964 px (before, about 744 px). The default 980 px window fits.
+    Hide the panel in a narrow window.
+  - If the last section is shorter than the window, clicking it can't bring its heading to the
+    top, so the section before it stays marked.
+  - Entries can't be reached with the keyboard yet (only the panel toggle), like the rest of the
+    app's accessibility gap.
+- **Undo:** remove `crates/app/src/contents.rs` and its calls.
+
 ## 2026-11-29: math rendering
 
 ### D9. Typst's math engine, with mitex converting LaTeX
@@ -69,35 +127,6 @@ the web side myself first.
 
 ### D13. Formulas render again on zoom and light/dark changes
 - Each zoom level and theme gets its own sharp picture, cached per size and colour.
-
-## 2026-11-29: round 3 (math in captions, bolder math)
-
-### D14. Bolder math: the font's Book weight, not a stroke
-- **Chosen:** bundle New Computer Modern Math **Book** in place of Regular. It has the same family
-  name and metrics, and it is the heavier weight the font's authors made for screens.
-- **Considered:**
-  - A thin text stroke in Typst (`#set text(stroke: …)`). The stroke is in points, so it doesn't
-    scale with the formula, it thickens joins unevenly, and it grows the glyphs past their measured
-    bounds.
-  - Bundling both weights (2.7 MB) to switch later. Not needed.
-- **Measured** at 15 pt, rasterized at 8×: 13.6% more ink over five sample formulas, identical
-  widths and baselines, nothing clipped. Fixture coverage unchanged (450 of 452).
-- **Undo:** put `NewCMMath-Regular.otf` back (from `typst-assets` 0.15.1) and bump `RENDER_VERSION`.
-
-### D15. Inline math everywhere text appears, each text size with its own pictures
-- **The report:** "below 3.2.2, a small description with LaTeX rendering missing" in *Attention Is
-  All You Need*. The Figure 2 caption there has no math. The small text is footnote 4, shown just
-  above the 3.2.2 heading: its `q`, `k` and `q·k = Σ qᵢkᵢ` were raw LaTeX, because only paragraphs
-  and list items used the word/formula flow (D12).
-- **Chosen:** figure and table captions, table cells, footnotes, references and headings all use
-  the same `Body` as paragraphs. A flow carries its text type (size, line height) and sets it
-  itself, so its words, its formulas and its baseline can't disagree. One collector,
-  `paper_view::formulas`, walks every text, so everything it finds is rendered.
-- **Considered:** drawing the 15 px pictures scaled down to 13 px in captions. gpui rasterizes an
-  SVG once at its own size and then scales the bitmap, so that would be softer (and headings would
-  be scaled *up*). Each size is rendered instead (13 px for captions, 16–21 px for headings),
-  cached per size like the zoom levels (D13). A formula used at two sizes renders twice.
-- **Undo:** make `body()` return `Body::Text` for the small types; their math goes back to LaTeX.
 
 ## 2026-11-29: round 2 (input, figures, cache, web shell)
 

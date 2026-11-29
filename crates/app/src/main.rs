@@ -1,5 +1,6 @@
 #![cfg_attr(target_family = "wasm", no_main)]
 
+mod contents;
 mod formulas;
 mod history;
 mod load;
@@ -20,8 +21,8 @@ use gpui::{
 };
 
 use reader::{
-    Back, Bottom, LineDown, LineUp, PageDown, PageUp, Reader, TogglePanel, Top, ZoomIn, ZoomOut,
-    ZoomReset,
+    Back, Bottom, LineDown, LineUp, PageDown, PageUp, Reader, ToggleContents, TogglePanel, Top,
+    ZoomIn, ZoomOut, ZoomReset,
 };
 
 actions!(app, [Quit]);
@@ -74,6 +75,7 @@ fn run() {
             KeyBinding::new("cmd-[", Back, None),
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-j", TogglePanel, None),
+            KeyBinding::new("cmd-\\", ToggleContents, None),
             KeyBinding::new("cmd-=", ZoomIn, None),
             KeyBinding::new("cmd-+", ZoomIn, None),
             KeyBinding::new("cmd--", ZoomOut, None),
