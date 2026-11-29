@@ -41,9 +41,9 @@ impl Client {
     }
 }
 
-/// The page URL, which is also the base for the paper's relative figure links.
+/// The page URL. Figure links in the page are relative to `https://arxiv.org/html/`.
 pub fn html_url(id: &ArxivId) -> String {
-    format!("{ARXIV_ORIGIN}html/{id}/")
+    format!("{ARXIV_ORIGIN}html/{id}")
 }
 
 /// arXiv serves an ordinary site page (not LaTeXML output) when it has no conversion.
@@ -67,7 +67,7 @@ mod tests {
     #[test]
     fn html_url_keeps_old_style_slash() {
         let id = parse_id("math/0601001v1").unwrap();
-        assert_eq!(html_url(&id), "https://arxiv.org/html/math/0601001v1/");
+        assert_eq!(html_url(&id), "https://arxiv.org/html/math/0601001v1");
     }
 
     #[tokio::test]
