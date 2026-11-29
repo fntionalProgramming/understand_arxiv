@@ -3,6 +3,26 @@
 Choices made without asking, for you to review. Newest first. Each entry says what was chosen,
 what else was considered, why, and how to undo it.
 
+## Status of round 2 branches (not merged into `main` yet)
+
+Each branch builds on the one before it, so `try/web-shell` contains all four. Try that one:
+
+```sh
+git switch try/web-shell
+cargo run --release -p app -- 2402.08954        # Mac app: real link field, figures from cache
+cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
+```
+
+| Branch | What it adds | Checked |
+|---|---|---|
+| `try/cache` | Versioned cache: files in `cache/v1/`, IndexedDB in the browser | Native run plus tests. The browser path type-checks but hasn't run |
+| `try/figures` | Figures cached as bytes and drawn from them | Native: 4 figures cached as PNG bytes. Not yet seen in a browser |
+| `try/input` | Real gpui link field; paste no longer opens; Open paper button | Simulated-keystroke tests (type, select all, copy, cut, paste, Return) |
+| `try/web-shell` | HTML bar in the browser, gpui draws only the paper | wasm build, lint and a JS syntax check. **Not opened in a browser** |
+
+Say "merge" once you've tried them, or turn on Safari's remote automation (D8) and I'll check
+the web side myself first.
+
 ## 2026-11-29: round 2 (input, figures, cache, web shell)
 
 ### D1. The HTML shell is for the web build only; the Mac app stays all gpui
