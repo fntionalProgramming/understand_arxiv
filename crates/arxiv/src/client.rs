@@ -30,6 +30,10 @@ pub enum ArxivError {
     NotFound { id: String },
     #[error("arXiv's metadata for {id} couldn't be read: {reason}")]
     BadMetadata { id: String, reason: String },
+    #[error("arXiv has no HTML version of {id}, and this app can only show papers that have one.")]
+    NoHtmlVersion { id: String },
+    #[error("Refused to fetch {url}: this app only talks to arxiv.org.")]
+    NotArxiv { url: String },
 }
 
 pub struct Client {
