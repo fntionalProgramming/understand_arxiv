@@ -59,11 +59,11 @@ cd crates/app && trunk serve --release
 # then open http://127.0.0.1:8080
 ```
 
-Differences on the web:
+The top bar on the web is plain HTML (a normal text field: paste, shortcuts and editing all work as
+in any page); gpui draws the paper below it. Differences on the web:
 - arXiv's metadata API doesn't allow browser requests (no CORS header), so the title, authors,
   abstract and version are read from the paper's HTML page. Categories and dates aren't shown.
-- The cache is the browser's storage (`cache/<id>.md` keys). It keeps the papers' Markdown only;
-  figures load straight from arXiv.
+- The cache is the browser's IndexedDB (database `cache`): papers, raw HTML and figure bytes.
 
 ## Where papers are stored
 
