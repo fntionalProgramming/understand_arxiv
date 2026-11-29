@@ -24,10 +24,65 @@ cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
 | `try/caption-math` | Math in captions, notes, table cells, references and headings; Book weight (D14, D15) | Tests |
 | `try/white-figures` | Figure images on a white card (D16) | Tests, including a gpui window test of the card size |
 | `try/toc` | Contents panel, ⌘\\ to hide or show (TOC1, TOC2, D17) | Tests against arXiv's own sidebar in all four fixtures; click and key tests |
+| `try/tables` (on `try/round3`) | Tables with merged cells, headers and rules; file format 2 (T3, T4) | Tests; offscreen screenshots of Transformer Table 3 and Llama 2 Table 1 |
+| `try/annotate` (on `try/tables`) | Select, copy, highlight, underline, notes panel, ⌘/ sheet (A1–A6) | gpui window tests for every gesture and key; offscreen dark-mode screenshots. **Not tried by hand yet** |
 | `try/round3` | All of the above, merged | All checks pass. Offscreen Metal screenshots (dark and light) of the Transformer and DDPM. **Not opened in a browser; clicks and keys checked only in tests** |
 
 Say "merge" once you've tried `try/round3`, or turn on Safari's remote automation (D8) and I'll
 check the web side myself first.
+
+## 2026-11-30: annotations (`try/annotate`, on top of `try/tables`)
+
+### A1. Shortcuts borrowed from the readers people already use
+- **Chose:** Preview's ⌃⌘H / ⌃⌘U / ⌃⌘N, Hypothesis' single keys on a selection (h, u, n or a) and
+  ⌃⇧H to hide marks, Zotero's ⌥1 / ⌥2 tools, Apple Books' ⇧⌘N notes panel. Colours on ⌃⌘1–5;
+  the last colour is kept. A middle-button drag highlights directly (the spec's gesture).
+  ⌘/ shows them all.
+- **Alternatives:** our own scheme; only one source.
+- **Why:** nothing new to learn. The single keys only work while the paper has focus (gpui key
+  context "PaperView"), so typing in the link or note field never triggers them.
+- **Undo:** `paper_view::bind_keys`.
+
+### A2. Annotations live in memory only, with no undo
+- **Chose:** marks and notes last until another paper opens or the app quits. Nothing is written to
+  the paper's `.md` or the cache, and there's no undo, as you asked.
+- **Why:** your call for this round. The model already uses the spec's anchors
+  (`document::Annotation`, block id plus char offset), so saving them into `## Notes` later is a
+  small, separate step.
+- **Undo:** n/a. To save them, write `PaperView::annotations` through `store` on change.
+
+### A3. Delete without asking
+- **Chose:** click a mark, then ⌫ (or Delete in the Notes panel) removes it at once.
+- **Alternatives:** a confirmation; undo.
+- **Why:** deleting a mark is routine and redoing it takes one drag (`ui-ux-active`: routine
+  actions skip the confirmation). Undo was ruled out for this round (A2).
+- **Undo:** add a confirmation in `delete_annotation`.
+
+### A4. Selection follows the pointer reported by the text under it
+- **Chose:** each piece of selectable text is a gpui `InteractiveText`; its hover reports the
+  character under the pointer, and the paper's press, drag and release read that. A press only
+  counts if the pointer was over text within 6 px, so a click in the margin clears instead of
+  reusing an old position. Heading numbers are drawn apart from the heading text, so the text maps
+  1:1 to the block's plain text.
+- **Alternatives:** keep every text layout and hit-test it (gpui panics on layouts that weren't
+  painted, which a virtual list has plenty of); gpui's editor (far more code).
+- **Limits:** table cells and figure captions inside tables can't be selected. Dragging into the
+  margin keeps the last character reached. Words in a paragraph with inline math are separate boxes,
+  so a highlight there shows hairline seams between some words.
+
+### A5. A one-line note field in a Notes panel on the right
+- **Chose:** the existing text field, in the panel, mirroring the contents panel on the left.
+  Return or ⌘↩ saves (empty removes the note), Esc cancels. A dot in the margin marks a paragraph
+  with a noted mark. Clicking a noted mark opens the panel.
+- **Alternatives:** a popover at the mark; a multi-line editor.
+- **Why:** reuse. The field is one line while typing, and the note wraps when shown.
+- **Undo:** `PaperView::notes_panel`.
+
+### A6. Five semi-transparent colours
+- **Chose:** yellow (default), green, blue, pink and purple at 35 % opacity (60 % when selected).
+  Underlines are 2 px in the colour (3 px when selected). Each colour is named in the Notes panel
+  ("Highlight", "Underline"), so colour isn't the only cue for the kind.
+- **Checked:** dark mode, by screenshot. Light mode hasn't been looked at.
 
 ## 2026-11-30: tables (`try/tables`, on top of `try/round3`)
 

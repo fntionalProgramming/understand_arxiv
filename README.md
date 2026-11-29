@@ -55,6 +55,27 @@ dark mode.
 | ⌘J | Toggle the bottom panel (placeholder for the prompt terminal) |
 | ⌘Q | Quit |
 
+### Annotating
+
+Select text by dragging (double-click a word, triple-click a paragraph), then mark it. Marks and
+notes are kept only while the paper is open: nothing is saved yet, and there is no undo. ⌘/ shows
+these keys in the app.
+
+| Keys | Action |
+|---|---|
+| ⌘C | Copy the selection |
+| ⌃⌘H or H | Highlight the selection |
+| ⌃⌘U or U | Underline the selection |
+| Middle-button drag | Highlight straight away |
+| ⌥1 / ⌥2 | Highlighter / underliner tool: every selection is marked as soon as you let go |
+| ⌃⌘1 … ⌃⌘5 | Yellow, green, blue, pink, purple (the selected mark and the next one) |
+| ⌃⌘N, N or A | Write a note on the selection (highlighted first) or the selected mark |
+| Return or ⌘↩ / Esc | Save / cancel the note |
+| Click a mark, then ⌫ | Delete it |
+| ⇧⌘N | Show or hide the Notes panel (every mark, in reading order; click one to go there) |
+| ⌃⇧H | Show or hide all marks |
+| Esc | Close the sheet, stop the tool, then clear the selection |
+
 ## Run in the browser
 
 The same app builds for the web (WebAssembly; gpui draws with WebGPU, so use a current Chrome, Edge or Safari):
