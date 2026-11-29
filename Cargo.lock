@@ -4659,6 +4659,7 @@ version = "0.1.0"
 dependencies = [
  "arxiv",
  "document",
+ "serde",
  "serde_json",
  "thiserror",
 ]

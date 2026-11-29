@@ -28,7 +28,7 @@ use crate::Paper;
 
 pub const FORMAT_VERSION: u32 = 1;
 
-const NOTES_HEADING: &str = "## Notes";
+pub(crate) const NOTES_HEADING: &str = "## Notes";
 
 pub fn to_markdown(paper: &Paper) -> String {
     let m = &paper.meta;
@@ -48,7 +48,9 @@ pub fn to_markdown(paper: &Paper) -> String {
     for (key, value) in fields {
         out.push_str(&format!("{key}: {value}\n"));
     }
-    out.push_str(&format!("---\n\n# {}\n\n", m.title));
+    // Display only (the reader takes the title from the front matter); one line, always.
+    let title = m.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    out.push_str(&format!("---\n\n# {title}\n\n"));
 
     for block in &paper.doc.blocks {
         let (kind, attrs, content) = block_parts(block);
@@ -137,7 +139,7 @@ fn block_parts(block: &Block) -> (&'static str, Option<Value>, String) {
 }
 
 /// `- ` for bullets, the printed marker otherwise, indented two spaces per level.
-fn item_prefix(depth: u8, marker: &str) -> String {
+pub(crate) fn item_prefix(depth: u8, marker: &str) -> String {
     let marker = if marker == "•" { "-" } else { marker };
     format!("{}{marker}", "  ".repeat(usize::from(depth)))
 }
@@ -183,7 +185,7 @@ fn link(text: &str, target: &str, out: &mut String) {
 }
 
 /// CommonMark's `<…>` form lets a target contain `)` or spaces.
-fn link_target(target: &str) -> String {
+pub(crate) fn link_target(target: &str) -> String {
     if target.contains([')', ' ', '\t']) {
         format!("<{target}>")
     } else {

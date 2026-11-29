@@ -7,6 +7,7 @@
 //! ```
 
 mod markdown;
+mod read;
 
 use std::{
     fs, io,
@@ -18,6 +19,7 @@ use arxiv::{ArxivId, Metadata};
 use document::Document;
 
 pub use markdown::{FORMAT_VERSION, to_markdown};
+pub use read::{FormatError, from_markdown};
 
 /// Everything stored about one paper version.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +37,12 @@ pub enum StoreError {
         path: PathBuf,
         #[source]
         source: io::Error,
+    },
+    #[error("The saved paper {} can't be read: {source}", path.display())]
+    Format {
+        path: PathBuf,
+        #[source]
+        source: FormatError,
     },
 }
 
@@ -65,6 +73,15 @@ impl Store {
 
     pub fn has(&self, id: &ArxivId) -> bool {
         self.paper_path(id).is_file()
+    }
+
+    pub fn read(&self, id: &ArxivId) -> Result<Paper, StoreError> {
+        let path = self.paper_path(id);
+        let text = fs::read_to_string(&path).map_err(|source| StoreError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        from_markdown(&text).map_err(|source| StoreError::Format { path, source })
     }
 
     pub fn write(&self, paper: &Paper) -> Result<(), StoreError> {
