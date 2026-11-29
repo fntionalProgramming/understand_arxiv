@@ -1,0 +1,16 @@
+[package]
+name = "math"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+mitex = "0.2"
+typst = "0.15"
+typst-layout = "0.15"
+typst-svg = "0.15"
+typst-assets = { version = "0.15", features = ["fonts"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+document = { path = "../document" }
