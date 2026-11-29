@@ -3,35 +3,48 @@
 //! A single runtime with one worker thread runs all network work. [`spawn`] hands back a plain
 //! future, so gpui tasks can await it like anything else.
 
-use std::sync::LazyLock;
+#[cfg(not(target_family = "wasm"))]
+pub use native::spawn;
 
-static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_name("arxiv-net")
-        .enable_all()
-        .build()
-        // Only fails if the OS refuses to start a thread; nothing works without it.
-        .expect("failed to start the network runtime")
-});
+/// In the browser reqwest runs on the page's own `fetch`, so network futures need no runtime:
+/// they run as they are on gpui's executor.
+#[cfg(target_family = "wasm")]
+pub fn spawn<F: Future + 'static>(future: F) -> F {
+    future
+}
 
-/// Runs `future` on the Tokio runtime; await the result from any executor.
-pub fn spawn<F>(future: F) -> impl Future<Output = F::Output> + Send + 'static
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    let handle = RUNTIME.spawn(future);
-    async move {
-        // Tasks are never aborted, so the only error is a panic; re-raise it here.
-        handle
-            .await
-            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+#[cfg(not(target_family = "wasm"))]
+mod native {
+    use std::sync::LazyLock;
+
+    static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("arxiv-net")
+            .enable_all()
+            .build()
+            // Only fails if the OS refuses to start a thread; nothing works without it.
+            .expect("failed to start the network runtime")
+    });
+
+    /// Runs `future` on the Tokio runtime; await the result from any executor.
+    pub fn spawn<F>(future: F) -> impl Future<Output = F::Output> + Send + 'static
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let handle = RUNTIME.spawn(future);
+        async move {
+            // Tasks are never aborted, so the only error is a panic; re-raise it here.
+            handle
+                .await
+                .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+        }
     }
 }
 
 /// Minimal executor for tests: polls on the current thread, parking between wake-ups.
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 pub fn block_on<F: Future>(future: F) -> F::Output {
     use std::{
         pin::pin,

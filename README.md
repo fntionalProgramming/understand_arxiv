@@ -49,6 +49,22 @@ older ones). For the rest, the app shows an error.
 | ⌘J | Toggle the bottom panel (placeholder for the prompt terminal) |
 | ⌘Q | Quit |
 
+## Run in the browser
+
+The same app builds for the web (WebAssembly; gpui draws with WebGPU, so use a current Chrome, Edge or Safari):
+
+```sh
+brew install trunk                 # once
+cd crates/app && trunk serve --release
+# then open http://127.0.0.1:8080
+```
+
+Differences on the web:
+- arXiv's metadata API doesn't allow browser requests (no CORS header), so the title, authors,
+  abstract and version are read from the paper's HTML page. Categories and dates aren't shown.
+- The cache is the browser's storage (`cache/<id>.md` keys). It keeps the papers' Markdown only;
+  figures load straight from arXiv.
+
 ## Where papers are stored
 
 Everything fetched goes into a `cache/` folder in the directory you run the app from (the repository

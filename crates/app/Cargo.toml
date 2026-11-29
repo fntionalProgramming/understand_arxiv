@@ -15,4 +15,11 @@ arxiv = { path = "../arxiv" }
 document = { path = "../document" }
 store = { path = "../store" }
 thiserror.workspace = true
+web-time = "1"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["console"] }

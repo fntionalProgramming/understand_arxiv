@@ -16,7 +16,11 @@ use store::{Paper, Store};
 use crate::theme::Theme;
 
 const COLUMN_WIDTH: f32 = 680.;
+#[cfg(not(target_family = "wasm"))]
 const MONO_FONT: &str = "Menlo";
+/// The browser has no system fonts; the web build bundles Lilex (see `main.rs`).
+#[cfg(target_family = "wasm")]
+const MONO_FONT: &str = "Lilex";
 
 /// Text with its inline styling, ready for a `StyledText`.
 pub struct Rich {
@@ -467,10 +471,21 @@ fn figure_image(figure: &Figure, saved: &HashSet<Arc<Path>>, theme: Theme) -> An
             .bg(theme.surface)
             .into_any_element()
     };
-    if !saved.contains(&figure.path) {
-        return placeholder();
-    }
-    img(ImageSource::from(figure.path.clone()))
+    // In the browser figures load straight from arXiv (its images allow CORS); natively they
+    // load from the cache once downloaded.
+    #[cfg(target_family = "wasm")]
+    let source = {
+        let _ = saved;
+        ImageSource::from(figure.src.clone())
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let source = {
+        if !saved.contains(&figure.path) {
+            return placeholder();
+        }
+        ImageSource::from(figure.path.clone())
+    };
+    img(source)
         .w(px(width))
         .h(px(height))
         .with_loading(placeholder)

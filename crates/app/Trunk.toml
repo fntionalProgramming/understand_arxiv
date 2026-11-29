@@ -1,0 +1,8 @@
+# Web build: `trunk serve` (or `trunk build --release`) from crates/app. Needs WebGPU in the browser.
+[build]
+target = "index.html"
+dist = "../../target/web"
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8080

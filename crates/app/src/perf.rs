@@ -1,7 +1,9 @@
 //! `ARXIV_PERF=1`: time to first frame, then an automatic scroll through the whole paper that
 //! reports frame times, to check the 60 fps target.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use web_time::Instant;
 
 use gpui::{App, Entity, Window, px};
 

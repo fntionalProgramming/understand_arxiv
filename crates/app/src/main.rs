@@ -1,3 +1,5 @@
+#![cfg_attr(target_family = "wasm", no_main)]
+
 mod history;
 mod load;
 mod paper_view;
@@ -20,17 +22,49 @@ use reader::{
 
 actions!(app, [Quit]);
 
+#[cfg(not(target_family = "wasm"))]
 fn main() {
+    run();
+}
+
+/// The browser build's entry point, called when the page loads the module.
+#[cfg(target_family = "wasm")]
+#[wasm_bindgen::prelude::wasm_bindgen(start)]
+pub fn start() {
+    gpui_platform::web_init();
+    run();
+}
+
+/// The browser has no system fonts: bundle the UI font (IBM Plex Sans) and a monospace font for
+/// math (Lilex). Both are under the SIL Open Font License; see `assets/fonts/`.
+#[cfg(target_family = "wasm")]
+fn load_fonts(cx: &App) {
+    use std::borrow::Cow;
+    let fonts = [
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-Italic.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../assets/fonts/IBMPlexSans-SemiBoldItalic.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Lilex-Regular.ttf").as_slice()),
+    ];
+    if let Err(e) = cx.text_system().add_fonts(fonts.into()) {
+        log_error(&format!("Couldn't load the fonts: {e:#}"));
+    }
+}
+
+fn run() {
     let client = match arxiv::Client::new() {
         Ok(client) => Arc::new(client),
-        Err(e) => return eprintln!("{e}"),
+        Err(e) => return log_error(&e.to_string()),
     };
     let store = match store::Store::open_default() {
         Ok(store) => Arc::new(store),
-        Err(e) => return eprintln!("{e}"),
+        Err(e) => return log_error(&e.to_string()),
     };
 
     gpui_platform::application().run(move |cx: &mut App| {
+        #[cfg(target_family = "wasm")]
+        load_fonts(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-v", Paste, None),
             KeyBinding::new("cmd-[", Back, None),
@@ -71,9 +105,17 @@ fn main() {
             reader
         });
         if let Err(e) = opened {
-            eprintln!("Couldn't open the window: {e}");
+            log_error(&format!("Couldn't open the window: {e}"));
             cx.quit();
         }
         cx.activate(true);
     });
+}
+
+/// stderr natively; the browser console on the web (stderr goes nowhere there).
+fn log_error(message: &str) {
+    #[cfg(target_family = "wasm")]
+    web_sys::console::error_1(&message.into());
+    #[cfg(not(target_family = "wasm"))]
+    eprintln!("{message}");
 }

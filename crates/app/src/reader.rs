@@ -1,6 +1,8 @@
 //! The window's root view: top bar with the link input, and the paper area.
 
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{path::Path, sync::Arc};
+
+use web_time::Instant;
 
 use arxiv::{ArxivId, Client};
 use gpui::{
@@ -212,7 +214,9 @@ impl Reader {
                             paper.meta.id,
                             started.elapsed()
                         );
+                        // The browser shows figures straight from arXiv: nothing to download.
                         let missing: Vec<_> = paper_view::figures(&items)
+                            .filter(|_| cfg!(not(target_family = "wasm")))
                             .filter(|f| !saved.contains(&f.path))
                             .map(|f| (f.src.clone(), f.path.clone()))
                             .collect();
@@ -256,8 +260,12 @@ impl Reader {
             .flex()
             .items_center()
             .gap_3()
-            // Room for the traffic lights of the transparent title bar.
-            .pl(px(80.))
+            // Room for the traffic lights of the transparent macOS title bar.
+            .pl(px(if cfg!(target_family = "wasm") {
+                12.
+            } else {
+                80.
+            }))
             .pr_3()
             .border_b_1()
             .border_color(theme.divider)

@@ -16,6 +16,10 @@ pub enum LoadError {
     Parse(#[from] ParseError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// Only the browser build reads the version from the page.
+    #[cfg(target_family = "wasm")]
+    #[error("Couldn't tell which version of {id} arXiv sent.")]
+    UnknownVersion { id: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +36,7 @@ fn opens_offline(id: &ArxivId, store: &Store) -> bool {
     id.version().is_some() && store.has(id)
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub async fn open(
     client: &Client,
     store: &Store,
@@ -54,7 +59,44 @@ pub async fn open(
     Ok((paper, Origin::Downloaded))
 }
 
-#[cfg(test)]
+/// The browser build: arXiv's API sends no CORS header, so the page itself says which version
+/// it is (an unversioned `/html/<id>` serves the latest) and gives the title, authors and
+/// abstract. Categories and dates aren't on the page, so they stay empty here.
+#[cfg(target_family = "wasm")]
+pub async fn open(
+    client: &Client,
+    store: &Store,
+    input: &str,
+) -> Result<(Paper, Origin), LoadError> {
+    let id = parse_id(input)?;
+    if opens_offline(&id, store) {
+        return Ok((store.read(&id)?, Origin::Saved));
+    }
+    let html = client.fetch_html(&id).await?;
+    let version = arxiv::version_in_page(&html, &id)
+        .or(id.version())
+        .ok_or_else(|| LoadError::UnknownVersion { id: id.to_string() })?;
+    let id = id.with_version(version);
+    if store.has(&id) {
+        return Ok((store.read(&id)?, Origin::Saved));
+    }
+    let front = document::parse_front(&html)?;
+    let doc = parse_html(&html)?;
+    let meta = arxiv::Metadata {
+        id,
+        title: front.title,
+        authors: front.authors,
+        abstract_text: front.abstract_text,
+        categories: Vec::new(),
+        published: String::new(),
+        updated: String::new(),
+    };
+    let paper = Paper { meta, doc };
+    store.write(&paper)?;
+    Ok((paper, Origin::Downloaded))
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
     use crate::tokio_bridge::{block_on, spawn};
