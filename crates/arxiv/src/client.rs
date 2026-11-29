@@ -2,12 +2,25 @@
 
 use std::time::Duration;
 
-use tokio::{sync::Mutex, time::Instant};
+use tokio::sync::Mutex;
+#[cfg(not(target_family = "wasm"))]
+use tokio::time::{Instant, sleep_until};
+// The browser has no Tokio timer and `std::time::Instant` panics there.
+#[cfg(target_family = "wasm")]
+use web_time::Instant;
+
+#[cfg(target_family = "wasm")]
+async fn sleep_until(deadline: Instant) {
+    let wait = deadline.saturating_duration_since(Instant::now());
+    let ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+    gloo_timers::future::TimeoutFuture::new(ms).await;
+}
 
 /// arXiv asks automated clients for at most about one request every 3 seconds.
 /// One limiter covers every arXiv host (API, HTML pages, figures).
 const MIN_INTERVAL: Duration = Duration::from_secs(3);
 
+#[cfg(not(target_family = "wasm"))]
 const USER_AGENT: &str = concat!(
     "aRxiv/",
     env!("CARGO_PKG_VERSION"),
@@ -43,10 +56,11 @@ pub struct Client {
 
 impl Client {
     pub fn new() -> Result<Self, ArxivError> {
-        let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .build()
-            .map_err(ArxivError::Client)?;
+        let builder = reqwest::Client::builder();
+        // Browsers send their own User-Agent and refuse to let pages change it.
+        #[cfg(not(target_family = "wasm"))]
+        let builder = builder.user_agent(USER_AGENT);
+        let http = builder.build().map_err(ArxivError::Client)?;
         Ok(Self {
             http,
             last_request: Mutex::new(None),
@@ -75,7 +89,7 @@ impl Client {
     async fn wait_turn(&self) {
         let mut last = self.last_request.lock().await;
         if let Some(previous) = *last {
-            tokio::time::sleep_until(previous + MIN_INTERVAL).await;
+            sleep_until(previous + MIN_INTERVAL).await;
         }
         *last = Some(Instant::now());
     }

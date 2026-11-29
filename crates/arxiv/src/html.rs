@@ -46,6 +46,16 @@ pub fn html_url(id: &ArxivId) -> String {
     format!("{ARXIV_ORIGIN}html/{id}")
 }
 
+/// The version a page shows, from arXiv's "Back to Abstract" link (`href="/abs/<id>v<N>"`).
+/// An unversioned `/html/<id>` request serves the latest version, so this is how the browser
+/// build, which can't reach the API, learns which version it got.
+pub fn version_in_page(html: &str, id: &ArxivId) -> Option<u32> {
+    let marker = format!("href=\"/abs/{}v", id.id());
+    let rest = &html[html.find(&marker)? + marker.len()..];
+    let digits = rest.split('"').next()?;
+    digits.parse().ok().filter(|&v| v >= 1)
+}
+
 /// arXiv serves an ordinary site page (not LaTeXML output) when it has no conversion.
 fn is_latexml(body: &str) -> bool {
     body.contains("ltx_document")
@@ -62,6 +72,20 @@ mod tests {
         assert!(page.contains("No HTML for"));
         assert!(!is_latexml(page));
         assert!(is_latexml(r#"<article class="ltx_document">"#));
+    }
+
+    #[test]
+    fn version_comes_from_the_abstract_link() {
+        let id = parse_id("2402.08954").unwrap();
+        let page = r#"<a href="/abs/2402.08954v3" title="Back to abstract">"#;
+        assert_eq!(version_in_page(page, &id), Some(3));
+        assert_eq!(version_in_page(r#"<a href="/abs/2402.08954v">"#, &id), None);
+        assert_eq!(version_in_page("<p>no link</p>", &id), None);
+        let old = parse_id("math/0601001").unwrap();
+        assert_eq!(
+            version_in_page(r#"href="/abs/math/0601001v2""#, &old),
+            Some(2)
+        );
     }
 
     #[test]

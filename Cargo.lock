@@ -171,11 +171,13 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 name = "arxiv"
 version = "0.1.0"
 dependencies = [
+ "gloo-timers",
  "quick-xml",
  "reqwest",
  "serde",
  "thiserror",
  "tokio",
+ "web-time",
 ]
 
 [[package]]
@@ -1589,6 +1591,18 @@ dependencies = [
  "khronos_api",
  "log",
  "xml-rs",
+]
+
+[[package]]
+name = "gloo-timers"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbb143cf96099802033e0d4f4963b19fd2e0b728bcf076cd9cf7f6634f092994"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "js-sys",
+ "wasm-bindgen",
 ]
 
 [[package]]

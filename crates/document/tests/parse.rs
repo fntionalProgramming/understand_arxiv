@@ -306,3 +306,26 @@ fn inline_content_never_spans_lines() {
         }
     }
 }
+
+#[test]
+fn front_matter_comes_from_the_page() {
+    let front = document::parse_front(&fixture("1706.03762v7")).unwrap();
+    assert_eq!(front.title, "Attention Is All You Need");
+    assert_eq!(
+        front.authors[..3],
+        ["Ashish Vaswani", "Noam Shazeer", "Niki Parmar"]
+    );
+    assert!(
+        front
+            .abstract_text
+            .starts_with("The dominant sequence transduction models")
+    );
+
+    let front = document::parse_front(&fixture("2307.09288v2")).unwrap();
+    assert!(front.title.starts_with("Llama 2"), "{}", front.title);
+    assert!(
+        front
+            .abstract_text
+            .starts_with("In this work, we develop and release Llama 2")
+    );
+}
