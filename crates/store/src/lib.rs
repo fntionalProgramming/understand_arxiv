@@ -6,12 +6,14 @@
 //! cache/2402.08954v1/figures/<name>.png      figures, downloaded once
 //! ```
 
+#[cfg_attr(not(target_family = "wasm"), path = "disk.rs")]
+#[cfg_attr(target_family = "wasm", path = "browser.rs")]
+mod files;
 mod markdown;
 mod read;
 
 use std::{
-    fs, io,
-    io::Write as _,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -51,7 +53,14 @@ pub struct Store {
 }
 
 impl Store {
-    /// The `cache/` folder in the directory the app runs from.
+    /// The `cache/` folder in the directory the app runs from; in the browser, `cache/…` keys.
+    #[cfg(target_family = "wasm")]
+    pub fn open_default() -> Result<Self, StoreError> {
+        Ok(Self::at(CACHE_DIR))
+    }
+
+    /// The `cache/` folder in the directory the app runs from; in the browser, `cache/…` keys.
+    #[cfg(not(target_family = "wasm"))]
     pub fn open_default() -> Result<Self, StoreError> {
         let here = std::env::current_dir().map_err(|source| StoreError::Io {
             path: PathBuf::from("."),
@@ -73,12 +82,12 @@ impl Store {
     }
 
     pub fn has(&self, id: &ArxivId) -> bool {
-        self.paper_path(id).is_file()
+        files::exists(&self.paper_path(id))
     }
 
     pub fn read(&self, id: &ArxivId) -> Result<Paper, StoreError> {
         let path = self.paper_path(id);
-        let text = fs::read_to_string(&path).map_err(|source| StoreError::Io {
+        let text = files::read(&path).map_err(|source| StoreError::Io {
             path: path.clone(),
             source,
         })?;
@@ -119,28 +128,18 @@ fn stem(id: &ArxivId) -> String {
     id.to_string().replace('/', "_")
 }
 
-/// Write to `<path>.tmp`, flush to disk, then rename: a crash leaves the old file or the new one,
-/// never half of one.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
-    let io_err = |source| StoreError::Io {
+    files::write(path, bytes).map_err(|source| StoreError::Io {
         path: path.to_path_buf(),
         source,
-    };
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(io_err)?;
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let mut file = fs::File::create(&tmp).map_err(io_err)?;
-    file.write_all(bytes).map_err(io_err)?;
-    file.sync_all().map_err(io_err)?;
-    fs::rename(&tmp, path).map_err(io_err)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use arxiv::parse_id;
+    use std::fs;
 
     fn temp_store(name: &str) -> Store {
         let dir = std::env::temp_dir().join(format!("arxiv-store-{}-{name}", std::process::id()));
