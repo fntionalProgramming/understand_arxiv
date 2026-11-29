@@ -13,7 +13,10 @@ use gpui::{
 };
 use store::Paper;
 
-use crate::theme::Theme;
+use crate::{
+    contents::{self, Section},
+    theme::Theme,
+};
 
 const COLUMN_WIDTH: f32 = 680.;
 #[cfg(not(target_family = "wasm"))]
@@ -393,6 +396,8 @@ pub struct PaperView {
     images: Arc<Images>,
     formulas: Arc<Formulas>,
     list: ListState,
+    contents: Vec<Section>,
+    contents_open: bool,
 }
 
 impl PaperView {
@@ -404,7 +409,34 @@ impl PaperView {
             images: Arc::new(images),
             formulas: Arc::default(),
             list,
+            contents: Vec::new(),
+            contents_open: false,
         }
+    }
+
+    pub fn with_contents(mut self, contents: Vec<Section>, open: bool) -> Self {
+        self.contents = contents;
+        self.contents_open = open;
+        self
+    }
+
+    pub fn show_contents(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.contents_open = open;
+        cx.notify();
+    }
+
+    /// Puts list item `item` at the top of the view (a contents entry was clicked).
+    pub fn go_to(&mut self, item: usize, cx: &mut Context<Self>) {
+        self.list.scroll_to(ListOffset {
+            item_ix: item,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+    }
+
+    /// The list item at the top of the view.
+    pub fn top_item(&self) -> usize {
+        self.list.logical_scroll_top().item_ix
     }
 
     pub fn zoom_level(&self) -> f32 {
@@ -458,12 +490,12 @@ impl PaperView {
 }
 
 impl Render for PaperView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let items = self.items.clone();
         let images = self.images.clone();
         let formulas = self.formulas.clone();
         let zoom = self.zoom;
-        list(self.list.clone(), move |ix, window, _cx| {
+        let paper = list(self.list.clone(), move |ix, window, _cx| {
             let theme = Theme::for_window(window);
             let metrics = Metrics::for_window(window, zoom);
             div()
@@ -479,7 +511,15 @@ impl Render for PaperView {
                 )
                 .into_any_element()
         })
-        .size_full()
+        .size_full();
+        let theme = Theme::for_window(window);
+        let top = self.top_item();
+        let contents = contents::panel(&self.contents, self.contents_open, top, theme, cx);
+        div()
+            .size_full()
+            .flex()
+            .child(contents)
+            .child(div().flex_1().min_w_0().h_full().child(paper))
     }
 }
 

@@ -12,7 +12,7 @@ use gpui::{
 use store::Store;
 
 use crate::{
-    formulas,
+    contents, formulas,
     history::History,
     load,
     paper_view::{self, PaperView, Scroll},
@@ -27,6 +27,7 @@ actions!(
     [
         Back,
         TogglePanel,
+        ToggleContents,
         ZoomIn,
         ZoomOut,
         ZoomReset,
@@ -82,6 +83,8 @@ pub struct Reader {
     formula_list: Arc<Vec<(String, bool)>>,
     /// The bottom panel, reserved for the prompt terminal (an empty placeholder in Phase 1).
     panel_open: bool,
+    /// The contents panel; kept from paper to paper.
+    contents_open: bool,
     panel_height: Pixels,
     resizing_panel: bool,
     _appearance: Subscription,
@@ -122,6 +125,7 @@ impl Reader {
             math: None,
             formula_list: Arc::default(),
             panel_open: false,
+            contents_open: true,
             panel_height: px(200.),
             resizing_panel: false,
             // Light/dark follows the system, live.
@@ -197,6 +201,7 @@ impl Reader {
             let result = tokio_bridge::spawn(async move {
                 let (paper, origin) = load::open(&net_client, &net_store, &input).await?;
                 let items = Arc::new(paper_view::prepare(&paper));
+                let sections = contents::sections(&paper.doc);
                 // Figures already in the cache show at once; the rest download afterwards.
                 let mut images = paper_view::Images::new();
                 let mut missing = Vec::new();
@@ -216,12 +221,12 @@ impl Reader {
                         None => missing.push(src),
                     }
                 }
-                Ok::<_, load::LoadError>((paper, origin, items, images, missing))
+                Ok::<_, load::LoadError>((paper, origin, items, images, missing, sections))
             })
             .await;
             this.update_in(cx, |this, window, cx| {
                 this.view = match result {
-                    Ok((paper, origin, items, images, missing)) => {
+                    Ok((paper, origin, items, images, missing, sections)) => {
                         eprintln!(
                             "opened {} ({origin:?}) in {:?}",
                             paper.meta.id,
@@ -229,7 +234,9 @@ impl Reader {
                         );
                         this.history.opened(paper.meta.id.clone());
                         let items_for_math = items.clone();
-                        let view = cx.new(|_| PaperView::new(items, images));
+                        let open = this.contents_open;
+                        let view =
+                            cx.new(|_| PaperView::new(items, images).with_contents(sections, open));
                         if perf::enabled() {
                             perf::after_open(view.clone(), started, window);
                         }
@@ -549,6 +556,14 @@ impl Reader {
         }
     }
 
+    fn toggle_contents(&mut self, cx: &mut Context<Self>) {
+        self.contents_open = !self.contents_open;
+        let open = self.contents_open;
+        if let Some(view) = self.paper() {
+            view.update(cx, |view, cx| view.show_contents(open, cx));
+        }
+    }
+
     fn scroll(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
         if let Some(view) = self.paper() {
             view.update(cx, |view, cx| view.scroll(scroll, cx));
@@ -641,6 +656,7 @@ impl Render for Reader {
                 this.panel_open = !this.panel_open;
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &ToggleContents, _, cx| this.toggle_contents(cx)))
             .on_action(cx.listener(|this, _: &ZoomIn, window, cx| this.zoom(Some(0.1), window, cx)))
             .on_action(
                 cx.listener(|this, _: &ZoomOut, window, cx| this.zoom(Some(-0.1), window, cx)),
@@ -721,5 +737,45 @@ mod tests {
                 "the typed text stays"
             );
         });
+    }
+
+    #[gpui::test]
+    fn the_key_and_the_button_toggle_the_contents(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.bind_keys([gpui::KeyBinding::new("cmd-\\", ToggleContents, None)]));
+        let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));
+        let client = Arc::new(Client::new().unwrap());
+        let (reader, cx) = cx.add_window_view(|window, cx| Reader::new(client, store, window, cx));
+        cx.update(|window, cx| {
+            reader.update(cx, |reader, cx| {
+                let paper = crate::contents::tests::paper(2);
+                let items = Arc::new(paper_view::prepare(&paper));
+                let sections = contents::sections(&paper.doc);
+                let open = reader.contents_open;
+                let view = cx.new(|_| {
+                    PaperView::new(items, paper_view::Images::new()).with_contents(sections, open)
+                });
+                reader.view = View::Paper {
+                    title: "A paper".into(),
+                    view,
+                };
+                window.focus(&reader.focus, cx);
+            })
+        });
+        cx.run_until_parked();
+        let shown =
+            |cx: &mut gpui::VisualTestContext| cx.debug_bounds("contents-entry-0").is_some();
+        assert!(shown(cx), "the contents start open");
+
+        cx.simulate_keystrokes("cmd-\\");
+        cx.run_until_parked();
+        assert!(!shown(cx));
+
+        let button = cx
+            .debug_bounds("toggle-contents")
+            .expect("a button shows them");
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(shown(cx));
+        assert!(reader.read_with(cx, |reader, _| reader.contents_open));
     }
 }
