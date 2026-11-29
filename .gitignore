@@ -4,6 +4,9 @@ CLAUDE.md
 graphify-out/
 master_spec.txt
 
+# Fetched papers (local cache)
+/cache/
+
 # Rust
 /target/
 **/*.rs.bk

@@ -39,8 +39,9 @@ older ones). For the rest, the app shows an error.
 
 | Keys | Action |
 |---|---|
-| ⌘V | Paste a link and open it |
-| Return / Esc | Open the typed link / clear it |
+| ⌘V, or the Paste link button | Paste a link and open it |
+| Click the field, type, Return / Esc | Open the typed link / clear it |
+| ⌘[, or ‹ Back | Back to the previous paper, or the start screen |
 | Space, Shift-Space, PageDown, PageUp | Scroll by a page |
 | ↓ / ↑ | Scroll by a line |
 | ⌘↓ / ⌘↑, End / Home | Jump to the end / top |
@@ -50,8 +51,11 @@ older ones). For the rest, the app shows an error.
 
 ## Where papers are stored
 
+Everything fetched goes into a `cache/` folder in the directory you run the app from (the repository
+root with `cargo run`; it's gitignored):
+
 ```text
-~/Library/Application Support/aRxiv/papers/
+cache/
   2402.08954v1.md                 metadata (front matter), the paper body, and ## Notes
   2402.08954v1/source.html        the HTML exactly as fetched from arXiv
   2402.08954v1/figures/*.png      figures, downloaded once

@@ -1,9 +1,9 @@
 //! Local storage: one Markdown file per paper, plus its raw HTML and figures beside it.
 //!
 //! ```text
-//! papers/2402.08954v1.md                     metadata + body + ## Notes
-//! papers/2402.08954v1/source.html            the HTML as fetched from arXiv
-//! papers/2402.08954v1/figures/<name>.png     figures, downloaded once
+//! cache/2402.08954v1.md                      metadata + body + ## Notes
+//! cache/2402.08954v1/source.html             the HTML as fetched from arXiv
+//! cache/2402.08954v1/figures/<name>.png      figures, downloaded once
 //! ```
 
 mod markdown;
@@ -30,8 +30,6 @@ pub struct Paper {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("Couldn't find your home folder (HOME is not set).")]
-    NoHome,
     #[error("Couldn't access {}: {source}", path.display())]
     Io {
         path: PathBuf,
@@ -46,17 +44,20 @@ pub enum StoreError {
     },
 }
 
+pub const CACHE_DIR: &str = "cache";
+
 pub struct Store {
     root: PathBuf,
 }
 
 impl Store {
-    /// `~/Library/Application Support/aRxiv/papers`.
+    /// The `cache/` folder in the directory the app runs from.
     pub fn open_default() -> Result<Self, StoreError> {
-        let home = std::env::var_os("HOME").ok_or(StoreError::NoHome)?;
-        Ok(Self::at(
-            Path::new(&home).join("Library/Application Support/aRxiv/papers"),
-        ))
+        let here = std::env::current_dir().map_err(|source| StoreError::Io {
+            path: PathBuf::from("."),
+            source,
+        })?;
+        Ok(Self::at(here.join(CACHE_DIR)))
     }
 
     pub fn at(root: impl Into<PathBuf>) -> Self {
