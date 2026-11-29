@@ -8,8 +8,8 @@ use std::{collections::HashSet, ops::Range, path::Path, sync::Arc};
 use document::{BlockKind, Span};
 use gpui::{
     AnyElement, Context, FontStyle, FontWeight, HighlightStyle, ImageSource, ListAlignment,
-    ListState, SharedString, StyledImage, StyledText, UnderlineStyle, Window, div, img, list,
-    prelude::*, px, relative,
+    ListOffset, ListState, SharedString, StyledImage, StyledText, UnderlineStyle, Window, div, img,
+    list, prelude::*, px, relative,
 };
 use store::{Paper, Store};
 
@@ -208,8 +208,19 @@ pub fn figures(items: &[Item]) -> impl Iterator<Item = &Figure> {
     })
 }
 
+/// Keyboard scrolling, in the units the keys mean.
+#[derive(Debug, Clone, Copy)]
+pub enum Scroll {
+    Line(f32),
+    Page(f32),
+    Top,
+    Bottom,
+}
+
 pub struct PaperView {
     items: Arc<Vec<Item>>,
+    /// Text zoom, 1.0 = default size.
+    zoom: f32,
     /// Figures with a local file; the rest show placeholders until downloaded.
     saved: Arc<HashSet<Arc<Path>>>,
     list: ListState,
@@ -220,9 +231,38 @@ impl PaperView {
         let list = ListState::new(items.len(), ListAlignment::Top, px(1000.));
         Self {
             items,
+            zoom: 1.0,
             saved: Arc::new(saved),
             list,
         }
+    }
+
+    /// `None` resets to the default size.
+    pub fn zoom(&mut self, step: Option<f32>, cx: &mut Context<Self>) {
+        let zoom = step.map_or(1.0, |step| (self.zoom + step).clamp(0.6, 2.0));
+        if zoom != self.zoom {
+            self.zoom = zoom;
+            // Every block's height changes with the text size.
+            self.list.remeasure();
+            cx.notify();
+        }
+    }
+
+    pub fn scroll(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
+        let line = px(48.);
+        match scroll {
+            Scroll::Line(lines) => self.list.scroll_by(line * lines),
+            Scroll::Page(pages) => {
+                let page = self.list.viewport_bounds().size.height - line;
+                self.list.scroll_by(page * pages);
+            }
+            Scroll::Top => self.list.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            }),
+            Scroll::Bottom => self.list.scroll_to_end(),
+        }
+        cx.notify();
     }
 
     pub fn figure_saved(&mut self, path: Arc<Path>, cx: &mut Context<Self>) {
@@ -235,6 +275,7 @@ impl Render for PaperView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let items = self.items.clone();
         let saved = self.saved.clone();
+        let zoom = self.zoom;
         list(self.list.clone(), move |ix, window, _cx| {
             let theme = Theme::for_window(window);
             div()
@@ -246,7 +287,7 @@ impl Render for PaperView {
                     div()
                         .w(px(COLUMN_WIDTH))
                         .max_w_full()
-                        .child(render_item(&items[ix], &saved, theme)),
+                        .child(render_item(&items[ix], &saved, theme, zoom)),
                 )
                 .into_any_element()
         })
@@ -260,10 +301,10 @@ fn styled(rich: &Rich) -> StyledText {
         .with_font_family_overrides(rich.mono.iter().map(|r| (r.clone(), MONO_FONT.into())))
 }
 
-fn render_item(item: &Item, saved: &HashSet<Arc<Path>>, theme: Theme) -> AnyElement {
+fn render_item(item: &Item, saved: &HashSet<Arc<Path>>, theme: Theme, zoom: f32) -> AnyElement {
     let block = div()
         .pb(px(14.))
-        .text_size(px(15.))
+        .text_size(px(15. * zoom))
         .line_height(relative(1.55));
     match item {
         Item::Title { title, authors } => block
@@ -271,7 +312,7 @@ fn render_item(item: &Item, saved: &HashSet<Arc<Path>>, theme: Theme) -> AnyElem
             .pb(px(28.))
             .child(
                 div()
-                    .text_size(px(26.))
+                    .text_size(px(26. * zoom))
                     .line_height(relative(1.25))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title.clone()),
@@ -286,7 +327,7 @@ fn render_item(item: &Item, saved: &HashSet<Arc<Path>>, theme: Theme) -> AnyElem
             };
             block
                 .pt(px(if *level == 1 { 18. } else { 8. }))
-                .text_size(px(size))
+                .text_size(px(size * zoom))
                 .line_height(relative(1.3))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(styled(rich))
@@ -322,7 +363,7 @@ fn render_item(item: &Item, saved: &HashSet<Arc<Path>>, theme: Theme) -> AnyElem
             )
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(px(13. * zoom))
                     .text_color(theme.muted)
                     .child(styled(caption)),
             )
@@ -331,7 +372,7 @@ fn render_item(item: &Item, saved: &HashSet<Arc<Path>>, theme: Theme) -> AnyElem
             let grid = match rows {
                 None => div()
                     .p_3()
-                    .text_size(px(13.))
+                    .text_size(px(13. * zoom))
                     .text_color(theme.muted)
                     .bg(theme.surface)
                     .rounded_md()
@@ -340,7 +381,7 @@ fn render_item(item: &Item, saved: &HashSet<Arc<Path>>, theme: Theme) -> AnyElem
                 Some(rows) => div()
                     .flex()
                     .flex_col()
-                    .text_size(px(13.))
+                    .text_size(px(13. * zoom))
                     .children(rows.iter().map(|row| {
                         div()
                             .flex()
@@ -363,7 +404,7 @@ fn render_item(item: &Item, saved: &HashSet<Arc<Path>>, theme: Theme) -> AnyElem
                 .gap_2()
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(13. * zoom))
                         .text_color(theme.muted)
                         .child(styled(caption)),
                 )
@@ -383,7 +424,7 @@ fn render_item(item: &Item, saved: &HashSet<Arc<Path>>, theme: Theme) -> AnyElem
                     .rounded_md()
                     .bg(theme.surface)
                     .font_family(MONO_FONT)
-                    .text_size(px(13.))
+                    .text_size(px(13. * zoom))
                     .child(latex.clone()),
             )
             .children(
@@ -395,7 +436,7 @@ fn render_item(item: &Item, saved: &HashSet<Arc<Path>>, theme: Theme) -> AnyElem
         Item::Note { label, rich } => block
             .flex()
             .gap_2()
-            .text_size(px(13.))
+            .text_size(px(13. * zoom))
             .child(
                 div()
                     .flex_none()

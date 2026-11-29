@@ -4,19 +4,36 @@ use std::{path::Path, sync::Arc, time::Instant};
 
 use arxiv::{ArxivId, Client};
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Task, Window,
-    actions, div, prelude::*, px,
+    App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseMoveEvent,
+    Pixels, SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
 };
 use store::Store;
 
 use crate::{
     load,
-    paper_view::{self, PaperView},
+    paper_view::{self, PaperView, Scroll},
     theme::Theme,
     tokio_bridge,
 };
 
-actions!(reader, [Paste]);
+actions!(
+    reader,
+    [
+        Paste,
+        TogglePanel,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        LineDown,
+        LineUp,
+        PageDown,
+        PageUp,
+        Top,
+        Bottom
+    ]
+);
+
+const PANEL_MIN_HEIGHT: f32 = 80.;
 
 /// What the window shows. Canvas (the whiteboard) is designed for but not built in Phase 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,10 +65,20 @@ pub struct Reader {
     loading: Option<Task<()>>,
     /// Figure downloads for the open paper; dropped (stopped) when another paper opens.
     figures: Option<Task<()>>,
+    /// The bottom panel, reserved for the prompt terminal (an empty placeholder in Phase 1).
+    panel_open: bool,
+    panel_height: Pixels,
+    resizing_panel: bool,
+    _appearance: Subscription,
 }
 
 impl Reader {
-    pub fn new(client: Arc<Client>, store: Arc<Store>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        client: Arc<Client>,
+        store: Arc<Store>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             focus: cx.focus_handle(),
             mode: Mode::Focus,
@@ -61,6 +88,11 @@ impl Reader {
             store,
             loading: None,
             figures: None,
+            panel_open: false,
+            panel_height: px(200.),
+            resizing_panel: false,
+            // Light/dark follows the system, live.
+            _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
         }
     }
 
@@ -86,6 +118,11 @@ impl Reader {
         }
         match keystroke.key.as_str() {
             "enter" => self.open(window, cx),
+            // Space pages down, like Preview, unless the user is typing a link.
+            "space" if self.input.is_empty() => {
+                let page = if keystroke.modifiers.shift { -1. } else { 1. };
+                return self.scroll(Scroll::Page(page), cx);
+            }
             "backspace" => {
                 self.input.pop();
             }
@@ -259,6 +296,70 @@ fn download_figures(
     })
 }
 
+impl Reader {
+    fn paper(&self) -> Option<&Entity<PaperView>> {
+        match &self.view {
+            View::Paper { view, .. } => Some(view),
+            _ => None,
+        }
+    }
+
+    fn scroll(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
+        if let Some(view) = self.paper() {
+            view.update(cx, |view, cx| view.scroll(scroll, cx));
+        }
+    }
+
+    fn zoom(&mut self, step: Option<f32>, cx: &mut Context<Self>) {
+        if let Some(view) = self.paper() {
+            view.update(cx, |view, cx| view.zoom(step, cx));
+        }
+    }
+
+    fn bottom_panel(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .h(self.panel_height)
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(theme.surface)
+            .border_t_1()
+            .border_color(theme.divider)
+            .child(
+                // Drag handle: a thin strip along the top edge.
+                div().h(px(5.)).w_full().cursor_row_resize().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| this.resizing_panel = true),
+                ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(theme.muted)
+                    .child("Prompt terminal: coming in a later phase"),
+            )
+    }
+
+    fn resize_panel(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.resizing_panel {
+            return;
+        }
+        let window_height = window.viewport_size().height;
+        let max = (window_height * 0.8).max(px(PANEL_MIN_HEIGHT));
+        self.panel_height = (window_height - event.position.y).clamp(px(PANEL_MIN_HEIGHT), max);
+        cx.notify();
+    }
+}
+
 impl Focusable for Reader {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus.clone()
@@ -272,6 +373,24 @@ impl Render for Reader {
             .key_context("Reader")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
+                this.panel_open = !this.panel_open;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(Some(0.1), cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(Some(-0.1), cx)))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom(None, cx)))
+            .on_action(cx.listener(|this, _: &LineDown, _, cx| this.scroll(Scroll::Line(1.), cx)))
+            .on_action(cx.listener(|this, _: &LineUp, _, cx| this.scroll(Scroll::Line(-1.), cx)))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.scroll(Scroll::Page(1.), cx)))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.scroll(Scroll::Page(-1.), cx)))
+            .on_action(cx.listener(|this, _: &Top, _, cx| this.scroll(Scroll::Top, cx)))
+            .on_action(cx.listener(|this, _: &Bottom, _, cx| this.scroll(Scroll::Bottom, cx)))
+            .on_mouse_move(cx.listener(Self::resize_panel))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.resizing_panel = false),
+            )
             .on_key_down(cx.listener(Self::key_down))
             .size_full()
             .flex()
@@ -282,6 +401,9 @@ impl Render for Reader {
             .child(match self.mode {
                 // Canvas mode will zoom out to the whiteboard; until then it shows the paper.
                 Mode::Focus | Mode::Canvas => self.body(theme),
+            })
+            .when(self.panel_open, |root| {
+                root.child(self.bottom_panel(theme, cx))
             })
     }
 }

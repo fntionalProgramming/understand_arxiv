@@ -11,7 +11,10 @@ use gpui::{
     prelude::*, px, size,
 };
 
-use reader::{Paste, Reader};
+use reader::{
+    Bottom, LineDown, LineUp, PageDown, PageUp, Paste, Reader, TogglePanel, Top, ZoomIn, ZoomOut,
+    ZoomReset,
+};
 
 actions!(app, [Quit]);
 
@@ -29,6 +32,19 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("cmd-v", Paste, None),
             KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-j", TogglePanel, None),
+            KeyBinding::new("cmd-=", ZoomIn, None),
+            KeyBinding::new("cmd-+", ZoomIn, None),
+            KeyBinding::new("cmd--", ZoomOut, None),
+            KeyBinding::new("cmd-0", ZoomReset, None),
+            KeyBinding::new("down", LineDown, None),
+            KeyBinding::new("up", LineUp, None),
+            KeyBinding::new("pagedown", PageDown, None),
+            KeyBinding::new("pageup", PageUp, None),
+            KeyBinding::new("cmd-down", Bottom, None),
+            KeyBinding::new("cmd-up", Top, None),
+            KeyBinding::new("end", Bottom, None),
+            KeyBinding::new("home", Top, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
@@ -43,7 +59,7 @@ fn main() {
             ..Default::default()
         };
         let opened = cx.open_window(options, |window, cx| {
-            let reader = cx.new(|cx| Reader::new(client, store, cx));
+            let reader = cx.new(|cx| Reader::new(client, store, window, cx));
             window.focus(&reader.focus_handle(cx), cx);
             // `arxiv-reader <link>` opens a paper at launch.
             if let Some(link) = std::env::args().nth(1) {
