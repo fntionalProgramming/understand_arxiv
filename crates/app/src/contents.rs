@@ -177,6 +177,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn every_entry_of_a_real_paper_points_at_its_heading_item() {
+        // `item` assumes `prepare` makes one item per block; DDPM has math in its headings.
+        for html in [
+            include_str!("../../document/tests/fixtures/1706.03762v7.html"),
+            include_str!("../../document/tests/fixtures/2006.11239v2.html"),
+        ] {
+            let mut paper = paper(0);
+            paper.doc = document::parse_html(html).unwrap();
+            let items = prepare(&paper);
+            let sections = sections(&paper.doc);
+            assert!(sections.len() > 10);
+            for section in &sections {
+                assert!(
+                    matches!(items[section.item], crate::paper_view::Item::Heading { .. }),
+                    "{}",
+                    section.title
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_current_section_is_the_last_heading_at_or_above_the_top() {
         let sections = sections(&paper(3).doc);
         assert_eq!(
