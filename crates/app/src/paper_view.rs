@@ -783,6 +783,7 @@ fn figure_box(
         .justify_center()
         .child(
             div()
+                .debug_selector(|| "figure-card".into())
                 .p(px(FIGURE_PAD))
                 .rounded(px(FIGURE_PAD))
                 .bg(theme.figure_paper)
@@ -931,5 +932,46 @@ mod tests {
         // A wide image in a square box.
         assert_eq!(fit((408., 408.), (800., 200.)), Some((400., 100.)));
         assert_eq!(fit((300., 200.), (0., 0.)), None);
+    }
+
+    /// A 4×4 transparent PNG.
+    const SQUARE_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x06, 0x00, 0x00, 0x00, 0xa9,
+        0xf1, 0x9e, 0x7e, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60,
+        0xa0, 0x1c, 0x00, 0x00, 0x00, 0x44, 0x00, 0x01, 0xd7, 0xe3, 0x48, 0xfd, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    struct OneFigure {
+        figure: Figure,
+        images: Images,
+    }
+
+    impl Render for OneFigure {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let theme = Theme::for_window(window);
+            div().child(figure_box(&self.figure, &self.images, theme, window, cx))
+        }
+    }
+
+    #[gpui::test]
+    fn a_decoded_figure_sits_on_a_card_of_its_own_size(cx: &mut gpui::TestAppContext) {
+        let src = "https://arxiv.org/html/x/square.png".to_string();
+        let image = figure_image(&src, SQUARE_PNG.to_vec()).unwrap();
+        let figure = Figure {
+            src: src.clone(),
+            width: Some(188),
+            height: Some(402),
+        };
+        let images = Images::from([(src, image)]);
+        let (_, cx) = cx.add_window_view(|_, _| OneFigure { figure, images });
+        cx.run_until_parked();
+        let card = cx
+            .debug_bounds("figure-card")
+            .expect("decoded figure shows a card");
+        // The square image's card, centred in the declared 188×402 box: no white bands.
+        assert_eq!(card.size, gpui::size(px(188.), px(188.)));
+        assert_eq!(card.origin.y, px((402. - 188.) / 2.));
     }
 }
