@@ -1,5 +1,6 @@
 mod load;
 mod paper_view;
+mod perf;
 mod reader;
 mod theme;
 mod tokio_bridge;

@@ -265,6 +265,13 @@ impl PaperView {
         cx.notify();
     }
 
+    /// Scrolls by `distance`; true once the end of the paper is in view.
+    pub fn scroll_step(&mut self, distance: gpui::Pixels, cx: &mut Context<Self>) -> bool {
+        self.list.scroll_by(distance);
+        cx.notify();
+        self.list.is_scrolled_to_end() == Some(true)
+    }
+
     pub fn figure_saved(&mut self, path: Arc<Path>, cx: &mut Context<Self>) {
         Arc::make_mut(&mut self.saved).insert(path);
         cx.notify();

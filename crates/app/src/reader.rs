@@ -12,6 +12,7 @@ use store::Store;
 use crate::{
     load,
     paper_view::{self, PaperView, Scroll},
+    perf,
     theme::Theme,
     tokio_bridge,
 };
@@ -168,6 +169,9 @@ impl Reader {
                             .map(|f| (f.src.clone(), f.path.clone()))
                             .collect();
                         let view = cx.new(|_| PaperView::new(items, saved));
+                        if perf::enabled() {
+                            perf::after_open(view.clone(), started, window);
+                        }
                         this.figures = Some(download_figures(
                             paper.meta.id,
                             missing,
