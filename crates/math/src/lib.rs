@@ -1,7 +1,8 @@
 //! LaTeX math → SVG.
 //!
 //! mitex converts the LaTeX to Typst math, Typst lays it out with its TeX-quality math engine and
-//! the New Computer Modern Math font, and typst-svg writes the picture. Pure Rust; no gpui, no I/O.
+//! the New Computer Modern Math font (bundled; text inside formulas uses it too), and typst-svg
+//! writes the picture. Pure Rust; no gpui, no I/O.
 
 use std::sync::LazyLock;
 
@@ -104,11 +105,12 @@ struct Fonts {
     fonts: Vec<Font>,
 }
 
+/// The one font formulas use (see `fonts/README.md`).
+const MATH_FONT: &[u8] = include_bytes!("../fonts/NewCMMath-Regular.otf");
+
 /// Fonts and the standard library are loaded once and shared by every formula.
 static FONTS: LazyLock<Fonts> = LazyLock::new(|| {
-    let fonts: Vec<Font> = typst_assets::fonts()
-        .flat_map(|data| Font::iter(Bytes::new(data)))
-        .collect();
+    let fonts: Vec<Font> = Font::iter(Bytes::new(MATH_FONT)).collect();
     Fonts {
         book: LazyHash::new(FontBook::from_fonts(&fonts)),
         fonts,
@@ -133,7 +135,7 @@ impl Formula {
         let main = format!(
             "#import \"/mitex/mod.typ\": mitex-scope\n\
              #set page(width: auto, height: auto, margin: 0pt, fill: none)\n\
-             #set text(size: {size}pt, fill: rgb({r}, {g}, {b}))\n\
+             #set text(font: \"New Computer Modern Math\", size: {size}pt, fill: rgb({r}, {g}, {b}))\n\
              #math.equation(block: {display}, eval(read(\"/formula.txt\"), mode: \"math\", scope: mitex-scope))\n",
             size = style.size,
             display = style.display,
@@ -239,6 +241,19 @@ mod tests {
                 "{latex}: {out:?}"
             );
         }
+    }
+
+    #[test]
+    fn text_inside_formulas_is_drawn_with_the_math_font() {
+        // A missing text font would leave `\text{…}` empty or as boxes; a real word is wide.
+        let word = render(r"\text{otherwise}", &INLINE).unwrap();
+        let letter = render(r"\text{o}", &INLINE).unwrap();
+        assert!(
+            word.width > 6. * letter.width,
+            "{} vs {}",
+            word.width,
+            letter.width
+        );
     }
 
     #[test]
