@@ -1,0 +1,110 @@
+//! Parser tests on saved arXiv HTML (no network).
+
+use std::collections::HashSet;
+
+use document::{Block, BlockKind, Document, Span, parse_html};
+
+const FIXTURES: &[&str] = &[
+    "1706.03762v7",
+    "2006.11239v2",
+    "2307.09288v2",
+    "2402.08954v1",
+];
+
+fn fixture(name: &str) -> String {
+    let path = format!("{}/tests/fixtures/{name}.html", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn parse(name: &str) -> Document {
+    parse_html(&fixture(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+fn block<'a>(doc: &'a Document, id: &str) -> &'a Block {
+    doc.blocks
+        .iter()
+        .find(|b| b.id == id)
+        .unwrap_or_else(|| panic!("no block {id}"))
+}
+
+#[test]
+fn every_fixture_parses_with_unique_ids() {
+    for name in FIXTURES {
+        let doc = parse(name);
+        assert!(
+            doc.blocks.len() > 20,
+            "{name}: only {} blocks",
+            doc.blocks.len()
+        );
+        let mut seen = HashSet::new();
+        for b in &doc.blocks {
+            assert!(seen.insert(&b.id), "{name}: duplicate id {}", b.id);
+        }
+    }
+}
+
+#[test]
+fn parsing_twice_gives_identical_documents() {
+    for name in FIXTURES {
+        assert_eq!(parse(name), parse(name), "{name}");
+    }
+}
+
+#[test]
+fn headings_carry_level_number_and_section_id() {
+    let doc = parse("1706.03762v7");
+    let BlockKind::Heading {
+        level,
+        number,
+        spans,
+    } = &block(&doc, "S3").kind
+    else {
+        panic!("S3 is not a heading");
+    };
+    assert_eq!((*level, number.as_deref()), (1, Some("3")));
+    assert_eq!(spans, &[Span::Text("Model Architecture".into())]);
+
+    let BlockKind::Heading { level, number, .. } = &block(&doc, "S3.SS1").kind else {
+        panic!("S3.SS1 is not a heading");
+    };
+    assert_eq!((*level, number.as_deref()), (2, Some("3.1")));
+}
+
+#[test]
+fn paragraphs_have_citations_math_and_refs() {
+    let doc = parse("1706.03762v7");
+    let b = block(&doc, "S3.p1.1");
+    let BlockKind::Paragraph(spans) = &b.kind else {
+        panic!("not a paragraph");
+    };
+    assert!(b.plain_text().starts_with(
+        "Most competitive neural sequence transduction models have an encoder-decoder structure [5, 2, 35]."
+    ));
+    assert!(spans.contains(&Span::Cite {
+        target: "bib.bib5".into(),
+        text: "5".into()
+    }));
+    assert!(spans.contains(&Span::Math("(x_{1},...,x_{n})".into())));
+    let BlockKind::Paragraph(next) = &block(&doc, "S3.p2.1").kind else {
+        panic!("not a paragraph");
+    };
+    assert!(next.contains(&Span::Ref {
+        target: "S3.F1".into(),
+        text: "1".into()
+    }));
+}
+
+#[test]
+fn front_matter_and_navigation_are_skipped() {
+    let doc = parse("1706.03762v7");
+    let all: String = doc.blocks.iter().map(Block::plain_text).collect();
+    assert!(
+        !all.contains("Ashish Vaswani"),
+        "author list leaked into the body"
+    );
+    assert!(
+        !doc.blocks
+            .iter()
+            .any(|b| b.plain_text() == "Attention Is All You Need")
+    );
+}
