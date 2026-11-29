@@ -575,9 +575,33 @@ actions!(
         DeleteAnnotation,
         ToggleMarks,
         AddNote,
-        ToggleNotes
+        ToggleNotes,
+        ToggleShortcuts
     ]
 );
+
+/// The shortcut sheet (⌘/), in the order a reader meets them.
+const SHORTCUTS: &[(&str, &str)] = &[
+    (
+        "Drag, double-click, triple-click",
+        "Select text, a word, a paragraph",
+    ),
+    ("⌘C", "Copy the selection"),
+    ("⌃⌘H or H", "Highlight the selection"),
+    ("⌃⌘U or U", "Underline the selection"),
+    ("Middle-button drag", "Highlight straight away"),
+    ("⌥1 / ⌥2", "Highlighter / underliner on or off"),
+    ("⌃⌘1 … ⌃⌘5", "Yellow, green, blue, pink, purple"),
+    ("⌃⌘N, N or A", "Write a note on the selection or mark"),
+    ("Return or ⌘↩ / Esc", "Save / cancel the note"),
+    ("Click a mark, then ⌫", "Delete the mark"),
+    ("⇧⌘N", "Show or hide notes"),
+    ("⌃⇧H", "Show or hide all marks"),
+    ("⌘\\", "Show or hide contents"),
+    ("⌘[", "Previous paper"),
+    ("Space / ⇧Space", "Page down / up"),
+    ("Esc", "Stop the tool, then clear the selection"),
+];
 
 /// The paper's own keys; they apply while the paper has focus ("PaperView" context), so they
 /// never fight the link field. Chosen from the readers people already use: Preview (⌃⌘H, ⌃⌘U),
@@ -605,6 +629,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("n", AddNote, paper),
         KeyBinding::new("a", AddNote, paper),
         KeyBinding::new("shift-cmd-n", ToggleNotes, paper),
+        KeyBinding::new("cmd-/", ToggleShortcuts, paper),
     ]);
 }
 
@@ -702,6 +727,8 @@ pub struct PaperView {
     /// The mark whose note is being written, in the panel's note field.
     editing: Option<u64>,
     note_field: Option<(Entity<TextField>, Subscription)>,
+    /// The shortcut sheet over the paper (⌘/).
+    shortcuts_open: bool,
     items: Arc<Vec<Item>>,
     /// Text zoom, 1.0 = default size.
     zoom: f32,
@@ -734,6 +761,7 @@ impl PaperView {
             notes_open: false,
             editing: None,
             note_field: None,
+            shortcuts_open: false,
             items,
             zoom: 1.0,
             images: Arc::new(images),
@@ -1130,9 +1158,10 @@ impl PaperView {
         }
     }
 
-    /// Esc turns a tool off first, then clears the selection and the selected mark.
+    /// Esc closes the shortcut sheet or turns a tool off first, then clears the selection and
+    /// the selected mark.
     fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
-        if self.tool.take().is_none() {
+        if !std::mem::take(&mut self.shortcuts_open) && self.tool.take().is_none() {
             self.selection = None;
             self.selected = None;
         }
@@ -1348,6 +1377,10 @@ impl Render for PaperView {
                     .on_action(cx.listener(|v, _: &Color4, _, cx| v.set_color(Color::ALL[3], cx)))
                     .on_action(cx.listener(|v, _: &Color5, _, cx| v.set_color(Color::ALL[4], cx)))
                     .on_action(cx.listener(Self::add_note))
+                    .on_action(cx.listener(|v, _: &ToggleShortcuts, _, cx| {
+                        v.shortcuts_open = !v.shortcuts_open;
+                        cx.notify();
+                    }))
                     .on_action(cx.listener(|v, _: &ToggleNotes, _, cx| {
                         v.notes_open = !v.notes_open;
                         cx.notify();
@@ -1365,6 +1398,9 @@ impl Render for PaperView {
                     .when_some(self.tool, |area, tool| {
                         area.child(tool_badge(tool, self.color, theme))
                     })
+                    .when(self.shortcuts_open, |area| {
+                        area.child(shortcut_sheet(theme))
+                    })
                     .flex_1()
                     .min_w_0()
                     .h_full()
@@ -1379,6 +1415,60 @@ impl Render for PaperView {
 /// Where the pointer last was over selectable text: the text position and the mouse position
 /// there. Text reports it on hover; the view reads it on press, drag and release.
 pub type Pointer = Rc<Cell<Option<(Position, Point<Pixels>)>>>;
+
+/// Every shortcut, over the paper, until ⌘/ or Esc.
+fn shortcut_sheet(theme: Theme) -> AnyElement {
+    let rows = SHORTCUTS.iter().map(|(keys, what)| {
+        div()
+            .flex()
+            .gap_4()
+            .child(
+                div()
+                    .w(px(220.))
+                    .flex_none()
+                    .text_color(theme.muted)
+                    .child(*keys),
+            )
+            .child(div().text_color(theme.text).child(*what))
+    });
+    div()
+        .absolute()
+        .top_8()
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_4()
+                .rounded_lg()
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.divider)
+                .shadow_lg()
+                .text_sm()
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .pb_2()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child("Keyboard shortcuts")
+                        .child(
+                            div()
+                                .text_color(theme.muted)
+                                .font_weight(FontWeight::NORMAL)
+                                .child("⌘/ or Esc to close"),
+                        ),
+                )
+                .children(rows),
+        )
+        .into_any_element()
+}
 
 /// Shows which tool is on, top right of the paper, with how to turn it off.
 fn tool_badge(tool: Mark, color: Color, theme: Theme) -> AnyElement {
@@ -2204,6 +2294,12 @@ mod tests {
                 assert_eq!(v.selected, Some(v.annotations[0].id));
                 v.delete_annotation(&DeleteAnnotation, window, cx);
                 assert_eq!(v.annotations.len(), 2);
+
+                // With the shortcut sheet open, Esc only closes the sheet.
+                v.selection = Some(((0, 0), (0, 4)));
+                v.shortcuts_open = true;
+                v.clear_selection(&ClearSelection, window, cx);
+                assert!(!v.shortcuts_open && v.selection.is_some());
                 assert!(
                     v.annotations
                         .iter()
