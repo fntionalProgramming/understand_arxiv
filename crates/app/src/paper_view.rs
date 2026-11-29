@@ -5,7 +5,7 @@
 
 use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 
-use document::{BlockKind, Position, Span};
+use document::{Anchor, Annotation, BlockKind, Color, Mark, Position, Span};
 use gpui::{
     AnyElement, App, ClipboardItem, Context, ElementId, FocusHandle, FontStyle, FontWeight,
     HighlightStyle, Image, ImageFormat, ImageSource, InteractiveText, KeyBinding, ListAlignment,
@@ -557,21 +557,90 @@ pub enum Scroll {
     Bottom,
 }
 
-actions!(paper, [CopySelection, ClearSelection]);
+actions!(
+    paper,
+    [
+        CopySelection,
+        ClearSelection,
+        Highlight,
+        Underline,
+        HighlighterTool,
+        UnderlinerTool,
+        Color1,
+        Color2,
+        Color3,
+        Color4,
+        Color5,
+        DeleteAnnotation,
+        ToggleMarks
+    ]
+);
 
 /// The paper's own keys; they apply while the paper has focus ("PaperView" context), so they
-/// never fight the link field.
+/// never fight the link field. Chosen from the readers people already use: Preview (⌃⌘H, ⌃⌘U),
+/// Hypothesis (single keys on a selection, ⌃⇧H), Zotero (⌥1/⌥2 tools).
 pub fn bind_keys(cx: &mut App) {
     let paper = Some("PaperView");
     cx.bind_keys([
         KeyBinding::new("cmd-c", CopySelection, paper),
         KeyBinding::new("escape", ClearSelection, paper),
+        KeyBinding::new("ctrl-cmd-h", Highlight, paper),
+        KeyBinding::new("h", Highlight, paper),
+        KeyBinding::new("ctrl-cmd-u", Underline, paper),
+        KeyBinding::new("u", Underline, paper),
+        KeyBinding::new("alt-1", HighlighterTool, paper),
+        KeyBinding::new("alt-2", UnderlinerTool, paper),
+        KeyBinding::new("ctrl-cmd-1", Color1, paper),
+        KeyBinding::new("ctrl-cmd-2", Color2, paper),
+        KeyBinding::new("ctrl-cmd-3", Color3, paper),
+        KeyBinding::new("ctrl-cmd-4", Color4, paper),
+        KeyBinding::new("ctrl-cmd-5", Color5, paper),
+        KeyBinding::new("backspace", DeleteAnnotation, paper),
+        KeyBinding::new("delete", DeleteAnnotation, paper),
+        KeyBinding::new("ctrl-shift-h", ToggleMarks, paper),
     ]);
 }
 
-/// Each block's plain text (index = block = list item - 1): what selections and copies address.
-pub fn block_texts(paper: &Paper) -> Vec<String> {
-    paper.doc.blocks.iter().map(|b| b.plain_text()).collect()
+/// A mark colour: semi-transparent, so text reads through it in light and dark mode.
+fn color_hsla(color: Color) -> gpui::Hsla {
+    let rgb = match color {
+        Color::Yellow => 0xffd60a,
+        Color::Green => 0x34c759,
+        Color::Blue => 0x0a84ff,
+        Color::Pink => 0xff375f,
+        Color::Purple => 0xbf5af2,
+    };
+    gpui::rgb(rgb).into()
+}
+
+fn mark_style(annotation: &Annotation, selected: bool) -> HighlightStyle {
+    let color = color_hsla(annotation.color);
+    match annotation.mark {
+        Mark::Highlight => HighlightStyle {
+            background_color: Some(color.opacity(if selected { 0.6 } else { 0.35 })),
+            ..Default::default()
+        },
+        Mark::Underline => HighlightStyle {
+            underline: Some(UnderlineStyle {
+                thickness: px(if selected { 3. } else { 2. }),
+                color: Some(color),
+                wavy: false,
+            }),
+            background_color: selected.then(|| color.opacity(0.2)),
+            ..Default::default()
+        },
+    }
+}
+
+/// Each block's id and plain text (index = block = list item - 1): what selections, copies and
+/// annotations address.
+pub fn block_texts(paper: &Paper) -> Vec<(String, String)> {
+    paper
+        .doc
+        .blocks
+        .iter()
+        .map(|b| (b.id.clone(), b.plain_text()))
+        .collect()
 }
 
 /// The word (letters and digits) around a char offset, like a double-click in any text.
@@ -603,6 +672,22 @@ pub struct PaperView {
     drag_from: Option<Position>,
     /// The selected text, as two positions in either order.
     selection: Option<(Position, Position)>,
+    /// Which mouse button started the current drag (a middle-button drag highlights).
+    drag_button: Option<MouseButton>,
+    /// Block ids in reading order, to anchor annotations; and back.
+    ids: Arc<Vec<String>>,
+    index: HashMap<String, usize>,
+    /// The highlights and underlines on this paper. In memory only, for now.
+    annotations: Vec<Annotation>,
+    next_id: u64,
+    /// The annotation clicked last (recoloured by ⌃⌘1–5, deleted by ⌫).
+    selected: Option<u64>,
+    /// The colour for the next mark; the last one used is kept.
+    color: Color,
+    /// While a tool is on, every selection is marked straight away (⌥1, ⌥2).
+    tool: Option<Mark>,
+    /// ⌃⇧H hides every mark to read the plain paper.
+    show_marks: bool,
     items: Arc<Vec<Item>>,
     /// Text zoom, 1.0 = default size.
     zoom: f32,
@@ -623,6 +708,15 @@ impl PaperView {
             pointer: Pointer::default(),
             drag_from: None,
             selection: None,
+            drag_button: None,
+            ids: Arc::default(),
+            index: HashMap::new(),
+            annotations: Vec::new(),
+            next_id: 1,
+            selected: None,
+            color: Color::default(),
+            tool: None,
+            show_marks: true,
             items,
             zoom: 1.0,
             images: Arc::new(images),
@@ -633,9 +727,77 @@ impl PaperView {
         }
     }
 
-    pub fn with_texts(mut self, texts: Vec<String>) -> Self {
+    /// Each block's id and plain text, in reading order.
+    pub fn with_texts(mut self, blocks: Vec<(String, String)>) -> Self {
+        self.index = blocks
+            .iter()
+            .enumerate()
+            .map(|(i, (id, _))| (id.clone(), i))
+            .collect();
+        let (ids, texts) = blocks.into_iter().unzip();
+        self.ids = Arc::new(ids);
         self.texts = Arc::new(texts);
         self
+    }
+
+    fn position(&self, anchor: &Anchor) -> Option<Position> {
+        Some((*self.index.get(&anchor.block)?, anchor.offset))
+    }
+
+    fn anchor(&self, (block, offset): Position) -> Option<Anchor> {
+        Some(Anchor {
+            block: self.ids.get(block)?.clone(),
+            offset,
+        })
+    }
+
+    /// Marks the selection (or changes the selected annotation to this kind).
+    fn mark(&mut self, mark: Mark, cx: &mut Context<Self>) {
+        if let Some((a, b)) = self.selection.take() {
+            let (from, to) = if a <= b { (a, b) } else { (b, a) };
+            if let (Some(from), Some(to)) = (self.anchor(from), self.anchor(to)) {
+                let id = self.next_id;
+                self.next_id += 1;
+                self.annotations.push(Annotation {
+                    id,
+                    from,
+                    to,
+                    mark,
+                    color: self.color,
+                    note: None,
+                });
+                self.selected = Some(id);
+            }
+        } else if let Some(annotation) = self.selected_annotation_mut() {
+            annotation.mark = mark;
+        }
+        cx.notify();
+    }
+
+    fn selected_annotation_mut(&mut self) -> Option<&mut Annotation> {
+        let id = self.selected?;
+        self.annotations.iter_mut().find(|a| a.id == id)
+    }
+
+    /// The annotation over a position (the latest one, if they overlap).
+    fn annotation_at(&self, at: Position) -> Option<u64> {
+        self.annotations.iter().rev().find_map(|a| {
+            let (from, to) = (self.position(&a.from)?, self.position(&a.to)?);
+            (from <= at && at < to).then_some(a.id)
+        })
+    }
+
+    fn set_color(&mut self, color: Color, cx: &mut Context<Self>) {
+        self.color = color;
+        if let Some(annotation) = self.selected_annotation_mut() {
+            annotation.color = color;
+        }
+        cx.notify();
+    }
+
+    fn toggle_tool(&mut self, tool: Mark, cx: &mut Context<Self>) {
+        self.tool = (self.tool != Some(tool)).then_some(tool);
+        cx.notify();
     }
 
     /// The text position under a mouse press, if the press is on selectable text.
@@ -648,6 +810,7 @@ impl PaperView {
 
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        self.drag_button = Some(event.button);
         let at = self.position_at(event.position);
         self.selection = match (at, event.click_count) {
             (Some(at), 2) => self.word_at(at),
@@ -672,8 +835,21 @@ impl PaperView {
         }
     }
 
-    fn release(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        self.drag_from = None;
+    fn release(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let started = self.drag_from.take();
+        let button = self.drag_button.take();
+        if self.selection.is_some() {
+            // A middle-button drag highlights directly (the spec's gesture); a tool marks too.
+            match (button, self.tool) {
+                (Some(MouseButton::Middle), _) => self.mark(Mark::Highlight, cx),
+                (_, Some(tool)) => self.mark(tool, cx),
+                _ => {}
+            }
+        } else if let Some(at) = started.filter(|_| event.button == MouseButton::Left) {
+            // A plain click selects the mark under it, or deselects.
+            self.selected = self.annotation_at(at);
+            cx.notify();
+        }
     }
 
     fn word_at(&self, (block, at): Position) -> Option<(Position, Position)> {
@@ -701,30 +877,62 @@ impl PaperView {
         }
     }
 
+    /// Esc turns a tool off first, then clears the selection and the selected mark.
     fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selection.take().is_some() {
+        if self.tool.take().is_none() {
+            self.selection = None;
+            self.selected = None;
+        }
+        cx.notify();
+    }
+
+    fn delete_annotation(&mut self, _: &DeleteAnnotation, _: &mut Window, cx: &mut Context<Self>) {
+        // Deleting a mark is routine and cheap to redo, so no confirmation.
+        if let Some(id) = self.selected.take() {
+            self.annotations.retain(|a| a.id != id);
             cx.notify();
         }
     }
 
     /// What to draw over one list item's text.
-    fn paint_for(
-        ix: usize,
-        texts: &[String],
-        selection: Option<(Position, Position)>,
-        pointer: &Pointer,
-        theme: Theme,
-    ) -> Paint {
-        let block = ix.checked_sub(1).filter(|b| *b < texts.len());
-        let mut marks = Vec::new();
-        if let (Some(block), Some((from, to))) = (block, selection)
-            && let Some(range) = document::covered(from, to, block, texts[block].chars().count())
-        {
+    /// Every mark to draw this frame, as positions and a style; the selection last, on top.
+    fn spans(&self, theme: Theme) -> Vec<(Position, Position, HighlightStyle)> {
+        let mut spans: Vec<_> = if self.show_marks {
+            self.annotations
+                .iter()
+                .filter_map(|a| {
+                    let style = mark_style(a, self.selected == Some(a.id));
+                    Some((self.position(&a.from)?, self.position(&a.to)?, style))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some((from, to)) = self.selection {
             let style = HighlightStyle {
                 background_color: Some(theme.accent.opacity(0.3)),
                 ..Default::default()
             };
-            marks.push((range, style));
+            spans.push((from, to, style));
+        }
+        spans
+    }
+
+    fn paint_for(
+        ix: usize,
+        texts: &[String],
+        spans: &[(Position, Position, HighlightStyle)],
+        pointer: &Pointer,
+    ) -> Paint {
+        let block = ix.checked_sub(1).filter(|b| *b < texts.len());
+        let mut marks = Vec::new();
+        if let Some(block) = block {
+            let len = texts[block].chars().count();
+            for (from, to, style) in spans {
+                if let Some(range) = document::covered(*from, *to, block, len) {
+                    marks.push((range, *style));
+                }
+            }
         }
         Paint {
             block,
@@ -814,12 +1022,12 @@ impl Render for PaperView {
         let images = self.images.clone();
         let formulas = self.formulas.clone();
         let zoom = self.zoom;
-        let (texts, selection, pointer) =
-            (self.texts.clone(), self.selection, self.pointer.clone());
+        let spans = Arc::new(self.spans(Theme::for_window(window)));
+        let (texts, pointer) = (self.texts.clone(), self.pointer.clone());
         let paper = list(self.list.clone(), move |ix, window, cx| {
             let theme = Theme::for_window(window);
             let metrics = Metrics::for_window(window, zoom);
-            let paint = Self::paint_for(ix, &texts, selection, &pointer, theme);
+            let paint = Self::paint_for(ix, &texts, &spans, &pointer);
             div()
                 .w_full()
                 .flex()
@@ -840,9 +1048,33 @@ impl Render for PaperView {
                 .track_focus(&self.focus)
                 .on_action(cx.listener(Self::copy_selection))
                 .on_action(cx.listener(Self::clear_selection))
+                .on_action(cx.listener(Self::delete_annotation))
+                .on_action(cx.listener(|v, _: &Highlight, _, cx| v.mark(Mark::Highlight, cx)))
+                .on_action(cx.listener(|v, _: &Underline, _, cx| v.mark(Mark::Underline, cx)))
+                .on_action(
+                    cx.listener(|v, _: &HighlighterTool, _, cx| v.toggle_tool(Mark::Highlight, cx)),
+                )
+                .on_action(
+                    cx.listener(|v, _: &UnderlinerTool, _, cx| v.toggle_tool(Mark::Underline, cx)),
+                )
+                .on_action(cx.listener(|v, _: &Color1, _, cx| v.set_color(Color::ALL[0], cx)))
+                .on_action(cx.listener(|v, _: &Color2, _, cx| v.set_color(Color::ALL[1], cx)))
+                .on_action(cx.listener(|v, _: &Color3, _, cx| v.set_color(Color::ALL[2], cx)))
+                .on_action(cx.listener(|v, _: &Color4, _, cx| v.set_color(Color::ALL[3], cx)))
+                .on_action(cx.listener(|v, _: &Color5, _, cx| v.set_color(Color::ALL[4], cx)))
+                .on_action(cx.listener(|v, _: &ToggleMarks, _, cx| {
+                    v.show_marks = !v.show_marks;
+                    cx.notify();
+                }))
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
+                .on_mouse_down(MouseButton::Middle, cx.listener(Self::press))
                 .on_mouse_move(cx.listener(Self::drag))
                 .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
+                .on_mouse_up(MouseButton::Middle, cx.listener(Self::release))
+                .relative()
+                .when_some(self.tool, |area, tool| {
+                    area.child(tool_badge(tool, self.color, theme))
+                })
                 .flex_1()
                 .min_w_0()
                 .h_full()
@@ -854,6 +1086,32 @@ impl Render for PaperView {
 /// Where the pointer last was over selectable text: the text position and the mouse position
 /// there. Text reports it on hover; the view reads it on press, drag and release.
 pub type Pointer = Rc<Cell<Option<(Position, Point<Pixels>)>>>;
+
+/// Shows which tool is on, top right of the paper, with how to turn it off.
+fn tool_badge(tool: Mark, color: Color, theme: Theme) -> AnyElement {
+    let name = match tool {
+        Mark::Highlight => "Highlighter on · ⌥1 or Esc to stop",
+        Mark::Underline => "Underliner on · ⌥2 or Esc to stop",
+    };
+    div()
+        .absolute()
+        .top_2()
+        .right_4()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .bg(theme.surface)
+        .border_1()
+        .border_color(theme.divider)
+        .text_xs()
+        .text_color(theme.text)
+        .child(div().size_3().rounded_sm().bg(color_hsla(color)))
+        .child(name)
+        .into_any_element()
+}
 
 /// What is drawn over one block's text (selection, highlights, underlines), as char ranges in the
 /// block's plain text, plus where text reports the pointer.
@@ -1519,8 +1777,10 @@ mod tests {
     #[gpui::test]
     fn dragging_selects_and_copies_across_blocks(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, cx| {
-            PaperView::new(Arc::new(Vec::new()), Images::new(), cx)
-                .with_texts(vec!["First block text".into(), "Second one".into()])
+            PaperView::new(Arc::new(Vec::new()), Images::new(), cx).with_texts(vec![
+                ("b1".into(), "First block text".into()),
+                ("b2".into(), "Second one".into()),
+            ])
         });
         let at = |x: f32| gpui::point(px(x), px(10.));
         let down = |x: f32, clicks: usize| MouseDownEvent {
@@ -1562,6 +1822,100 @@ mod tests {
                 // A press away from any text clears the selection instead of using a stale position.
                 v.press(&down(400., 1), window, cx);
                 assert_eq!(v.selection, None);
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn marking_tools_colours_and_deleting(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            PaperView::new(Arc::new(Vec::new()), Images::new(), cx).with_texts(vec![
+                ("S1.p1".into(), "Attention is all you need".into()),
+                ("S1.p2".into(), "The dominant models".into()),
+            ])
+        });
+        let at = |x: f32| gpui::point(px(x), px(10.));
+        let down = |x: f32, button| MouseDownEvent {
+            button,
+            position: at(x),
+            modifiers: Default::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        let up = |x: f32, button| MouseUpEvent {
+            button,
+            position: at(x),
+            ..Default::default()
+        };
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let drag = |v: &mut PaperView,
+                            from: Position,
+                            to: Position,
+                            button,
+                            window: &mut Window,
+                            cx: &mut Context<PaperView>| {
+                    v.pointer.set(Some((from, at(10.))));
+                    v.press(&down(10., button), window, cx);
+                    v.pointer.set(Some((to, at(200.))));
+                    v.drag(
+                        &MouseMoveEvent {
+                            position: at(200.),
+                            ..Default::default()
+                        },
+                        window,
+                        cx,
+                    );
+                    v.release(&up(200., button), window, cx);
+                };
+
+                // Select "Attention", then highlight it (⌃⌘H / h): anchored to the block id.
+                drag(v, (0, 0), (0, 9), MouseButton::Left, window, cx);
+                v.mark(Mark::Highlight, cx);
+                let a = &v.annotations[0];
+                assert_eq!(
+                    (a.from.block.as_str(), a.from.offset, a.to.offset),
+                    ("S1.p1", 0, 9)
+                );
+                assert_eq!((a.mark, a.color), (Mark::Highlight, Color::Yellow));
+                assert_eq!(v.selection, None, "marking uses up the selection");
+
+                // ⌃⌘3 recolours the selected mark and becomes the colour for the next one.
+                v.set_color(Color::Blue, cx);
+                assert_eq!(v.annotations[0].color, Color::Blue);
+
+                // With the underliner on (⌥2), a selection is marked as soon as the drag ends.
+                v.toggle_tool(Mark::Underline, cx);
+                drag(v, (1, 4), (1, 12), MouseButton::Left, window, cx);
+                assert_eq!(v.annotations.len(), 2);
+                assert_eq!(
+                    (v.annotations[1].mark, v.annotations[1].color),
+                    (Mark::Underline, Color::Blue)
+                );
+
+                // Esc turns the tool off first; the next Esc clears the selected mark.
+                v.clear_selection(&ClearSelection, window, cx);
+                assert_eq!((v.tool, v.selected.is_some()), (None, true));
+                v.clear_selection(&ClearSelection, window, cx);
+                assert_eq!(v.selected, None);
+
+                // A middle-button drag highlights directly, across blocks.
+                drag(v, (0, 13), (1, 3), MouseButton::Middle, window, cx);
+                assert_eq!(v.annotations[2].mark, Mark::Highlight);
+                assert_eq!(v.annotations[2].to.block, "S1.p2");
+
+                // Clicking inside the first mark selects it; ⌫ deletes it.
+                v.pointer.set(Some(((0, 4), at(50.))));
+                v.press(&down(50., MouseButton::Left), window, cx);
+                v.release(&up(50., MouseButton::Left), window, cx);
+                assert_eq!(v.selected, Some(v.annotations[0].id));
+                v.delete_annotation(&DeleteAnnotation, window, cx);
+                assert_eq!(v.annotations.len(), 2);
+                assert!(
+                    v.annotations
+                        .iter()
+                        .all(|a| a.from.offset != 0 || a.from.block != "S1.p1")
+                );
             })
         });
     }
