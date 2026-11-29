@@ -80,6 +80,9 @@ pub struct Reader {
     resizing_panel: bool,
     _appearance: Subscription,
     _field_events: Subscription,
+    /// The page's open/back requests (browser build).
+    #[cfg(target_family = "wasm")]
+    _page: Task<()>,
 }
 
 impl Reader {
@@ -116,6 +119,8 @@ impl Reader {
             // Light/dark follows the system, live.
             _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             _field_events,
+            #[cfg(target_family = "wasm")]
+            _page: Self::listen_to_page(window, cx),
         }
     }
 
@@ -137,6 +142,7 @@ impl Reader {
                 self.loading = None;
                 self.figures = None;
                 window.focus(&self.field.focus_handle(cx), cx);
+                self.announce();
                 cx.notify();
             }
         }
@@ -161,11 +167,13 @@ impl Reader {
         if let Err(e) = arxiv::parse_id(&input) {
             self.field_error = Some(e.to_string().into());
             window.focus(&self.field.focus_handle(cx), cx);
+            self.announce();
             return cx.notify();
         }
         self.field_error = None;
         window.focus(&self.focus, cx);
         self.view = View::Loading(format!("Opening {input}…").into());
+        self.announce();
         cx.notify();
         let (client, store) = (self.client.clone(), self.store.clone());
         let started = Instant::now();
@@ -228,10 +236,45 @@ impl Reader {
                     Err(e) => View::Error(e.to_string().into()),
                 };
                 this.loading = None;
+                this.announce();
                 cx.notify();
             })
             .ok();
         }));
+    }
+
+    /// In the browser the page's HTML bar shows the state, so tell it; natively the gpui top bar
+    /// reads the same state when it renders.
+    fn announce(&self) {
+        #[cfg(target_family = "wasm")]
+        {
+            use crate::web_shell::{Status, status};
+            match (&self.field_error, &self.view) {
+                (Some(error), _) => status(Status::Error, error, ""),
+                (None, View::Empty) => status(Status::Empty, "", ""),
+                (None, View::Loading(message)) => status(Status::Loading, message, ""),
+                (None, View::Error(message)) => status(Status::Error, message, ""),
+                (None, View::Paper { title, .. }) => status(Status::Ready, "", title),
+            }
+        }
+    }
+
+    /// Carries out what the page's HTML bar asks for (browser build).
+    #[cfg(target_family = "wasm")]
+    fn listen_to_page(window: &Window, cx: &mut Context<Self>) -> Task<()> {
+        use crate::web_shell::{Command, commands};
+        let commands = commands();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(command) = commands.recv().await {
+                let applied = this.update_in(cx, |this, window, cx| match command {
+                    Command::Open(link) => this.open_input(link, window, cx),
+                    Command::Back => this.back(&Back, window, cx),
+                });
+                if applied.is_err() {
+                    return; // The window is gone.
+                }
+            }
+        })
     }
 
     fn top_bar(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -350,6 +393,11 @@ impl Reader {
     }
 
     fn body(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // In the browser the page shows the empty, loading and error states; the canvas holds
+        // only the paper.
+        if cfg!(target_family = "wasm") && !matches!(self.view, View::Paper { .. }) {
+            return div().flex_1();
+        }
         let centered = div()
             .flex_1()
             .flex()
@@ -513,7 +561,10 @@ impl Render for Reader {
             .flex_col()
             .bg(theme.background)
             .text_color(theme.text)
-            .child(self.top_bar(theme, window, cx))
+            // In the browser the page's HTML bar stands in for the gpui top bar.
+            .when(cfg!(not(target_family = "wasm")), |root| {
+                root.child(self.top_bar(theme, window, cx))
+            })
             .child(match self.mode {
                 // Canvas mode will zoom out to the whiteboard; until then it shows the paper.
                 Mode::Focus | Mode::Canvas => self.body(theme, window, cx),

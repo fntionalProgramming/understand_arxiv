@@ -1,0 +1,55 @@
+// The page's HTML bar: a real <input> for the link (native editing, shortcuts and paste) and
+// buttons that talk to the app through the two calls it exports (open_paper, go_back). The app
+// reports back through window.arxivStatus. See crates/app/src/web_shell.rs.
+
+const byId = (id) => document.getElementById(id);
+const form = byId("open");
+const link = byId("link");
+const submit = byId("submit");
+const back = byId("back");
+const title = byId("title");
+const status = byId("status");
+const hint = byId("hint");
+
+let app = null; // the wasm exports, once the module has started
+let pending = null; // a link submitted before that
+
+window.addEventListener("TrunkApplicationStarted", () => {
+    app = window.wasmBindings;
+    if (pending !== null) {
+        app.open_paper(pending);
+        pending = null;
+    }
+});
+
+// "Open paper" appears only once there is something to open.
+const updateSubmit = () => {
+    submit.hidden = link.value.trim() === "";
+};
+link.addEventListener("input", updateSubmit);
+
+form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const value = link.value.trim();
+    if (value === "") return;
+    if (app) app.open_paper(value);
+    else pending = value;
+});
+
+back.addEventListener("click", () => app?.go_back());
+
+window.arxivStatus = (state, message, paperTitle) => {
+    document.body.dataset.state = state;
+    status.textContent = state === "loading" || state === "error" ? message : "";
+    hint.hidden = state !== "empty";
+    back.hidden = state === "empty";
+    title.textContent = paperTitle || "aRxiv";
+    document.title = paperTitle ? `${paperTitle} · aRxiv` : "aRxiv";
+    if (state === "empty") {
+        link.value = "";
+        updateSubmit();
+        link.focus();
+    }
+};
+
+link.focus();

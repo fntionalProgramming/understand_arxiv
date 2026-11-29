@@ -151,6 +151,7 @@ name = "app"
 version = "0.1.0"
 dependencies = [
  "arxiv",
+ "async-channel",
  "document",
  "gpui",
  "gpui_platform",
