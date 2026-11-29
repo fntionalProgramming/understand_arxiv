@@ -33,6 +33,7 @@ actions!(
         Cut,
         Copy,
         Submit,
+        Cancel,
     ]
 );
 
@@ -56,6 +57,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-right", End, field),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, field),
         KeyBinding::new("enter", Submit, field),
+        KeyBinding::new("cmd-enter", Submit, field),
+        KeyBinding::new("escape", Cancel, field),
     ]);
 }
 
@@ -63,8 +66,10 @@ pub fn bind_keys(cx: &mut App) {
 pub enum FieldEvent {
     /// The text changed (typing, paste, cut, delete).
     Changed,
-    /// Return was pressed.
+    /// Return (or ⌘↩) was pressed.
     Submitted,
+    /// Esc was pressed.
+    Cancelled,
 }
 
 impl EventEmitter<FieldEvent> for TextField {}
@@ -725,6 +730,7 @@ impl Render for TextField {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_action(cx.listener(|_, _: &Submit, _, cx| cx.emit(FieldEvent::Submitted)))
+            .on_action(cx.listener(|_, _: &Cancel, _, cx| cx.emit(FieldEvent::Cancelled)))
             .w_full()
             .line_height(px(20.))
             .text_size(px(14.))
@@ -800,6 +806,7 @@ mod tests {
                 seen.borrow_mut().push(match event {
                     FieldEvent::Changed => "changed",
                     FieldEvent::Submitted => "submitted",
+                    FieldEvent::Cancelled => "cancelled",
                 })
             })
             .detach()

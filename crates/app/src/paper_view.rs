@@ -7,16 +7,17 @@ use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 
 use document::{Anchor, Annotation, BlockKind, Color, Mark, Position, Span};
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, ElementId, FocusHandle, FontStyle, FontWeight,
-    HighlightStyle, Image, ImageFormat, ImageSource, InteractiveText, KeyBinding, ListAlignment,
-    ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    Pixels, Point, SharedString, StyledImage, StyledText, UnderlineStyle, Window, actions, div,
-    img, list, prelude::*, px, relative,
+    AnyElement, App, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable, FontStyle,
+    FontWeight, HighlightStyle, Image, ImageFormat, ImageSource, InteractiveText, KeyBinding,
+    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Pixels, Point, SharedString, StyledImage, StyledText, Subscription,
+    UnderlineStyle, Window, actions, div, img, list, prelude::*, px, relative,
 };
 use store::Paper;
 
 use crate::{
     contents::{self, Section},
+    text_field::{FieldEvent, TextField},
     theme::Theme,
 };
 
@@ -572,7 +573,9 @@ actions!(
         Color4,
         Color5,
         DeleteAnnotation,
-        ToggleMarks
+        ToggleMarks,
+        AddNote,
+        ToggleNotes
     ]
 );
 
@@ -598,6 +601,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("backspace", DeleteAnnotation, paper),
         KeyBinding::new("delete", DeleteAnnotation, paper),
         KeyBinding::new("ctrl-shift-h", ToggleMarks, paper),
+        KeyBinding::new("ctrl-cmd-n", AddNote, paper),
+        KeyBinding::new("n", AddNote, paper),
+        KeyBinding::new("a", AddNote, paper),
+        KeyBinding::new("shift-cmd-n", ToggleNotes, paper),
     ]);
 }
 
@@ -659,6 +666,8 @@ fn word_bounds(text: &str, at: usize) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+const NOTES_WIDTH: f32 = 280.;
+
 /// A press only counts as on text if the pointer was reported over text this close to it (px).
 const NEAR_TEXT: f32 = 6.;
 
@@ -688,6 +697,11 @@ pub struct PaperView {
     tool: Option<Mark>,
     /// ⌃⇧H hides every mark to read the plain paper.
     show_marks: bool,
+    /// The Notes panel (⇧⌘N): every mark in reading order, with its note.
+    notes_open: bool,
+    /// The mark whose note is being written, in the panel's note field.
+    editing: Option<u64>,
+    note_field: Option<(Entity<TextField>, Subscription)>,
     items: Arc<Vec<Item>>,
     /// Text zoom, 1.0 = default size.
     zoom: f32,
@@ -717,6 +731,9 @@ impl PaperView {
             color: Color::default(),
             tool: None,
             show_marks: true,
+            notes_open: false,
+            editing: None,
+            note_field: None,
             items,
             zoom: 1.0,
             images: Arc::new(images),
@@ -787,6 +804,235 @@ impl PaperView {
         })
     }
 
+    /// ⌃⌘N / n / a: a note on the selection (highlighting it first) or on the selected mark.
+    fn add_note(&mut self, _: &AddNote, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selection.is_some() {
+            self.mark(Mark::Highlight, cx);
+        }
+        if let Some(id) = self.selected {
+            self.edit_note(id, window, cx);
+        }
+    }
+
+    fn edit_note(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self
+            .annotations
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.note.clone())
+            .unwrap_or_default();
+        let field = self.note_field(window, cx);
+        field.update(cx, |field, cx| field.set_text(existing, cx));
+        window.focus(&field.focus_handle(cx), cx);
+        self.selected = Some(id);
+        self.editing = Some(id);
+        self.notes_open = true;
+        cx.notify();
+    }
+
+    /// The note field, made the first time a note is written. Return or ⌘↩ saves, Esc cancels;
+    /// either way the keyboard goes back to the paper.
+    fn note_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextField> {
+        if let Some((field, _)) = &self.note_field {
+            return field.clone();
+        }
+        let field = cx.new(|cx| TextField::new("Write a note", cx));
+        let events = cx.subscribe_in(&field, window, |this, field, event, window, cx| {
+            match event {
+                FieldEvent::Submitted => {
+                    let text = field.read(cx).text().trim().to_string();
+                    if let Some(id) = this.editing
+                        && let Some(annotation) = this.annotations.iter_mut().find(|a| a.id == id)
+                    {
+                        annotation.note = (!text.is_empty()).then_some(text);
+                    }
+                }
+                FieldEvent::Cancelled => {}
+                FieldEvent::Changed => return,
+            }
+            this.editing = None;
+            window.focus(&this.focus, cx);
+            cx.notify();
+        });
+        self.note_field = Some((field.clone(), events));
+        field
+    }
+
+    /// Whether the note field has the keyboard (so Space types instead of paging).
+    pub fn is_typing(&self, window: &Window, cx: &App) -> bool {
+        self.note_field
+            .as_ref()
+            .is_some_and(|(field, _)| field.focus_handle(cx).is_focused(window))
+    }
+
+    /// Selects a mark and scrolls its text into view.
+    fn jump_to(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.selected = Some(id);
+        if let Some(block) = self
+            .annotations
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| self.position(&a.from))
+        {
+            self.go_to(block.0 + 1, cx);
+        }
+        cx.notify();
+    }
+
+    /// The text a mark covers, for the Notes panel.
+    fn quote(&self, annotation: &Annotation) -> Option<String> {
+        let (from, to) = (
+            self.position(&annotation.from)?,
+            self.position(&annotation.to)?,
+        );
+        let parts: Vec<String> = (from.0..=to.0)
+            .filter_map(|block| {
+                let text = self.texts.get(block)?;
+                let range = document::covered(from, to, block, text.chars().count())?;
+                Some(text.chars().skip(range.start).take(range.len()).collect())
+            })
+            .collect();
+        Some(parts.join(" "))
+    }
+
+    /// The right-hand panel: each mark in reading order, with its colour, quoted text and note.
+    fn notes_panel(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let mut marks: Vec<&Annotation> = self.annotations.iter().collect();
+        marks.sort_by_key(|a| self.position(&a.from));
+        let cards = marks.into_iter().map(|a| {
+            let id = a.id;
+            let quote: String = self.quote(a).unwrap_or_default();
+            let quote = if quote.chars().count() > 160 {
+                quote.chars().take(160).collect::<String>() + "…"
+            } else {
+                quote
+            };
+            let kind = match a.mark {
+                Mark::Highlight => "Highlight",
+                Mark::Underline => "Underline",
+            };
+            let note: AnyElement = match (&self.note_field, self.editing == Some(id)) {
+                (Some((field, _)), true) => div()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.accent)
+                    .bg(theme.background)
+                    .child(field.clone())
+                    .into_any_element(),
+                _ => match &a.note {
+                    Some(note) => div()
+                        .text_color(theme.text)
+                        .child(note.clone())
+                        .into_any_element(),
+                    None => div()
+                        .text_color(theme.muted)
+                        .child("No note")
+                        .into_any_element(),
+                },
+            };
+            let button = |label: &'static str, key: &'static str| {
+                div()
+                    .id((key, id as usize))
+                    .px_2()
+                    .rounded_sm()
+                    .text_color(theme.accent)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.divider))
+                    .child(label)
+            };
+            div()
+                .id(("note", id as usize))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(if self.selected == Some(id) {
+                    theme.accent
+                } else {
+                    theme.divider
+                })
+                .bg(theme.background)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.jump_to(id, cx)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_color(theme.muted)
+                        .child(div().size_3().rounded_sm().bg(color_hsla(a.color)))
+                        .child(kind),
+                )
+                .child(div().italic().text_color(theme.muted).child(quote))
+                .child(note)
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(button("Edit note", "edit-note").on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.edit_note(id, window, cx);
+                            },
+                        )))
+                        .child(button("Delete", "delete-mark").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.annotations.retain(|a| a.id != id);
+                                if this.selected == Some(id) {
+                                    this.selected = None;
+                                }
+                                cx.notify();
+                            },
+                        ))),
+                )
+        });
+        let empty = self.annotations.is_empty();
+        div()
+            .w(px(NOTES_WIDTH))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(theme.divider)
+            .bg(theme.surface)
+            .text_size(px(13.))
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .justify_between()
+                    .text_color(theme.text)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(format!("Notes ({})", self.annotations.len()))
+                    .child(div().text_color(theme.muted).font_weight(FontWeight::NORMAL).child("⇧⌘N")),
+            )
+            .child(
+                div()
+                    .id("notes-list")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .px_3()
+                    .pb_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when(empty, |list| {
+                        list.child(div().text_color(theme.muted).child(
+                            "Nothing marked yet. Select text, then press H to highlight or N to add a note.",
+                        ))
+                    })
+                    .children(cards),
+            )
+            .into_any_element()
+    }
+
     fn set_color(&mut self, color: Color, cx: &mut Context<Self>) {
         self.color = color;
         if let Some(annotation) = self.selected_annotation_mut() {
@@ -846,8 +1092,15 @@ impl PaperView {
                 _ => {}
             }
         } else if let Some(at) = started.filter(|_| event.button == MouseButton::Left) {
-            // A plain click selects the mark under it, or deselects.
+            // A plain click selects the mark under it, or deselects; a mark with a note shows it.
             self.selected = self.annotation_at(at);
+            if self
+                .annotations
+                .iter()
+                .any(|a| Some(a.id) == self.selected && a.note.is_some())
+            {
+                self.notes_open = true;
+            }
             cx.notify();
         }
     }
@@ -1023,6 +1276,14 @@ impl Render for PaperView {
         let formulas = self.formulas.clone();
         let zoom = self.zoom;
         let spans = Arc::new(self.spans(Theme::for_window(window)));
+        // Blocks where a noted mark starts get a dot in the margin.
+        let noted: Arc<std::collections::HashSet<usize>> = Arc::new(
+            self.annotations
+                .iter()
+                .filter(|a| a.note.is_some())
+                .filter_map(|a| self.position(&a.from).map(|p| p.0))
+                .collect(),
+        );
         let (texts, pointer) = (self.texts.clone(), self.pointer.clone());
         let paper = list(self.list.clone(), move |ix, window, cx| {
             let theme = Theme::for_window(window);
@@ -1033,53 +1294,85 @@ impl Render for PaperView {
                 .flex()
                 .justify_center()
                 .px_8()
-                .child(div().w(px(COLUMN_WIDTH)).max_w_full().child(render_item(
-                    &items[ix], &images, &formulas, theme, metrics, &paint, window, cx,
-                )))
+                .child(
+                    div()
+                        .w(px(COLUMN_WIDTH))
+                        .max_w_full()
+                        .relative()
+                        .when(
+                            ix.checked_sub(1).is_some_and(|b| noted.contains(&b)),
+                            |column| {
+                                column.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(-16.))
+                                        .top(px(9.))
+                                        .size_2()
+                                        .rounded_full()
+                                        .bg(theme.accent),
+                                )
+                            },
+                        )
+                        .child(render_item(
+                            &items[ix], &images, &formulas, theme, metrics, &paint, window, cx,
+                        )),
+                )
                 .into_any_element()
         })
         .size_full();
         let theme = Theme::for_window(window);
         let top = self.top_item();
         let contents = contents::panel(&self.contents, self.contents_open, top, theme, cx);
-        div().size_full().flex().child(contents).child(
-            div()
-                .key_context("PaperView")
-                .track_focus(&self.focus)
-                .on_action(cx.listener(Self::copy_selection))
-                .on_action(cx.listener(Self::clear_selection))
-                .on_action(cx.listener(Self::delete_annotation))
-                .on_action(cx.listener(|v, _: &Highlight, _, cx| v.mark(Mark::Highlight, cx)))
-                .on_action(cx.listener(|v, _: &Underline, _, cx| v.mark(Mark::Underline, cx)))
-                .on_action(
-                    cx.listener(|v, _: &HighlighterTool, _, cx| v.toggle_tool(Mark::Highlight, cx)),
-                )
-                .on_action(
-                    cx.listener(|v, _: &UnderlinerTool, _, cx| v.toggle_tool(Mark::Underline, cx)),
-                )
-                .on_action(cx.listener(|v, _: &Color1, _, cx| v.set_color(Color::ALL[0], cx)))
-                .on_action(cx.listener(|v, _: &Color2, _, cx| v.set_color(Color::ALL[1], cx)))
-                .on_action(cx.listener(|v, _: &Color3, _, cx| v.set_color(Color::ALL[2], cx)))
-                .on_action(cx.listener(|v, _: &Color4, _, cx| v.set_color(Color::ALL[3], cx)))
-                .on_action(cx.listener(|v, _: &Color5, _, cx| v.set_color(Color::ALL[4], cx)))
-                .on_action(cx.listener(|v, _: &ToggleMarks, _, cx| {
-                    v.show_marks = !v.show_marks;
-                    cx.notify();
-                }))
-                .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
-                .on_mouse_down(MouseButton::Middle, cx.listener(Self::press))
-                .on_mouse_move(cx.listener(Self::drag))
-                .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
-                .on_mouse_up(MouseButton::Middle, cx.listener(Self::release))
-                .relative()
-                .when_some(self.tool, |area, tool| {
-                    area.child(tool_badge(tool, self.color, theme))
-                })
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .child(paper),
-        )
+        div()
+            .size_full()
+            .flex()
+            .child(contents)
+            .child(
+                div()
+                    .key_context("PaperView")
+                    .track_focus(&self.focus)
+                    .on_action(cx.listener(Self::copy_selection))
+                    .on_action(cx.listener(Self::clear_selection))
+                    .on_action(cx.listener(Self::delete_annotation))
+                    .on_action(cx.listener(|v, _: &Highlight, _, cx| v.mark(Mark::Highlight, cx)))
+                    .on_action(cx.listener(|v, _: &Underline, _, cx| v.mark(Mark::Underline, cx)))
+                    .on_action(cx.listener(|v, _: &HighlighterTool, _, cx| {
+                        v.toggle_tool(Mark::Highlight, cx)
+                    }))
+                    .on_action(cx.listener(|v, _: &UnderlinerTool, _, cx| {
+                        v.toggle_tool(Mark::Underline, cx)
+                    }))
+                    .on_action(cx.listener(|v, _: &Color1, _, cx| v.set_color(Color::ALL[0], cx)))
+                    .on_action(cx.listener(|v, _: &Color2, _, cx| v.set_color(Color::ALL[1], cx)))
+                    .on_action(cx.listener(|v, _: &Color3, _, cx| v.set_color(Color::ALL[2], cx)))
+                    .on_action(cx.listener(|v, _: &Color4, _, cx| v.set_color(Color::ALL[3], cx)))
+                    .on_action(cx.listener(|v, _: &Color5, _, cx| v.set_color(Color::ALL[4], cx)))
+                    .on_action(cx.listener(Self::add_note))
+                    .on_action(cx.listener(|v, _: &ToggleNotes, _, cx| {
+                        v.notes_open = !v.notes_open;
+                        cx.notify();
+                    }))
+                    .on_action(cx.listener(|v, _: &ToggleMarks, _, cx| {
+                        v.show_marks = !v.show_marks;
+                        cx.notify();
+                    }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
+                    .on_mouse_down(MouseButton::Middle, cx.listener(Self::press))
+                    .on_mouse_move(cx.listener(Self::drag))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
+                    .on_mouse_up(MouseButton::Middle, cx.listener(Self::release))
+                    .relative()
+                    .when_some(self.tool, |area, tool| {
+                        area.child(tool_badge(tool, self.color, theme))
+                    })
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(paper),
+            )
+            .when(self.notes_open, |row| {
+                row.child(self.notes_panel(theme, cx))
+            })
     }
 }
 
@@ -1917,6 +2210,50 @@ mod tests {
                         .all(|a| a.from.offset != 0 || a.from.block != "S1.p1")
                 );
             })
+        });
+    }
+
+    #[gpui::test]
+    fn notes_are_written_saved_and_cancelled(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            PaperView::new(Arc::new(Vec::new()), Images::new(), cx)
+                .with_texts(vec![("S1.p1".into(), "Attention is all you need".into())])
+        });
+        // ⌃⌘N on a selection highlights it and opens its note in the Notes panel.
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.selection = Some(((0, 0), (0, 9)));
+                v.add_note(&AddNote, window, cx);
+                assert_eq!(v.annotations.len(), 1);
+                assert!(v.notes_open && v.editing.is_some());
+                assert!(v.is_typing(window, cx), "the note field has the keyboard");
+            })
+        });
+        let field = view.read_with(cx, |v, _| v.note_field.as_ref().unwrap().0.clone());
+        let send = |cx: &mut gpui::VisualTestContext, text: &str, event: FieldEvent| {
+            cx.update(|_, cx| {
+                field.update(cx, |f, cx| {
+                    f.set_text(text.to_string(), cx);
+                    cx.emit(event);
+                });
+            });
+        };
+        // Return saves the note and gives the keyboard back to the paper.
+        send(cx, "  the key idea  ", FieldEvent::Submitted);
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.annotations[0].note.as_deref(), Some("the key idea"));
+                assert!(v.editing.is_none() && !v.is_typing(window, cx));
+                // Editing again starts from the saved note; Esc keeps it unchanged.
+                let id = v.annotations[0].id;
+                v.edit_note(id, window, cx);
+                assert_eq!(field.read(cx).text(), "the key idea");
+            })
+        });
+        send(cx, "discarded", FieldEvent::Cancelled);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.annotations[0].note.as_deref(), Some("the key idea"));
+            assert!(v.editing.is_none());
         });
     }
 

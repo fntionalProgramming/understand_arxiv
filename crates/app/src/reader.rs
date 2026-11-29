@@ -108,6 +108,7 @@ impl Reader {
                 // button appears or disappears with the text.
                 FieldEvent::Changed => this.field_error = None,
                 FieldEvent::Submitted => this.open(window, cx),
+                FieldEvent::Cancelled => {}
             }
             cx.notify();
         });
@@ -165,10 +166,11 @@ impl Reader {
         }
     }
 
-    /// Space pages down, like Preview, whenever the link field isn't focused.
+    /// Space pages down, like Preview, unless a text field (link or note) is focused.
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
-        let typing = self.field.focus_handle(cx).is_focused(window);
+        let typing = self.field.focus_handle(cx).is_focused(window)
+            || matches!(&self.view, View::Paper { view, .. } if view.read(cx).is_typing(window, cx));
         if keystroke.key == "space" && !keystroke.modifiers.platform && !typing {
             let page = if keystroke.modifiers.shift { -1. } else { 1. };
             self.scroll(Scroll::Page(page), cx);
