@@ -46,6 +46,8 @@ pub struct Formula {
     pub image: Arc<Image>,
     pub width: f32,
     pub height: f32,
+    /// From the top to the baseline.
+    pub baseline: f32,
 }
 
 /// Rendered formulas by [`formula_key`]. Formulas not in here show as LaTeX text.
@@ -68,6 +70,113 @@ pub fn display_formulas(items: &[Item]) -> Vec<String> {
     latexes
 }
 
+/// The text of a paragraph or list item.
+pub enum Body {
+    /// No math: one styled text, laid out by gpui's text system.
+    Text(Rich),
+    /// Has inline math: words and formulas as pieces that wrap like a line of text (gpui text
+    /// can't hold images).
+    Flow(Vec<Piece>),
+}
+
+pub enum Piece {
+    /// One word with its trailing space, styled.
+    Word(Rich),
+    /// An inline formula's LaTeX; drawn rendered once ready, else as LaTeX text.
+    Math(SharedString),
+}
+
+fn body(spans: &[Span]) -> Body {
+    if !has_math(spans) {
+        return Body::Text(rich(spans));
+    }
+    let mut pieces = Vec::new();
+    collect_pieces(spans, HighlightStyle::default(), &mut pieces);
+    Body::Flow(pieces)
+}
+
+fn has_math(spans: &[Span]) -> bool {
+    spans.iter().any(|span| match span {
+        Span::Math(_) => true,
+        Span::Emph(inner) | Span::Strong(inner) => has_math(inner),
+        _ => false,
+    })
+}
+
+fn collect_pieces(spans: &[Span], style: HighlightStyle, out: &mut Vec<Piece>) {
+    let words = |text: &str, style: HighlightStyle, out: &mut Vec<Piece>| {
+        // `split_inclusive` keeps each word's trailing space with it; a leading space becomes
+        // its own piece, so spacing around formulas survives.
+        for word in text.split_inclusive(' ') {
+            let styles = if style == HighlightStyle::default() {
+                Vec::new()
+            } else {
+                vec![(0..word.len(), style)]
+            };
+            out.push(Piece::Word(Rich {
+                text: word.to_string().into(),
+                styles,
+                mono: Vec::new(),
+            }));
+        }
+    };
+    for span in spans {
+        match span {
+            Span::Text(t) => words(t, style, out),
+            Span::Math(latex) => out.push(Piece::Math(latex.clone().into())),
+            Span::Cite { text, .. } | Span::Ref { text, .. } | Span::Url { text, .. } => {
+                words(text, link_style(style), out)
+            }
+            Span::Emph(inner) => {
+                let italic = HighlightStyle {
+                    font_style: Some(FontStyle::Italic),
+                    ..style
+                };
+                collect_pieces(inner, italic, out)
+            }
+            Span::Strong(inner) => {
+                let bold = HighlightStyle {
+                    font_weight: Some(FontWeight::BOLD),
+                    ..style
+                };
+                collect_pieces(inner, bold, out)
+            }
+        }
+    }
+}
+
+fn link_style(style: HighlightStyle) -> HighlightStyle {
+    HighlightStyle {
+        underline: Some(UnderlineStyle {
+            thickness: px(1.),
+            ..Default::default()
+        }),
+        ..style
+    }
+}
+
+/// Each inline formula's LaTeX once, in reading order.
+pub fn inline_formulas(items: &[Item]) -> Vec<String> {
+    let mut latexes: Vec<String> = Vec::new();
+    for item in items {
+        if let Item::Paragraph(Body::Flow(pieces))
+        | Item::Bullet {
+            body: Body::Flow(pieces),
+            ..
+        } = item
+        {
+            for piece in pieces {
+                if let Piece::Math(latex) = piece
+                    && !latexes.iter().any(|l| l == latex.as_ref())
+                {
+                    latexes.push(latex.to_string());
+                }
+            }
+        }
+    }
+    latexes
+}
+
 pub enum Item {
     Title {
         title: SharedString,
@@ -77,11 +186,11 @@ pub enum Item {
         level: u8,
         rich: Rich,
     },
-    Paragraph(Rich),
+    Paragraph(Body),
     Bullet {
         depth: u8,
         marker: SharedString,
-        rich: Rich,
+        body: Body,
     },
     Figure {
         images: Vec<Figure>,
@@ -124,7 +233,7 @@ pub fn prepare(paper: &Paper) -> Vec<Item> {
                     rich: rich(&all),
                 }
             }
-            BlockKind::Paragraph(spans) => Item::Paragraph(rich(spans)),
+            BlockKind::Paragraph(spans) => Item::Paragraph(body(spans)),
             BlockKind::ListItem {
                 depth,
                 marker,
@@ -132,7 +241,7 @@ pub fn prepare(paper: &Paper) -> Vec<Item> {
             } => Item::Bullet {
                 depth: *depth,
                 marker: marker.clone().into(),
-                rich: rich(spans),
+                body: body(spans),
             },
             BlockKind::Figure { images, caption } => Item::Figure {
                 images: images
@@ -184,13 +293,7 @@ fn rich(spans: &[Span]) -> Rich {
 
 /// Appends each leaf's text with the style of its enclosing spans: non-overlapping ranges.
 fn flatten(spans: &[Span], style: HighlightStyle, text: &mut String, out: &mut Rich) {
-    let link = HighlightStyle {
-        underline: Some(UnderlineStyle {
-            thickness: px(1.),
-            ..Default::default()
-        }),
-        ..style
-    };
+    let link = link_style(style);
     for span in spans {
         let (leaf, leaf_style, mono) = match span {
             Span::Text(t) => (t.as_str(), style, false),
@@ -356,6 +459,7 @@ impl Render for PaperView {
         let zoom = self.zoom;
         list(self.list.clone(), move |ix, window, _cx| {
             let theme = Theme::for_window(window);
+            let metrics = Metrics::for_window(window, zoom);
             div()
                 .w_full()
                 .flex()
@@ -365,7 +469,7 @@ impl Render for PaperView {
                     div()
                         .w(px(COLUMN_WIDTH))
                         .max_w_full()
-                        .child(render_item(&items[ix], &images, &formulas, theme, zoom)),
+                        .child(render_item(&items[ix], &images, &formulas, theme, metrics)),
                 )
                 .into_any_element()
         })
@@ -379,17 +483,48 @@ fn styled(rich: &Rich) -> StyledText {
         .with_font_family_overrides(rich.mono.iter().map(|r| (r.clone(), MONO_FONT.into())))
 }
 
+/// Body text geometry: where gpui puts the baseline in a line box, so inline formulas can sit on it.
+#[derive(Clone, Copy)]
+struct Metrics {
+    zoom: f32,
+    line_height: f32,
+    /// From the top of a text line box to its baseline.
+    baseline: f32,
+}
+
+impl Metrics {
+    fn for_window(window: &Window, zoom: f32) -> Self {
+        let size = px(BODY_SIZE * zoom);
+        let line_height = BODY_SIZE * zoom * LINE_HEIGHT;
+        let text_system = window.text_system();
+        let font = text_system.resolve_font(&window.text_style().font());
+        let ascent = text_system.ascent(font, size).as_f32();
+        let descent = text_system.descent(font, size).as_f32();
+        // As gpui's line painter does: padding split evenly above and below the glyphs.
+        let baseline = (line_height - ascent - descent) / 2. + ascent;
+        Self {
+            zoom,
+            line_height,
+            baseline,
+        }
+    }
+}
+
+const BODY_SIZE: f32 = 15.;
+const LINE_HEIGHT: f32 = 1.55;
+
 fn render_item(
     item: &Item,
     images: &Images,
     formulas: &Formulas,
     theme: Theme,
-    zoom: f32,
+    metrics: Metrics,
 ) -> AnyElement {
+    let zoom = metrics.zoom;
     let block = div()
         .pb(px(14.))
-        .text_size(px(15. * zoom))
-        .line_height(relative(1.55));
+        .text_size(px(BODY_SIZE * zoom))
+        .line_height(relative(LINE_HEIGHT));
     match item {
         Item::Title { title, authors } => block
             .pt(px(40.))
@@ -417,11 +552,13 @@ fn render_item(
                 .child(styled(rich))
                 .into_any_element()
         }
-        Item::Paragraph(rich) => block.child(styled(rich)).into_any_element(),
+        Item::Paragraph(body) => block
+            .child(render_body(body, formulas, metrics))
+            .into_any_element(),
         Item::Bullet {
             depth,
             marker,
-            rich,
+            body,
         } => block
             .pl(px(f32::from(*depth) * 22.))
             .flex()
@@ -433,7 +570,12 @@ fn render_item(
                     .text_color(theme.muted)
                     .child(marker.clone()),
             )
-            .child(div().flex_1().min_w_0().child(styled(rich)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(render_body(body, formulas, metrics)),
+            )
             .into_any_element(),
         Item::Figure {
             images: parts,
@@ -533,6 +675,56 @@ fn render_item(
     }
 }
 
+fn render_body(body: &Body, formulas: &Formulas, metrics: Metrics) -> AnyElement {
+    match body {
+        Body::Text(rich) => styled(rich).into_any_element(),
+        Body::Flow(pieces) => flow(pieces, formulas, metrics),
+    }
+}
+
+/// Words and inline formulas wrapped like a line of text. Every piece hangs its baseline on the
+/// bottom of its flex line (a negative bottom margin of its depth below the baseline), so text
+/// and formulas share one baseline; the gap between lines then makes room for the deepest part.
+fn flow(pieces: &[Piece], formulas: &Formulas, metrics: Metrics) -> AnyElement {
+    let text_depth = metrics.line_height - metrics.baseline;
+    let mut deepest = text_depth;
+    let children: Vec<AnyElement> = pieces
+        .iter()
+        .map(|piece| match piece {
+            Piece::Word(rich) => div()
+                .mb(px(-text_depth))
+                .child(styled(rich))
+                .into_any_element(),
+            Piece::Math(latex) => match formulas.get(&formula_key(latex, false)) {
+                Some(formula) => {
+                    let (width, height) =
+                        (formula.width * metrics.zoom, formula.height * metrics.zoom);
+                    let depth = (formula.height - formula.baseline) * metrics.zoom;
+                    deepest = deepest.max(depth);
+                    img(ImageSource::Image(formula.image.clone()))
+                        .w(px(width))
+                        .h(px(height))
+                        .mb(px(-depth))
+                        .into_any_element()
+                }
+                None => div()
+                    .mb(px(-text_depth))
+                    .font_family(MONO_FONT)
+                    .child(format!("{latex} "))
+                    .into_any_element(),
+            },
+        })
+        .collect();
+    div()
+        .flex()
+        .flex_wrap()
+        .items_end()
+        .gap_y(px(deepest))
+        .pb(px(deepest))
+        .children(children)
+        .into_any_element()
+}
+
 /// A display equation, centred; scaled down to fit the column if it's wider (numbers stay visible).
 fn display_formula(formula: &Formula, zoom: f32) -> AnyElement {
     let room = COLUMN_WIDTH - 48.;
@@ -612,6 +804,38 @@ mod tests {
     }
 
     #[test]
+    fn paragraphs_with_math_become_word_and_formula_pieces() {
+        let text = |s: &str| Span::Text(s.into());
+        assert!(matches!(body(&[text("no math here")]), Body::Text(_)));
+
+        let Body::Flow(pieces) = body(&[
+            text("Let "),
+            Span::Math("x^2".into()),
+            text(" be "),
+            Span::Emph(vec![text("very big")]),
+        ]) else {
+            panic!("math should make a flow");
+        };
+        let shown: Vec<String> = pieces
+            .iter()
+            .map(|p| match p {
+                Piece::Word(r) => r.text.to_string(),
+                Piece::Math(l) => format!("${l}$"),
+            })
+            .collect();
+        assert_eq!(shown, ["Let ", "$x^2$", " ", "be ", "very ", "big"]);
+        // Emphasis carries over to each of its words.
+        let Piece::Word(very) = &pieces[4] else {
+            panic!()
+        };
+        assert_eq!(very.styles[0].1.font_style, Some(FontStyle::Italic));
+        assert_eq!(
+            inline_formulas(&[Item::Paragraph(body(&[Span::Math("x^2".into())]))]),
+            ["x^2"]
+        );
+    }
+
+    #[test]
     fn figure_format_comes_from_the_bytes() {
         let format = |src: &str, bytes: &[u8]| figure_image(src, bytes.to_vec()).map(|i| i.format);
         assert_eq!(format("x.bin", b"\x89PNG\r\n"), Some(ImageFormat::Png));
@@ -640,7 +864,7 @@ mod tests {
         };
         let items = [
             figure(&["b", "a"]),
-            Item::Paragraph(rich(&[])),
+            Item::Paragraph(body(&[])),
             figure(&["a", "c"]),
         ];
         assert_eq!(figure_srcs(&items), ["b", "a", "c"]);

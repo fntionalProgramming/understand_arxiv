@@ -225,8 +225,18 @@ impl Reader {
                             perf::after_open(view.clone(), started, window);
                         }
                         let math_color = Theme::for_window(window).text_rgb();
+                        // Display equations first, then inline ones in reading order.
+                        let formulas = paper_view::display_formulas(&items_for_math)
+                            .into_iter()
+                            .map(|latex| (latex, true))
+                            .chain(
+                                paper_view::inline_formulas(&items_for_math)
+                                    .into_iter()
+                                    .map(|latex| (latex, false)),
+                            )
+                            .collect();
                         this.math = Some(render_formulas(
-                            paper_view::display_formulas(&items_for_math),
+                            formulas,
                             math_color,
                             view.clone(),
                             store.clone(),
@@ -450,10 +460,10 @@ impl Reader {
     }
 }
 
-/// Renders each display equation (or loads it from the cache) after the paper is on screen, so
-/// opening stays fast; each replaces its LaTeX text as soon as it's ready.
+/// Renders each formula (or loads it from the cache) after the paper is on screen, so opening
+/// stays fast; each replaces its LaTeX text as soon as it's ready.
 fn render_formulas(
-    latexes: Vec<String>,
+    latexes: Vec<(String, bool)>,
     color: u32,
     view: Entity<PaperView>,
     store: Arc<Store>,
@@ -463,9 +473,9 @@ fn render_formulas(
     cx.spawn_in(window, async move |_, cx| {
         let (started, total) = (Instant::now(), latexes.len());
         let mut rendered_count = 0;
-        for latex in latexes {
+        for (latex, display) in latexes {
             let style = math::Style {
-                display: true,
+                display,
                 size: 15.,
                 color,
             };
@@ -481,14 +491,15 @@ fn render_formulas(
                     )),
                     width: r.width,
                     height: r.height,
+                    baseline: r.baseline,
                 };
-                let key = paper_view::formula_key(&latex, true);
+                let key = paper_view::formula_key(&latex, display);
                 view.update(cx, |view, cx| view.formula_ready(key, formula, cx));
                 rendered_count += 1;
             }
         }
         eprintln!(
-            "rendered {rendered_count} of {total} equations in {:?}",
+            "rendered {rendered_count} of {total} formulas in {:?}",
             started.elapsed()
         );
     })
