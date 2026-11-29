@@ -25,7 +25,7 @@ cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
 | `try/white-figures` | Figure images on a white card (D16) | Tests, including a gpui window test of the card size |
 | `try/toc` | Contents panel, ⌘\\ to hide or show (TOC1, TOC2, D17) | Tests against arXiv's own sidebar in all four fixtures; click and key tests |
 | `try/tables` (on `try/round3`) | Tables with merged cells, headers and rules; file format 2 (T3, T4) | Tests; offscreen screenshots of Transformer Table 3 and Llama 2 Table 1 |
-| `try/annotate` (on `try/tables`) | Select, copy, highlight, underline, notes panel, ⌘/ sheet (A1–A6) | gpui window tests for every gesture and key; offscreen dark-mode screenshots. **Not tried by hand yet** |
+| `try/annotate` (on `try/tables`) | Select, copy, highlight, underline, notes panel, ⌘/ sheet (A1–A6) | gpui window tests for every gesture and key, including real mouse events over laid-out text; offscreen dark-mode screenshots. **Not tried by hand yet** |
 | `try/round3` | All of the above, merged | All checks pass. Offscreen Metal screenshots (dark and light) of the Transformer and DDPM. **Not opened in a browser; clicks and keys checked only in tests** |
 
 Say "merge" once you've tried `try/round3`, or turn on Safari's remote automation (D8) and I'll
@@ -58,17 +58,20 @@ check the web side myself first.
   actions skip the confirmation). Undo was ruled out for this round (A2).
 - **Undo:** add a confirmation in `delete_annotation`.
 
-### A4. Selection follows the pointer reported by the text under it
-- **Chose:** each piece of selectable text is a gpui `InteractiveText`; its hover reports the
-  character under the pointer, and the paper's press, drag and release read that. A press only
-  counts if the pointer was over text within 6 px, so a click in the margin clears instead of
-  reusing an old position. Heading numbers are drawn apart from the heading text, so the text maps
-  1:1 to the block's plain text.
-- **Alternatives:** keep every text layout and hit-test it (gpui panics on layouts that weren't
-  painted, which a virtual list has plenty of); gpui's editor (far more code).
-- **Limits:** table cells and figure captions inside tables can't be selected. Dragging into the
-  margin keeps the last character reached. Words in a paragraph with inline math are separate boxes,
-  so a highlight there shows hairline seams between some words.
+### A4. Selection hit-tests the text under the pointer
+- **Chose:** each piece of selectable text hit-tests its own gpui text layout on every mouse move
+  and press (past a line's end counts as the nearest character). The paper's press, drag and
+  release take that position for the same event, so a press in a margin finds none and clears.
+  A drag ends when the button is let go anywhere, even outside the paper. Heading numbers are
+  drawn apart from the heading text, so the text maps 1:1 to the block's plain text. The paper
+  takes keyboard focus when it opens.
+- **Alternatives:** gpui's `InteractiveText` hover (tried first: it only reports when the
+  character changes, so presses were dropped); keep every layout and hit-test it from the view
+  (gpui panics on layouts that weren't painted, and a virtual list has plenty); gpui's editor (far
+  more code).
+- **Limits:** table cells can't be selected. Dragging into a margin keeps the last character
+  reached. Words in a paragraph with inline math are separate boxes, so a highlight there shows
+  hairline seams between some words.
 
 ### A5. A one-line note field in a Notes panel on the right
 - **Chose:** the existing text field, in the panel, mirroring the contents panel on the left.
