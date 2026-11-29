@@ -52,7 +52,7 @@ check the web side myself first.
 - **Undo:** n/a. To save them, write `PaperView::annotations` through `store` on change.
 
 ### A3. Delete without asking
-- **Chose:** click a mark, then ⌫ (or Delete in the Notes panel) removes it at once.
+- **Chose:** click a mark, then ⌫ (or Delete mark in the Notes panel) removes it at once.
 - **Alternatives:** a confirmation; undo.
 - **Why:** deleting a mark is routine and redoing it takes one drag (`ui-ux-active`: routine
   actions skip the confirmation). Undo was ruled out for this round (A2).

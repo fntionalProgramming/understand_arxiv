@@ -243,6 +243,11 @@ impl Reader {
                                 .with_contents(sections, open)
                                 .with_texts(texts)
                         });
+                        // The paper takes the keyboard, so its keys (⌘/, ⇧⌘N, …) work before
+                        // any click. In the browser the page's HTML owns focus.
+                        if cfg!(not(target_family = "wasm")) {
+                            window.focus(&view.focus_handle(cx), cx);
+                        }
                         if perf::enabled() {
                             perf::after_open(view.clone(), started, window);
                         }

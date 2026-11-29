@@ -7,11 +7,11 @@ use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 
 use document::{Anchor, Annotation, BlockKind, Color, Mark, Position, Span};
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable, FontStyle,
-    FontWeight, HighlightStyle, Image, ImageFormat, ImageSource, InteractiveText, KeyBinding,
-    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Pixels, Point, SharedString, StyledImage, StyledText, Subscription,
-    UnderlineStyle, Window, actions, div, img, list, prelude::*, px, relative,
+    AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontStyle, FontWeight,
+    HighlightStyle, Image, ImageFormat, ImageSource, KeyBinding, ListAlignment, ListOffset,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
+    SharedString, StyledImage, StyledText, Subscription, UnderlineStyle, Window, actions, div, img,
+    list, prelude::*, px, relative,
 };
 use store::Paper;
 
@@ -176,7 +176,10 @@ pub enum Piece {
     Word(Rich),
     /// An inline formula's LaTeX (and where it starts in the block's plain text); drawn rendered
     /// once ready, else as LaTeX text.
-    Math { latex: SharedString, start: usize },
+    Math {
+        latex: SharedString,
+        start: Option<usize>,
+    },
 }
 
 fn body(spans: &[Span], ty: Type) -> Body {
@@ -194,8 +197,9 @@ fn unselectable(mut body: Body) -> Body {
         Body::Text(rich) => rich.start = None,
         Body::Flow { pieces, .. } => {
             for piece in pieces {
-                if let Piece::Word(rich) = piece {
-                    rich.start = None;
+                match piece {
+                    Piece::Word(rich) => rich.start = None,
+                    Piece::Math { start, .. } => *start = None,
                 }
             }
         }
@@ -236,7 +240,7 @@ fn collect_pieces(spans: &[Span], style: HighlightStyle, at: &mut usize, out: &m
             Span::Math(latex) => {
                 out.push(Piece::Math {
                     latex: latex.clone().into(),
-                    start: *at,
+                    start: Some(*at),
                 });
                 *at += latex.chars().count();
             }
@@ -693,9 +697,6 @@ fn word_bounds(text: &str, at: usize) -> Option<(usize, usize)> {
 
 const NOTES_WIDTH: f32 = 280.;
 
-/// A press only counts as on text if the pointer was reported over text this close to it (px).
-const NEAR_TEXT: f32 = 6.;
-
 pub struct PaperView {
     focus: FocusHandle,
     /// Block plain texts, for word/paragraph selection and copying.
@@ -1007,7 +1008,7 @@ impl PaperView {
                                 this.edit_note(id, window, cx);
                             },
                         )))
-                        .child(button("Delete", "delete-mark").on_click(cx.listener(
+                        .child(button("Delete mark", "delete-mark").on_click(cx.listener(
                             move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.annotations.retain(|a| a.id != id);
@@ -1075,17 +1076,10 @@ impl PaperView {
     }
 
     /// The text position under a mouse press, if the press is on selectable text.
-    fn position_at(&self, point: Point<Pixels>) -> Option<Position> {
-        let (position, seen_at) = self.pointer.get()?;
-        let near = (seen_at.x - point.x).abs() < px(NEAR_TEXT)
-            && (seen_at.y - point.y).abs() < px(NEAR_TEXT);
-        near.then_some(position)
-    }
-
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         self.drag_button = Some(event.button);
-        let at = self.position_at(event.position);
+        let at = self.pointer.take();
         self.selection = match (at, event.click_count) {
             (Some(at), 2) => self.word_at(at),
             (Some((block, _)), 3..) => self
@@ -1098,8 +1092,23 @@ impl PaperView {
         cx.notify();
     }
 
-    fn drag(&mut self, _: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let (Some(from), Some((to, _))) = (self.drag_from, self.pointer.get()) else {
+    fn drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let over = self.pointer.take();
+        // The button was let go somewhere this view didn't hear it: the drag is over.
+        if self.drag_button.is_some() && event.pressed_button.is_none() {
+            let button = self.drag_button.unwrap_or(MouseButton::Left);
+            return self.release(
+                &MouseUpEvent {
+                    button,
+                    position: event.position,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+        }
+        // Over a margin the selection keeps the last char reached.
+        let (Some(from), Some(to)) = (self.drag_from, over) else {
             return;
         };
         let selection = (from != to).then_some((from, to));
@@ -1110,8 +1119,12 @@ impl PaperView {
     }
 
     fn release(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // Only a press on the paper starts something to finish (releases elsewhere arrive too).
+        let Some(button) = self.drag_button.take() else {
+            return;
+        };
         let started = self.drag_from.take();
-        let button = self.drag_button.take();
+        let button = Some(button);
         if self.selection.is_some() {
             // A middle-button drag highlights directly (the spec's gesture); a tool marks too.
             match (button, self.tool) {
@@ -1298,6 +1311,12 @@ impl PaperView {
     }
 }
 
+impl Focusable for PaperView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
 impl Render for PaperView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let items = self.items.clone();
@@ -1394,6 +1413,8 @@ impl Render for PaperView {
                     .on_mouse_move(cx.listener(Self::drag))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
                     .on_mouse_up(MouseButton::Middle, cx.listener(Self::release))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
+                    .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::release))
                     .relative()
                     .when_some(self.tool, |area, tool| {
                         area.child(tool_badge(tool, self.color, theme))
@@ -1412,9 +1433,9 @@ impl Render for PaperView {
     }
 }
 
-/// Where the pointer last was over selectable text: the text position and the mouse position
-/// there. Text reports it on hover; the view reads it on press, drag and release.
-pub type Pointer = Rc<Cell<Option<(Position, Point<Pixels>)>>>;
+/// The text position under the pointer, reported by the text it's over on each mouse event and
+/// taken by the paper's handler for that same event (so it's empty over margins).
+pub type Pointer = Rc<Cell<Option<Position>>>;
 
 /// Every shortcut, over the paper, until ⌘/ or Esc.
 fn shortcut_sheet(theme: Theme) -> AnyElement {
@@ -1531,13 +1552,22 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
     let styled = StyledText::new(text.clone())
         .with_highlights(overlay(&rich.styles, &local))
         .with_font_family_overrides(rich.mono.iter().map(|r| (r.clone(), MONO_FONT.into())));
-    let pointer = paint.pointer.clone();
-    InteractiveText::new(ElementId::Name(format!("t{block}:{start}").into()), styled)
-        .on_hover(move |index, event, _, _| {
-            if let Some(chars) = index.and_then(|i| text.get(..i)).map(|t| t.chars().count()) {
-                pointer.set(Some(((block, start + chars), event.position)));
-            }
-        })
+    // The text under the pointer reports which char it's over on every move and press; the
+    // paper reads it in its own handlers, which run after these (children first).
+    let layout = styled.layout().clone();
+    let report = move |pointer: &Pointer, position: Point<Pixels>| {
+        // Past a line's end counts as its nearest char, as in any text.
+        let ix = layout.index_for_position(position).unwrap_or_else(|ix| ix);
+        let chars = text.get(..ix).map_or(len, |t| t.chars().count());
+        pointer.set(Some((block, start + chars)));
+    };
+    let (on_move, on_press) = (paint.pointer.clone(), paint.pointer.clone());
+    let report_move = report.clone();
+    div()
+        .debug_selector(|| format!("text-{block}-{start}"))
+        .on_mouse_move(move |event, _, _| report_move(&on_move, event.position))
+        .on_any_mouse_down(move |event, _, _| report(&on_press, event.position))
+        .child(styled)
         .into_any_element()
 }
 
@@ -1806,12 +1836,16 @@ fn flow(
                         .w(px(width))
                         .h(px(height));
                     // A formula inside a mark gets the mark's tint or underline.
-                    let end = start + latex.chars().count();
-                    let mark = paint
-                        .marks
-                        .iter()
-                        .find(|(r, _)| r.start < end && *start < r.end)
-                        .map(|(_, style)| *style);
+                    // The topmost (last) mark wins, as for text.
+                    let mark = start.and_then(|start| {
+                        let end = start + latex.chars().count();
+                        paint
+                            .marks
+                            .iter()
+                            .rev()
+                            .find(|(r, _)| r.start < end && start < r.end)
+                            .map(|(_, style)| *style)
+                    });
                     let mut wrapper = div().mb(px(-depth));
                     if let Some(style) = mark {
                         if let Some(bg) = style.background_color {
@@ -1986,6 +2020,7 @@ fn display_size(width: Option<u32>, height: Option<u32>) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::Modifiers;
 
     #[test]
     fn rich_text_styles_do_not_overlap() {
@@ -2176,12 +2211,13 @@ mod tests {
         cx.update(|window, cx| {
             view.update(cx, |v, cx| {
                 // Text reports the pointer on hover; here it's set directly.
-                v.pointer.set(Some(((0, 6), at(100.))));
+                v.pointer.set(Some((0, 6)));
                 v.press(&down(100., 1), window, cx);
-                v.pointer.set(Some(((1, 6), at(300.))));
+                v.pointer.set(Some((1, 6)));
                 v.drag(
                     &MouseMoveEvent {
                         position: at(300.),
+                        pressed_button: Some(MouseButton::Left),
                         ..Default::default()
                     },
                     window,
@@ -2198,7 +2234,7 @@ mod tests {
                 assert_eq!(v.selected_text().as_deref(), Some("block text\n\nSecond"));
 
                 // A double-click selects the word under the pointer.
-                v.pointer.set(Some(((1, 2), at(50.))));
+                v.pointer.set(Some((1, 2)));
                 v.press(&down(50., 2), window, cx);
                 assert_eq!(v.selected_text().as_deref(), Some("Second"));
 
@@ -2206,6 +2242,113 @@ mod tests {
                 v.press(&down(400., 1), window, cx);
                 assert_eq!(v.selection, None);
             })
+        });
+    }
+
+    #[test]
+    fn selectable_text_sits_where_it_claims_in_its_block() {
+        // Every selectable piece's text must be its block's plain text at the piece's offset, or
+        // selections, copies and marks land on the wrong words.
+        for html in [
+            include_str!("../../document/tests/fixtures/1706.03762v7.html"),
+            include_str!("../../document/tests/fixtures/2006.11239v2.html"),
+            include_str!("../../document/tests/fixtures/2307.09288v2.html"),
+            include_str!("../../document/tests/fixtures/2402.08954v1.html"),
+        ] {
+            let mut paper = crate::contents::tests::paper(0);
+            paper.doc = document::parse_html(html).unwrap();
+            let items = prepare(&paper);
+            let texts = block_texts(&paper);
+            assert_eq!(
+                items.len(),
+                texts.len() + 1,
+                "one item per block, after the title"
+            );
+            for (ix, item) in items.iter().enumerate().skip(1) {
+                let (id, plain) = &texts[ix - 1];
+                let mut pieces: Vec<(usize, String)> = Vec::new();
+                for body in bodies(item) {
+                    match body {
+                        Body::Text(rich) => {
+                            pieces.extend(rich.start.map(|s| (s, rich.text.to_string())))
+                        }
+                        Body::Flow { pieces: flow, .. } => {
+                            for piece in flow {
+                                match piece {
+                                    Piece::Word(rich) => pieces
+                                        .extend(rich.start.map(|s| (s, rich.text.to_string()))),
+                                    Piece::Math { latex, start } => {
+                                        pieces.extend(start.map(|s| (s, latex.to_string())))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut starts: Vec<usize> = pieces.iter().map(|(s, _)| *s).collect();
+                starts.dedup();
+                assert_eq!(
+                    starts.len(),
+                    pieces.len(),
+                    "{id}: two pieces claim one offset"
+                );
+                for (start, text) in pieces {
+                    let there: String = plain
+                        .chars()
+                        .skip(start)
+                        .take(text.chars().count())
+                        .collect();
+                    assert_eq!(there, text, "{id} at {start}");
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn real_mouse_events_select_laid_out_text(cx: &mut gpui::TestAppContext) {
+        // Real events over real text layout: nothing here sets the pointer by hand.
+        let paper = crate::contents::tests::paper(1);
+        let items = Arc::new(prepare(&paper));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            PaperView::new(items, Images::new(), cx).with_texts(block_texts(&paper))
+        });
+        cx.run_until_parked();
+        let first = cx.debug_bounds("text-1-0").expect("S1.p1 is drawn");
+        let second = cx.debug_bounds("text-2-0").expect("S1.p2 is drawn");
+        let none = Modifiers::none();
+        let start = gpui::point(first.left() + px(1.), first.center().y);
+        let end = gpui::point(second.right() - px(1.), second.center().y);
+
+        cx.simulate_mouse_move(start, None, none);
+        cx.simulate_mouse_down(start, MouseButton::Left, none);
+        cx.simulate_mouse_move(end, MouseButton::Left, none);
+        cx.simulate_mouse_up(end, MouseButton::Left, none);
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.selected_text().as_deref(),
+                Some("Some text.\n\nSome text.")
+            );
+        });
+
+        // Moving on without a button doesn't drag; a click in the margin clears.
+        cx.simulate_mouse_move(start, None, none);
+        let margin = gpui::point(px(2.), first.center().y);
+        cx.simulate_mouse_move(margin, None, none);
+        cx.simulate_click(margin, none);
+        view.read_with(cx, |v, _| assert_eq!(v.selection, None));
+
+        // A middle-button drag highlights at once.
+        cx.simulate_mouse_move(start, None, none);
+        cx.simulate_mouse_down(start, MouseButton::Middle, none);
+        cx.simulate_mouse_move(end, MouseButton::Middle, none);
+        cx.simulate_mouse_up(end, MouseButton::Middle, none);
+        view.read_with(cx, |v, _| {
+            let a = &v.annotations[0];
+            assert_eq!(
+                (a.from.block.as_str(), a.to.block.as_str()),
+                ("S1.p1", "S1.p2")
+            );
+            assert_eq!(a.mark, Mark::Highlight);
         });
     }
 
@@ -2238,12 +2381,13 @@ mod tests {
                             button,
                             window: &mut Window,
                             cx: &mut Context<PaperView>| {
-                    v.pointer.set(Some((from, at(10.))));
+                    v.pointer.set(Some(from));
                     v.press(&down(10., button), window, cx);
-                    v.pointer.set(Some((to, at(200.))));
+                    v.pointer.set(Some(to));
                     v.drag(
                         &MouseMoveEvent {
                             position: at(200.),
+                            pressed_button: Some(button),
                             ..Default::default()
                         },
                         window,
@@ -2288,7 +2432,7 @@ mod tests {
                 assert_eq!(v.annotations[2].to.block, "S1.p2");
 
                 // Clicking inside the first mark selects it; ⌫ deletes it.
-                v.pointer.set(Some(((0, 4), at(50.))));
+                v.pointer.set(Some((0, 4)));
                 v.press(&down(50., MouseButton::Left), window, cx);
                 v.release(&up(50., MouseButton::Left), window, cx);
                 assert_eq!(v.selected, Some(v.annotations[0].id));
