@@ -48,6 +48,8 @@ pub struct Formula {
     pub height: f32,
     /// From the top to the baseline.
     pub baseline: f32,
+    /// The text size it was rendered for; drawing scales from it to the current size.
+    pub size: f32,
 }
 
 /// Rendered formulas by [`formula_key`]. Formulas not in here show as LaTeX text.
@@ -405,6 +407,10 @@ impl PaperView {
         }
     }
 
+    pub fn zoom_level(&self) -> f32 {
+        self.zoom
+    }
+
     /// `None` resets to the default size.
     pub fn zoom(&mut self, step: Option<f32>, cx: &mut Context<Self>) {
         let zoom = step.map_or(1.0, |step| (self.zoom + step).clamp(0.6, 2.0));
@@ -510,7 +516,7 @@ impl Metrics {
     }
 }
 
-const BODY_SIZE: f32 = 15.;
+pub const BODY_SIZE: f32 = 15.;
 const LINE_HEIGHT: f32 = 1.55;
 
 fn render_item(
@@ -697,9 +703,9 @@ fn flow(pieces: &[Piece], formulas: &Formulas, metrics: Metrics) -> AnyElement {
                 .into_any_element(),
             Piece::Math(latex) => match formulas.get(&formula_key(latex, false)) {
                 Some(formula) => {
-                    let (width, height) =
-                        (formula.width * metrics.zoom, formula.height * metrics.zoom);
-                    let depth = (formula.height - formula.baseline) * metrics.zoom;
+                    let scale = BODY_SIZE * metrics.zoom / formula.size;
+                    let (width, height) = (formula.width * scale, formula.height * scale);
+                    let depth = (formula.height - formula.baseline) * scale;
                     deepest = deepest.max(depth);
                     img(ImageSource::Image(formula.image.clone()))
                         .w(px(width))
@@ -728,7 +734,7 @@ fn flow(pieces: &[Piece], formulas: &Formulas, metrics: Metrics) -> AnyElement {
 /// A display equation, centred; scaled down to fit the column if it's wider (numbers stay visible).
 fn display_formula(formula: &Formula, zoom: f32) -> AnyElement {
     let room = COLUMN_WIDTH - 48.;
-    let scale = zoom.min(room / formula.width.max(1.));
+    let scale = (BODY_SIZE * zoom / formula.size).min(room / formula.width.max(1.));
     div()
         .flex_1()
         .min_w_0()

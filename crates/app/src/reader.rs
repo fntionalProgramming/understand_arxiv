@@ -77,6 +77,9 @@ pub struct Reader {
     figures: Option<Task<()>>,
     /// Formula rendering for the open paper; dropped (stopped) when another paper opens.
     math: Option<Task<()>>,
+    /// The open paper's formulas (LaTeX, display?), rendered again when the zoom or the
+    /// light/dark appearance changes.
+    formula_list: Arc<Vec<(String, bool)>>,
     /// The bottom panel, reserved for the prompt terminal (an empty placeholder in Phase 1).
     panel_open: bool,
     panel_height: Pixels,
@@ -117,11 +120,16 @@ impl Reader {
             loading: None,
             figures: None,
             math: None,
+            formula_list: Arc::default(),
             panel_open: false,
             panel_height: px(200.),
             resizing_panel: false,
             // Light/dark follows the system, live.
-            _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            _appearance: cx.observe_window_appearance(window, |this, window, cx| {
+                // Formulas are pictures in the text colour, so they're drawn again.
+                this.render_math(window, cx);
+                cx.notify();
+            }),
             _field_events,
             #[cfg(target_family = "wasm")]
             _page: Self::listen_to_page(window, cx),
@@ -145,6 +153,7 @@ impl Reader {
                 self.field_error = None;
                 self.loading = None;
                 self.figures = None;
+                self.math = None;
                 self.focus_field(window, cx);
                 self.announce();
                 cx.notify();
@@ -224,9 +233,8 @@ impl Reader {
                         if perf::enabled() {
                             perf::after_open(view.clone(), started, window);
                         }
-                        let math_color = Theme::for_window(window).text_rgb();
                         // Display equations first, then inline ones in reading order.
-                        let formulas = paper_view::display_formulas(&items_for_math)
+                        let formulas: Vec<_> = paper_view::display_formulas(&items_for_math)
                             .into_iter()
                             .map(|latex| (latex, true))
                             .chain(
@@ -235,14 +243,7 @@ impl Reader {
                                     .map(|latex| (latex, false)),
                             )
                             .collect();
-                        this.math = Some(render_formulas(
-                            formulas,
-                            math_color,
-                            view.clone(),
-                            store.clone(),
-                            window,
-                            cx,
-                        ));
+                        this.formula_list = Arc::new(formulas);
                         this.figures = Some(download_figures(
                             paper.meta.id,
                             missing,
@@ -260,6 +261,7 @@ impl Reader {
                     Err(e) => View::Error(e.to_string().into()),
                 };
                 this.loading = None;
+                this.render_math(window, cx);
                 this.announce();
                 cx.notify();
             })
@@ -463,8 +465,9 @@ impl Reader {
 /// Renders each formula (or loads it from the cache) after the paper is on screen, so opening
 /// stays fast; each replaces its LaTeX text as soon as it's ready.
 fn render_formulas(
-    latexes: Vec<(String, bool)>,
+    latexes: Arc<Vec<(String, bool)>>,
     color: u32,
+    size: f32,
     view: Entity<PaperView>,
     store: Arc<Store>,
     window: &Window,
@@ -473,10 +476,10 @@ fn render_formulas(
     cx.spawn_in(window, async move |_, cx| {
         let (started, total) = (Instant::now(), latexes.len());
         let mut rendered_count = 0;
-        for (latex, display) in latexes {
+        for (latex, display) in latexes.iter().cloned() {
             let style = math::Style {
                 display,
-                size: 15.,
+                size,
                 color,
             };
             let (store, source) = (store.clone(), latex.clone());
@@ -492,6 +495,7 @@ fn render_formulas(
                     width: r.width,
                     height: r.height,
                     baseline: r.baseline,
+                    size,
                 };
                 let key = paper_view::formula_key(&latex, display);
                 view.update(cx, |view, cx| view.formula_ready(key, formula, cx));
@@ -551,10 +555,28 @@ impl Reader {
         }
     }
 
-    fn zoom(&mut self, step: Option<f32>, cx: &mut Context<Self>) {
+    fn zoom(&mut self, step: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(view) = self.paper() {
             view.update(cx, |view, cx| view.zoom(step, cx));
+            // Rendered again at the new size, so formulas stay sharp.
+            self.render_math(window, cx);
         }
+    }
+
+    /// (Re)renders the open paper's formulas for the current zoom and text colour, replacing a
+    /// render already under way. Cached per size and colour, so going back is instant.
+    fn render_math(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.paper().cloned() else {
+            self.math = None;
+            return;
+        };
+        let color = Theme::for_window(window).text_rgb();
+        let size = paper_view::BODY_SIZE * view.read(cx).zoom_level();
+        let formulas = self.formula_list.clone();
+        let store = self.store.clone();
+        self.math = Some(render_formulas(
+            formulas, color, size, view, store, window, cx,
+        ));
     }
 
     fn bottom_panel(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -619,9 +641,11 @@ impl Render for Reader {
                 this.panel_open = !this.panel_open;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(Some(0.1), cx)))
-            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(Some(-0.1), cx)))
-            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom(None, cx)))
+            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| this.zoom(Some(0.1), window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ZoomOut, window, cx| this.zoom(Some(-0.1), window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ZoomReset, window, cx| this.zoom(None, window, cx)))
             .on_action(cx.listener(|this, _: &LineDown, _, cx| this.scroll(Scroll::Line(1.), cx)))
             .on_action(cx.listener(|this, _: &LineUp, _, cx| this.scroll(Scroll::Line(-1.), cx)))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| this.scroll(Scroll::Page(1.), cx)))
