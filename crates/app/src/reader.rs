@@ -235,8 +235,12 @@ impl Reader {
                         this.history.opened(paper.meta.id.clone());
                         let items_for_math = items.clone();
                         let open = this.contents_open;
-                        let view =
-                            cx.new(|_| PaperView::new(items, images).with_contents(sections, open));
+                        let texts = paper_view::block_texts(&paper);
+                        let view = cx.new(|cx| {
+                            PaperView::new(items, images, cx)
+                                .with_contents(sections, open)
+                                .with_texts(texts)
+                        });
                         if perf::enabled() {
                             perf::after_open(view.clone(), started, window);
                         }
@@ -742,8 +746,9 @@ mod tests {
                 let items = Arc::new(paper_view::prepare(&paper));
                 let sections = contents::sections(&paper.doc);
                 let open = reader.contents_open;
-                let view = cx.new(|_| {
-                    PaperView::new(items, paper_view::Images::new()).with_contents(sections, open)
+                let view = cx.new(|cx| {
+                    PaperView::new(items, paper_view::Images::new(), cx)
+                        .with_contents(sections, open)
                 });
                 reader.view = View::Paper {
                     title: "A paper".into(),

@@ -217,8 +217,8 @@ pub(crate) mod tests {
         let paper = paper(3);
         let items = Arc::new(prepare(&paper));
         let sections = sections(&paper.doc);
-        let (view, cx) = cx.add_window_view(|_, _| {
-            PaperView::new(items, Images::new()).with_contents(sections, true)
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            PaperView::new(items, Images::new(), cx).with_contents(sections, true)
         });
         cx.run_until_parked();
 

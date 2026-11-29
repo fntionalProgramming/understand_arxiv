@@ -3,13 +3,15 @@
 //! [`prepare`] turns the paper into display items once per open, off the UI thread; rendering
 //! only lays out the blocks near the viewport (gpui's virtualized `list`).
 
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 
-use document::{BlockKind, Span};
+use document::{BlockKind, Position, Span};
 use gpui::{
-    AnyElement, App, Context, FontStyle, FontWeight, HighlightStyle, Image, ImageFormat,
-    ImageSource, ListAlignment, ListOffset, ListState, ObjectFit, SharedString, StyledImage,
-    StyledText, UnderlineStyle, Window, div, img, list, prelude::*, px, relative,
+    AnyElement, App, ClipboardItem, Context, ElementId, FocusHandle, FontStyle, FontWeight,
+    HighlightStyle, Image, ImageFormat, ImageSource, InteractiveText, KeyBinding, ListAlignment,
+    ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    Pixels, Point, SharedString, StyledImage, StyledText, UnderlineStyle, Window, actions, div,
+    img, list, prelude::*, px, relative,
 };
 use store::Paper;
 
@@ -31,6 +33,9 @@ pub struct Rich {
     styles: Vec<(Range<usize>, HighlightStyle)>,
     /// Ranges shown in the monospace font (math, as raw LaTeX in Phase 1).
     mono: Vec<Range<usize>>,
+    /// Where this text starts in its block's plain text (chars), so a point in it maps to an
+    /// anchor; `None` for text that can't be selected (table cells).
+    start: Option<usize>,
 }
 
 /// One image of a figure, known by its arXiv URL (also its cache key).
@@ -95,7 +100,7 @@ pub fn formulas(items: &[Item]) -> Vec<FormulaRef> {
         Body::Flow { ty, pieces } => pieces
             .iter()
             .filter_map(|piece| match piece {
-                Piece::Math(latex) => Some(FormulaRef {
+                Piece::Math { latex, .. } => Some(FormulaRef {
                     latex: latex.to_string(),
                     display: false,
                     size: ty.size,
@@ -168,8 +173,9 @@ pub enum Body {
 pub enum Piece {
     /// One word with its trailing space, styled.
     Word(Rich),
-    /// An inline formula's LaTeX; drawn rendered once ready, else as LaTeX text.
-    Math(SharedString),
+    /// An inline formula's LaTeX (and where it starts in the block's plain text); drawn rendered
+    /// once ready, else as LaTeX text.
+    Math { latex: SharedString, start: usize },
 }
 
 fn body(spans: &[Span], ty: Type) -> Body {
@@ -177,8 +183,23 @@ fn body(spans: &[Span], ty: Type) -> Body {
         return Body::Text(rich(spans));
     }
     let mut pieces = Vec::new();
-    collect_pieces(spans, HighlightStyle::default(), &mut pieces);
+    collect_pieces(spans, HighlightStyle::default(), &mut 0, &mut pieces);
     Body::Flow { ty, pieces }
+}
+
+/// Text that isn't part of its block's plain text (table cells), so it can't be selected.
+fn unselectable(mut body: Body) -> Body {
+    match &mut body {
+        Body::Text(rich) => rich.start = None,
+        Body::Flow { pieces, .. } => {
+            for piece in pieces {
+                if let Piece::Word(rich) = piece {
+                    rich.start = None;
+                }
+            }
+        }
+    }
+    body
 }
 
 fn has_math(spans: &[Span]) -> bool {
@@ -189,8 +210,8 @@ fn has_math(spans: &[Span]) -> bool {
     })
 }
 
-fn collect_pieces(spans: &[Span], style: HighlightStyle, out: &mut Vec<Piece>) {
-    let words = |text: &str, style: HighlightStyle, out: &mut Vec<Piece>| {
+fn collect_pieces(spans: &[Span], style: HighlightStyle, at: &mut usize, out: &mut Vec<Piece>) {
+    let words = |text: &str, style: HighlightStyle, at: &mut usize, out: &mut Vec<Piece>| {
         // `split_inclusive` keeps each word's trailing space with it; a leading space becomes
         // its own piece, so spacing around formulas survives.
         for word in text.split_inclusive(' ') {
@@ -203,29 +224,37 @@ fn collect_pieces(spans: &[Span], style: HighlightStyle, out: &mut Vec<Piece>) {
                 text: word.to_string().into(),
                 styles,
                 mono: Vec::new(),
+                start: Some(*at),
             }));
+            *at += word.chars().count();
         }
     };
     for span in spans {
         match span {
-            Span::Text(t) => words(t, style, out),
-            Span::Math(latex) => out.push(Piece::Math(latex.clone().into())),
+            Span::Text(t) => words(t, style, at, out),
+            Span::Math(latex) => {
+                out.push(Piece::Math {
+                    latex: latex.clone().into(),
+                    start: *at,
+                });
+                *at += latex.chars().count();
+            }
             Span::Cite { text, .. } | Span::Ref { text, .. } | Span::Url { text, .. } => {
-                words(text, link_style(style), out)
+                words(text, link_style(style), at, out)
             }
             Span::Emph(inner) => {
                 let italic = HighlightStyle {
                     font_style: Some(FontStyle::Italic),
                     ..style
                 };
-                collect_pieces(inner, italic, out)
+                collect_pieces(inner, italic, at, out)
             }
             Span::Strong(inner) => {
                 let bold = HighlightStyle {
                     font_weight: Some(FontWeight::BOLD),
                     ..style
                 };
-                collect_pieces(inner, bold, out)
+                collect_pieces(inner, bold, at, out)
             }
         }
     }
@@ -304,7 +333,7 @@ fn table_grid(key: String, grid: &document::Grid) -> TableGrid {
         .flatten()
         .zip(slots)
         .map(|(cell, (row, col))| TableCell {
-            body: body(&cell.spans, SMALL),
+            body: unselectable(body(&cell.spans, SMALL)),
             row,
             col,
             colspan: cell.colspan,
@@ -329,6 +358,7 @@ pub enum Item {
     },
     Heading {
         level: u8,
+        number: Option<SharedString>,
         body: Body,
     },
     Paragraph(Body),
@@ -368,14 +398,12 @@ pub fn prepare(paper: &Paper) -> Vec<Item> {
                 number,
                 spans,
             } => {
-                let mut all = number
-                    .iter()
-                    .map(|n| Span::Text(format!("{n}  ")))
-                    .collect::<Vec<_>>();
-                all.extend(spans.iter().cloned());
+                // The number is drawn apart from the text, so the text is exactly the block's
+                // plain text and selections in it map to anchors directly.
                 Item::Heading {
                     level: *level,
-                    body: body(&all, heading_type(*level)),
+                    number: number.clone().map(Into::into),
+                    body: body(spans, heading_type(*level)),
                 }
             }
             BlockKind::Paragraph(spans) => Item::Paragraph(body(spans, BODY)),
@@ -429,6 +457,7 @@ fn rich(spans: &[Span]) -> Rich {
         text: SharedString::default(),
         styles: Vec::new(),
         mono: Vec::new(),
+        start: Some(0),
     };
     let mut text = String::new();
     flatten(spans, HighlightStyle::default(), &mut text, &mut out);
@@ -528,7 +557,52 @@ pub enum Scroll {
     Bottom,
 }
 
+actions!(paper, [CopySelection, ClearSelection]);
+
+/// The paper's own keys; they apply while the paper has focus ("PaperView" context), so they
+/// never fight the link field.
+pub fn bind_keys(cx: &mut App) {
+    let paper = Some("PaperView");
+    cx.bind_keys([
+        KeyBinding::new("cmd-c", CopySelection, paper),
+        KeyBinding::new("escape", ClearSelection, paper),
+    ]);
+}
+
+/// Each block's plain text (index = block = list item - 1): what selections and copies address.
+pub fn block_texts(paper: &Paper) -> Vec<String> {
+    paper.doc.blocks.iter().map(|b| b.plain_text()).collect()
+}
+
+/// The word (letters and digits) around a char offset, like a double-click in any text.
+fn word_bounds(text: &str, at: usize) -> Option<(usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let is_word = |i: usize| chars.get(i).is_some_and(|c| c.is_alphanumeric());
+    if !is_word(at) {
+        return None;
+    }
+    let start = (0..at)
+        .rev()
+        .take_while(|&i| is_word(i))
+        .last()
+        .unwrap_or(at);
+    let end = (at..chars.len()).take_while(|&i| is_word(i)).last()? + 1;
+    Some((start, end))
+}
+
+/// A press only counts as on text if the pointer was reported over text this close to it (px).
+const NEAR_TEXT: f32 = 6.;
+
 pub struct PaperView {
+    focus: FocusHandle,
+    /// Block plain texts, for word/paragraph selection and copying.
+    texts: Arc<Vec<String>>,
+    /// Updated by text on hover; read on press, drag and release.
+    pointer: Pointer,
+    /// Where the current drag started, while a mouse button is held over the paper.
+    drag_from: Option<Position>,
+    /// The selected text, as two positions in either order.
+    selection: Option<(Position, Position)>,
     items: Arc<Vec<Item>>,
     /// Text zoom, 1.0 = default size.
     zoom: f32,
@@ -541,9 +615,14 @@ pub struct PaperView {
 }
 
 impl PaperView {
-    pub fn new(items: Arc<Vec<Item>>, images: Images) -> Self {
+    pub fn new(items: Arc<Vec<Item>>, images: Images, cx: &mut Context<Self>) -> Self {
         let list = ListState::new(items.len(), ListAlignment::Top, px(1000.));
         Self {
+            focus: cx.focus_handle(),
+            texts: Arc::default(),
+            pointer: Pointer::default(),
+            drag_from: None,
+            selection: None,
             items,
             zoom: 1.0,
             images: Arc::new(images),
@@ -551,6 +630,106 @@ impl PaperView {
             list,
             contents: Vec::new(),
             contents_open: false,
+        }
+    }
+
+    pub fn with_texts(mut self, texts: Vec<String>) -> Self {
+        self.texts = Arc::new(texts);
+        self
+    }
+
+    /// The text position under a mouse press, if the press is on selectable text.
+    fn position_at(&self, point: Point<Pixels>) -> Option<Position> {
+        let (position, seen_at) = self.pointer.get()?;
+        let near = (seen_at.x - point.x).abs() < px(NEAR_TEXT)
+            && (seen_at.y - point.y).abs() < px(NEAR_TEXT);
+        near.then_some(position)
+    }
+
+    fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let at = self.position_at(event.position);
+        self.selection = match (at, event.click_count) {
+            (Some(at), 2) => self.word_at(at),
+            (Some((block, _)), 3..) => self
+                .texts
+                .get(block)
+                .map(|t| ((block, 0), (block, t.chars().count()))),
+            _ => None,
+        };
+        self.drag_from = at.filter(|_| event.click_count == 1);
+        cx.notify();
+    }
+
+    fn drag(&mut self, _: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let (Some(from), Some((to, _))) = (self.drag_from, self.pointer.get()) else {
+            return;
+        };
+        let selection = (from != to).then_some((from, to));
+        if selection != self.selection {
+            self.selection = selection;
+            cx.notify();
+        }
+    }
+
+    fn release(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.drag_from = None;
+    }
+
+    fn word_at(&self, (block, at): Position) -> Option<(Position, Position)> {
+        let (start, end) = word_bounds(self.texts.get(block)?, at)?;
+        Some(((block, start), (block, end)))
+    }
+
+    /// The selected text, blocks separated by blank lines.
+    pub fn selected_text(&self) -> Option<String> {
+        let (from, to) = self.selection?;
+        let (from, to) = if from <= to { (from, to) } else { (to, from) };
+        let parts: Vec<String> = (from.0..=to.0)
+            .filter_map(|block| {
+                let text = self.texts.get(block)?;
+                let range = document::covered(from, to, block, text.chars().count())?;
+                Some(text.chars().skip(range.start).take(range.len()).collect())
+            })
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+
+    fn copy_selection(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selection.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// What to draw over one list item's text.
+    fn paint_for(
+        ix: usize,
+        texts: &[String],
+        selection: Option<(Position, Position)>,
+        pointer: &Pointer,
+        theme: Theme,
+    ) -> Paint {
+        let block = ix.checked_sub(1).filter(|b| *b < texts.len());
+        let mut marks = Vec::new();
+        if let (Some(block), Some((from, to))) = (block, selection)
+            && let Some(range) = document::covered(from, to, block, texts[block].chars().count())
+        {
+            let style = HighlightStyle {
+                background_color: Some(theme.accent.opacity(0.3)),
+                ..Default::default()
+            };
+            marks.push((range, style));
+        }
+        Paint {
+            block,
+            marks,
+            pointer: pointer.clone(),
         }
     }
 
@@ -635,16 +814,19 @@ impl Render for PaperView {
         let images = self.images.clone();
         let formulas = self.formulas.clone();
         let zoom = self.zoom;
+        let (texts, selection, pointer) =
+            (self.texts.clone(), self.selection, self.pointer.clone());
         let paper = list(self.list.clone(), move |ix, window, cx| {
             let theme = Theme::for_window(window);
             let metrics = Metrics::for_window(window, zoom);
+            let paint = Self::paint_for(ix, &texts, selection, &pointer, theme);
             div()
                 .w_full()
                 .flex()
                 .justify_center()
                 .px_8()
                 .child(div().w(px(COLUMN_WIDTH)).max_w_full().child(render_item(
-                    &items[ix], &images, &formulas, theme, metrics, window, cx,
+                    &items[ix], &images, &formulas, theme, metrics, &paint, window, cx,
                 )))
                 .into_any_element()
         })
@@ -652,18 +834,100 @@ impl Render for PaperView {
         let theme = Theme::for_window(window);
         let top = self.top_item();
         let contents = contents::panel(&self.contents, self.contents_open, top, theme, cx);
-        div()
-            .size_full()
-            .flex()
-            .child(contents)
-            .child(div().flex_1().min_w_0().h_full().child(paper))
+        div().size_full().flex().child(contents).child(
+            div()
+                .key_context("PaperView")
+                .track_focus(&self.focus)
+                .on_action(cx.listener(Self::copy_selection))
+                .on_action(cx.listener(Self::clear_selection))
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
+                .on_mouse_move(cx.listener(Self::drag))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(paper),
+        )
     }
 }
 
-fn styled(rich: &Rich) -> StyledText {
-    StyledText::new(rich.text.clone())
-        .with_highlights(rich.styles.iter().cloned())
-        .with_font_family_overrides(rich.mono.iter().map(|r| (r.clone(), MONO_FONT.into())))
+/// Where the pointer last was over selectable text: the text position and the mouse position
+/// there. Text reports it on hover; the view reads it on press, drag and release.
+pub type Pointer = Rc<Cell<Option<(Position, Point<Pixels>)>>>;
+
+/// What is drawn over one block's text (selection, highlights, underlines), as char ranges in the
+/// block's plain text, plus where text reports the pointer.
+pub struct Paint {
+    block: Option<usize>,
+    marks: Vec<(Range<usize>, HighlightStyle)>,
+    pointer: Pointer,
+}
+
+/// A text, with the block's marks drawn over it. Selectable text reports the char under the
+/// pointer, so the view can select by dragging.
+fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
+    let (Some(start), Some(block)) = (rich.start, paint.block) else {
+        return StyledText::new(rich.text.clone())
+            .with_highlights(rich.styles.iter().cloned())
+            .with_font_family_overrides(rich.mono.iter().map(|r| (r.clone(), MONO_FONT.into())))
+            .into_any_element();
+    };
+    let text = rich.text.clone();
+    let len = text.chars().count();
+    let byte = |chars: usize| {
+        text.char_indices()
+            .nth(chars)
+            .map_or(text.len(), |(b, _)| b)
+    };
+    let local: Vec<_> = paint
+        .marks
+        .iter()
+        .filter_map(|(range, style)| {
+            let (from, to) = (range.start.max(start), range.end.min(start + len));
+            (from < to).then(|| (byte(from - start)..byte(to - start), *style))
+        })
+        .collect();
+    let styled = StyledText::new(text.clone())
+        .with_highlights(overlay(&rich.styles, &local))
+        .with_font_family_overrides(rich.mono.iter().map(|r| (r.clone(), MONO_FONT.into())));
+    let pointer = paint.pointer.clone();
+    InteractiveText::new(ElementId::Name(format!("t{block}:{start}").into()), styled)
+        .on_hover(move |index, event, _, _| {
+            if let Some(chars) = index.and_then(|i| text.get(..i)).map(|t| t.chars().count()) {
+                pointer.set(Some(((block, start + chars), event.position)));
+            }
+        })
+        .into_any_element()
+}
+
+/// Merges extra styled ranges (marks) into a text's own styles. gpui wants sorted,
+/// non-overlapping ranges, so the text is cut at every boundary and each piece gets every style
+/// that covers it, later ones on top.
+fn overlay(
+    base: &[(Range<usize>, HighlightStyle)],
+    extra: &[(Range<usize>, HighlightStyle)],
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if extra.is_empty() {
+        return base.to_vec();
+    }
+    let mut cuts: Vec<usize> = base
+        .iter()
+        .chain(extra)
+        .flat_map(|(r, _)| [r.start, r.end])
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts.windows(2)
+        .filter_map(|w| {
+            let piece = w[0]..w[1];
+            base.iter()
+                .chain(extra)
+                .filter(|(r, _)| r.start <= piece.start && piece.end <= r.end)
+                .map(|(_, style)| *style)
+                .reduce(|below, above| below.highlight(above))
+                .map(|style| (piece, style))
+        })
+        .collect()
 }
 
 /// The text font's vertical metrics, so inline formulas can sit on the baseline of any text size.
@@ -707,12 +971,14 @@ impl Metrics {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_item(
     item: &Item,
     images: &Images,
     formulas: &Formulas,
     theme: Theme,
     metrics: Metrics,
+    paint: &Paint,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -734,18 +1000,30 @@ fn render_item(
             )
             .child(div().pt_2().text_color(theme.muted).child(authors.clone()))
             .into_any_element(),
-        Item::Heading { level, body } => {
+        Item::Heading {
+            level,
+            number,
+            body,
+        } => {
             let ty = heading_type(*level);
             block
                 .pt(px(if *level == 1 { 18. } else { 8. }))
                 .text_size(px(ty.size * zoom))
                 .line_height(relative(ty.line_height))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(render_body(body, formulas, metrics))
+                .flex()
+                .gap(px(ty.size * zoom * 0.6))
+                .children(number.clone().map(|n| div().flex_none().child(n)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(render_body(body, formulas, metrics, paint)),
+                )
                 .into_any_element()
         }
         Item::Paragraph(body) => block
-            .child(render_body(body, formulas, metrics))
+            .child(render_body(body, formulas, metrics, paint))
             .into_any_element(),
         Item::Bullet {
             depth,
@@ -766,7 +1044,7 @@ fn render_item(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(render_body(body, formulas, metrics)),
+                    .child(render_body(body, formulas, metrics, paint)),
             )
             .into_any_element(),
         Item::Figure {
@@ -786,7 +1064,7 @@ fn render_item(
                 div()
                     .text_size(px(SMALL.size * zoom))
                     .text_color(theme.muted)
-                    .child(render_body(caption, formulas, metrics)),
+                    .child(render_body(caption, formulas, metrics, paint)),
             )
             .into_any_element(),
         Item::Table { caption, grids } => block
@@ -797,12 +1075,12 @@ fn render_item(
                 div()
                     .text_size(px(SMALL.size * zoom))
                     .text_color(theme.muted)
-                    .child(render_body(caption, formulas, metrics)),
+                    .child(render_body(caption, formulas, metrics, paint)),
             )
             .children(
                 grids
                     .iter()
-                    .map(|grid| render_table(grid, formulas, metrics, theme)),
+                    .map(|grid| render_table(grid, formulas, metrics, theme, paint)),
             )
             .into_any_element(),
         Item::Math { latex, number } => block
@@ -843,23 +1121,29 @@ fn render_item(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(render_body(body, formulas, metrics)),
+                    .child(render_body(body, formulas, metrics, paint)),
             )
             .into_any_element(),
     }
 }
 
-fn render_body(body: &Body, formulas: &Formulas, metrics: Metrics) -> AnyElement {
+fn render_body(body: &Body, formulas: &Formulas, metrics: Metrics, paint: &Paint) -> AnyElement {
     match body {
-        Body::Text(rich) => styled(rich).into_any_element(),
-        Body::Flow { ty, pieces } => flow(pieces, *ty, formulas, metrics),
+        Body::Text(rich) => styled(rich, paint),
+        Body::Flow { ty, pieces } => flow(pieces, *ty, formulas, metrics, paint),
     }
 }
 
 /// Words and inline formulas wrapped like a line of text. Every piece hangs its baseline on the
 /// bottom of its flex line (a negative bottom margin of its depth below the baseline), so text
 /// and formulas share one baseline; the gap between lines then makes room for the deepest part.
-fn flow(pieces: &[Piece], ty: Type, formulas: &Formulas, metrics: Metrics) -> AnyElement {
+fn flow(
+    pieces: &[Piece],
+    ty: Type,
+    formulas: &Formulas,
+    metrics: Metrics,
+    paint: &Paint,
+) -> AnyElement {
     let line = metrics.line(ty);
     let text_depth = line.height - line.baseline;
     let mut deepest = text_depth;
@@ -868,19 +1152,37 @@ fn flow(pieces: &[Piece], ty: Type, formulas: &Formulas, metrics: Metrics) -> An
         .map(|piece| match piece {
             Piece::Word(rich) => div()
                 .mb(px(-text_depth))
-                .child(styled(rich))
+                .child(styled(rich, paint))
                 .into_any_element(),
-            Piece::Math(latex) => match formulas.get(&formula_key(latex, false, ty.size)) {
+            Piece::Math { latex, start } => match formulas.get(&formula_key(latex, false, ty.size))
+            {
                 Some(formula) => {
                     let scale = line.size / formula.size;
                     let (width, height) = (formula.width * scale, formula.height * scale);
                     let depth = (formula.height - formula.baseline) * scale;
                     deepest = deepest.max(depth);
-                    img(ImageSource::Image(formula.image.clone()))
+                    let image = img(ImageSource::Image(formula.image.clone()))
                         .w(px(width))
-                        .h(px(height))
-                        .mb(px(-depth))
-                        .into_any_element()
+                        .h(px(height));
+                    // A formula inside a mark gets the mark's tint or underline.
+                    let end = start + latex.chars().count();
+                    let mark = paint
+                        .marks
+                        .iter()
+                        .find(|(r, _)| r.start < end && *start < r.end)
+                        .map(|(_, style)| *style);
+                    let mut wrapper = div().mb(px(-depth));
+                    if let Some(style) = mark {
+                        if let Some(bg) = style.background_color {
+                            wrapper = wrapper.bg(bg);
+                        }
+                        if let Some(line) = style.underline {
+                            wrapper = wrapper
+                                .border_b_2()
+                                .border_color(line.color.unwrap_or_default());
+                        }
+                    }
+                    wrapper.child(image).into_any_element()
                 }
                 None => div()
                     .mb(px(-text_depth))
@@ -910,6 +1212,7 @@ fn render_table(
     formulas: &Formulas,
     metrics: Metrics,
     theme: Theme,
+    paint: &Paint,
 ) -> AnyElement {
     use document::{Align, Rule};
     let cells = grid.cells.iter().map(|cell| {
@@ -941,7 +1244,7 @@ fn render_table(
         if cell.header {
             slot = slot.font_weight(FontWeight::SEMIBOLD);
         }
-        slot.child(render_body(&cell.body, formulas, metrics))
+        slot.child(render_body(&cell.body, formulas, metrics, paint))
     });
     div()
         .id(gpui::ElementId::Name(grid.key.clone()))
@@ -1085,7 +1388,7 @@ mod tests {
             .iter()
             .map(|p| match p {
                 Piece::Word(r) => r.text.to_string(),
-                Piece::Math(l) => format!("${l}$"),
+                Piece::Math { latex, .. } => format!("${latex}$"),
             })
             .collect();
         assert_eq!(shown, ["Let ", "$x^2$", " ", "be ", "very ", "big"]);
@@ -1102,6 +1405,7 @@ mod tests {
         let items = [
             Item::Heading {
                 level: 2,
+                number: None,
                 body: body(&math("L_T"), heading_type(2)),
             },
             Item::Paragraph(body(&math("x"), BODY)),
@@ -1180,6 +1484,86 @@ mod tests {
         }));
         // Table 1's cells.
         assert!(wanted.iter().any(|f| f.latex == r"O(n^{2}\cdot d)"));
+    }
+
+    #[test]
+    fn overlay_merges_marks_into_text_styles() {
+        let italic = HighlightStyle {
+            font_style: Some(FontStyle::Italic),
+            ..Default::default()
+        };
+        let mark = HighlightStyle {
+            background_color: Some(gpui::red()),
+            ..Default::default()
+        };
+        // Italic on 2..6, a mark on 4..9: cut at 2, 4, 6, 9; 4..6 gets both.
+        let out = overlay(&[(2..6, italic)], &[(4..9, mark)]);
+        let ranges: Vec<_> = out.iter().map(|(r, _)| r.clone()).collect();
+        assert_eq!(ranges, [2..4, 4..6, 6..9]);
+        assert_eq!(out[1].1.font_style, Some(FontStyle::Italic));
+        assert_eq!(out[1].1.background_color, Some(gpui::red()));
+        assert_eq!(out[2].1.font_style, None);
+        assert_eq!(overlay(&[(2..6, italic)], &[]), [(2..6, italic)]);
+    }
+
+    #[test]
+    fn double_click_picks_the_word() {
+        let text = "the encoder-decoder (x_1) model";
+        assert_eq!(word_bounds(text, 5), Some((4, 11)), "encoder");
+        assert_eq!(word_bounds(text, 4), Some((4, 11)), "from its first letter");
+        assert_eq!(word_bounds(text, 10), Some((4, 11)), "from its last letter");
+        assert_eq!(word_bounds(text, 3), None, "a space is no word");
+        assert_eq!(word_bounds(text, 30), Some((26, 31)), "the last word");
+    }
+
+    #[gpui::test]
+    fn dragging_selects_and_copies_across_blocks(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            PaperView::new(Arc::new(Vec::new()), Images::new(), cx)
+                .with_texts(vec!["First block text".into(), "Second one".into()])
+        });
+        let at = |x: f32| gpui::point(px(x), px(10.));
+        let down = |x: f32, clicks: usize| MouseDownEvent {
+            button: MouseButton::Left,
+            position: at(x),
+            modifiers: Default::default(),
+            click_count: clicks,
+            first_mouse: false,
+        };
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                // Text reports the pointer on hover; here it's set directly.
+                v.pointer.set(Some(((0, 6), at(100.))));
+                v.press(&down(100., 1), window, cx);
+                v.pointer.set(Some(((1, 6), at(300.))));
+                v.drag(
+                    &MouseMoveEvent {
+                        position: at(300.),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                );
+                v.release(
+                    &MouseUpEvent {
+                        position: at(300.),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(v.selected_text().as_deref(), Some("block text\n\nSecond"));
+
+                // A double-click selects the word under the pointer.
+                v.pointer.set(Some(((1, 2), at(50.))));
+                v.press(&down(50., 2), window, cx);
+                assert_eq!(v.selected_text().as_deref(), Some("Second"));
+
+                // A press away from any text clears the selection instead of using a stale position.
+                v.press(&down(400., 1), window, cx);
+                assert_eq!(v.selection, None);
+            })
+        });
     }
 
     #[test]

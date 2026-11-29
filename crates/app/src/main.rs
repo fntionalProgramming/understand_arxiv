@@ -71,6 +71,7 @@ fn run() {
         #[cfg(target_family = "wasm")]
         load_fonts(cx);
         text_field::bind_keys(cx);
+        paper_view::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-[", Back, None),
             KeyBinding::new("cmd-q", Quit, None),
