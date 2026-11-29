@@ -66,6 +66,15 @@ in any page); gpui draws the paper below it. Differences on the web:
   abstract and version are read from the paper's HTML page. Categories and dates aren't shown.
 - The cache is the browser's IndexedDB (database `cache`): papers, raw HTML and figure bytes.
 
+## Math
+
+Formulas are typeset with [Typst](https://typst.app)'s math engine: `crates/math` converts each
+formula's LaTeX to Typst math with mitex, lays it out in New Computer Modern Math and draws the result
+as an image. Display equations are centred with their number; inline formulas sit on the text's
+baseline. Formulas render in the background after the paper opens and are cached (`cache/v1/math/`),
+so reopening is instant. A formula that can't be rendered (about 0.4% of those in the test papers,
+e.g. `\textsc`) is shown as its LaTeX. The paper file itself always keeps the LaTeX.
+
 ## Where papers are stored
 
 Everything fetched goes into a `cache/` folder in the directory you run the app from (the repository
