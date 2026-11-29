@@ -16,6 +16,13 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// The text colour as 0xRRGGBB, for things drawn outside gpui (rendered formulas).
+    pub fn text_rgb(&self) -> u32 {
+        let c = gpui::Rgba::from(self.text);
+        let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+        byte(c.r) << 16 | byte(c.g) << 8 | byte(c.b)
+    }
+
     pub fn for_window(window: &Window) -> Self {
         match window.appearance() {
             WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::dark(),

@@ -166,6 +166,7 @@ dependencies = [
  "document",
  "gpui",
  "gpui_platform",
+ "math",
  "store",
  "thiserror 2.0.21",
  "tokio",

@@ -1,5 +1,6 @@
 #![cfg_attr(target_family = "wasm", no_main)]
 
+mod formulas;
 mod history;
 mod load;
 mod paper_view;

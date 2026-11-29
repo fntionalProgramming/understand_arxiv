@@ -12,6 +12,7 @@ use gpui::{
 use store::Store;
 
 use crate::{
+    formulas,
     history::History,
     load,
     paper_view::{self, PaperView, Scroll},
@@ -74,6 +75,8 @@ pub struct Reader {
     loading: Option<Task<()>>,
     /// Figure downloads for the open paper; dropped (stopped) when another paper opens.
     figures: Option<Task<()>>,
+    /// Formula rendering for the open paper; dropped (stopped) when another paper opens.
+    math: Option<Task<()>>,
     /// The bottom panel, reserved for the prompt terminal (an empty placeholder in Phase 1).
     panel_open: bool,
     panel_height: Pixels,
@@ -113,6 +116,7 @@ impl Reader {
             store,
             loading: None,
             figures: None,
+            math: None,
             panel_open: false,
             panel_height: px(200.),
             resizing_panel: false,
@@ -215,10 +219,20 @@ impl Reader {
                             started.elapsed()
                         );
                         this.history.opened(paper.meta.id.clone());
+                        let items_for_math = items.clone();
                         let view = cx.new(|_| PaperView::new(items, images));
                         if perf::enabled() {
                             perf::after_open(view.clone(), started, window);
                         }
+                        let math_color = Theme::for_window(window).text_rgb();
+                        this.math = Some(render_formulas(
+                            paper_view::display_formulas(&items_for_math),
+                            math_color,
+                            view.clone(),
+                            store.clone(),
+                            window,
+                            cx,
+                        ));
                         this.figures = Some(download_figures(
                             paper.meta.id,
                             missing,
@@ -434,6 +448,50 @@ impl Reader {
             View::Paper { view, .. } => div().flex_1().min_h_0().child(view.clone()),
         }
     }
+}
+
+/// Renders each display equation (or loads it from the cache) after the paper is on screen, so
+/// opening stays fast; each replaces its LaTeX text as soon as it's ready.
+fn render_formulas(
+    latexes: Vec<String>,
+    color: u32,
+    view: Entity<PaperView>,
+    store: Arc<Store>,
+    window: &Window,
+    cx: &mut Context<Reader>,
+) -> Task<()> {
+    cx.spawn_in(window, async move |_, cx| {
+        let (started, total) = (Instant::now(), latexes.len());
+        let mut rendered_count = 0;
+        for latex in latexes {
+            let style = math::Style {
+                display: true,
+                size: 15.,
+                color,
+            };
+            let (store, source) = (store.clone(), latex.clone());
+            let rendered =
+                tokio_bridge::spawn(async move { formulas::render(&store, &source, &style).await })
+                    .await;
+            if let Some(r) = rendered {
+                let formula = paper_view::Formula {
+                    image: Arc::new(gpui::Image::from_bytes(
+                        gpui::ImageFormat::Svg,
+                        r.svg.into_bytes(),
+                    )),
+                    width: r.width,
+                    height: r.height,
+                };
+                let key = paper_view::formula_key(&latex, true);
+                view.update(cx, |view, cx| view.formula_ready(key, formula, cx));
+                rendered_count += 1;
+            }
+        }
+        eprintln!(
+            "rendered {rendered_count} of {total} equations in {:?}",
+            started.elapsed()
+        );
+    })
 }
 
 /// Downloads each missing figure once (the client's rate limit spaces them) into the cache, and

@@ -40,6 +40,34 @@ pub struct Figure {
 /// Figure images by URL. gpui decodes them off the UI thread when first drawn.
 pub type Images = HashMap<String, Arc<Image>>;
 
+/// A rendered formula and its size in px (1 Typst point = 1 px at zoom 1).
+#[derive(Clone)]
+pub struct Formula {
+    pub image: Arc<Image>,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Rendered formulas by [`formula_key`]. Formulas not in here show as LaTeX text.
+pub type Formulas = HashMap<String, Formula>;
+
+pub fn formula_key(latex: &str, display: bool) -> String {
+    format!("{}:{latex}", if display { "display" } else { "inline" })
+}
+
+/// Each display equation's LaTeX once, in reading order.
+pub fn display_formulas(items: &[Item]) -> Vec<String> {
+    let mut latexes: Vec<String> = Vec::new();
+    for item in items {
+        if let Item::Math { latex, .. } = item
+            && !latexes.iter().any(|l| l == latex.as_ref())
+        {
+            latexes.push(latex.to_string());
+        }
+    }
+    latexes
+}
+
 pub enum Item {
     Title {
         title: SharedString,
@@ -208,7 +236,7 @@ pub fn figure_image(src: &str, bytes: Vec<u8>) -> Option<Arc<Image>> {
         ImageFormat::Jpeg
     } else if bytes.starts_with(b"GIF8") {
         ImageFormat::Gif
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(&b"WEBP"[..]) {
         ImageFormat::Webp
     } else if start.starts_with(b"<svg") || start.starts_with(b"<?xml") {
         ImageFormat::Svg
@@ -258,6 +286,7 @@ pub struct PaperView {
     zoom: f32,
     /// Figures loaded from the cache; the rest show placeholders until downloaded.
     images: Arc<Images>,
+    formulas: Arc<Formulas>,
     list: ListState,
 }
 
@@ -268,6 +297,7 @@ impl PaperView {
             items,
             zoom: 1.0,
             images: Arc::new(images),
+            formulas: Arc::default(),
             list,
         }
     }
@@ -307,6 +337,11 @@ impl PaperView {
         self.list.is_scrolled_to_end() == Some(true)
     }
 
+    pub fn formula_ready(&mut self, key: String, formula: Formula, cx: &mut Context<Self>) {
+        Arc::make_mut(&mut self.formulas).insert(key, formula);
+        cx.notify();
+    }
+
     pub fn figure_ready(&mut self, src: String, image: Arc<Image>, cx: &mut Context<Self>) {
         Arc::make_mut(&mut self.images).insert(src, image);
         cx.notify();
@@ -317,6 +352,7 @@ impl Render for PaperView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let items = self.items.clone();
         let images = self.images.clone();
+        let formulas = self.formulas.clone();
         let zoom = self.zoom;
         list(self.list.clone(), move |ix, window, _cx| {
             let theme = Theme::for_window(window);
@@ -329,7 +365,7 @@ impl Render for PaperView {
                     div()
                         .w(px(COLUMN_WIDTH))
                         .max_w_full()
-                        .child(render_item(&items[ix], &images, theme, zoom)),
+                        .child(render_item(&items[ix], &images, &formulas, theme, zoom)),
                 )
                 .into_any_element()
         })
@@ -343,7 +379,13 @@ fn styled(rich: &Rich) -> StyledText {
         .with_font_family_overrides(rich.mono.iter().map(|r| (r.clone(), MONO_FONT.into())))
 }
 
-fn render_item(item: &Item, images: &Images, theme: Theme, zoom: f32) -> AnyElement {
+fn render_item(
+    item: &Item,
+    images: &Images,
+    formulas: &Formulas,
+    theme: Theme,
+    zoom: f32,
+) -> AnyElement {
     let block = div()
         .pb(px(14.))
         .text_size(px(15. * zoom))
@@ -456,8 +498,9 @@ fn render_item(item: &Item, images: &Images, theme: Theme, zoom: f32) -> AnyElem
             .flex()
             .items_center()
             .gap_3()
-            .child(
-                div()
+            .child(match formulas.get(&formula_key(latex, true)) {
+                Some(formula) => display_formula(formula, zoom),
+                None => div()
                     .flex_1()
                     .min_w_0()
                     .px_3()
@@ -466,8 +509,9 @@ fn render_item(item: &Item, images: &Images, theme: Theme, zoom: f32) -> AnyElem
                     .bg(theme.surface)
                     .font_family(MONO_FONT)
                     .text_size(px(13. * zoom))
-                    .child(latex.clone()),
-            )
+                    .child(latex.clone())
+                    .into_any_element(),
+            })
             .children(
                 number
                     .clone()
@@ -487,6 +531,24 @@ fn render_item(item: &Item, images: &Images, theme: Theme, zoom: f32) -> AnyElem
             .child(div().flex_1().min_w_0().child(styled(rich)))
             .into_any_element(),
     }
+}
+
+/// A display equation, centred; scaled down to fit the column if it's wider (numbers stay visible).
+fn display_formula(formula: &Formula, zoom: f32) -> AnyElement {
+    let room = COLUMN_WIDTH - 48.;
+    let scale = zoom.min(room / formula.width.max(1.));
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .justify_center()
+        .child(
+            img(ImageSource::Image(formula.image.clone()))
+                .w(px(formula.width * scale))
+                .h(px(formula.height * scale))
+                .object_fit(ObjectFit::Contain),
+        )
+        .into_any_element()
 }
 
 /// The figure from its cached bytes, fitted inside a box of the page's aspect ratio without
