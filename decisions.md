@@ -55,7 +55,7 @@ the web side myself first.
 
 - Most of the increase is Typst's own code. Its bibliography, syntax-highlighting and image modules
   can't be switched off.
-- The 1.3 MB font (New Computer Modern Math, GUST licence) is also used for `\text{…}`. The GPL-licensed
+- The 1.4 MB font (New Computer Modern Math Book since D14, GUST licence) is also used for `\text{…}`. The GPL-licensed
   text font is not bundled.
 - **If size matters later:** D9's alternative (our own MathML renderer) removes Typst entirely.
 
@@ -69,6 +69,20 @@ the web side myself first.
 
 ### D13. Formulas render again on zoom and light/dark changes
 - Each zoom level and theme gets its own sharp picture, cached per size and colour.
+
+## 2026-11-29: round 3 (math in captions, bolder math)
+
+### D14. Bolder math: the font's Book weight, not a stroke
+- **Chosen:** bundle New Computer Modern Math **Book** in place of Regular. It has the same family
+  name and metrics, and it is the heavier weight the font's authors made for screens.
+- **Considered:**
+  - A thin text stroke in Typst (`#set text(stroke: …)`). The stroke is in points, so it doesn't
+    scale with the formula, it thickens joins unevenly, and it grows the glyphs past their measured
+    bounds.
+  - Bundling both weights (2.7 MB) to switch later. Not needed.
+- **Measured** at 15 pt, rasterized at 8×: 13.6% more ink over five sample formulas, identical
+  widths and baselines, nothing clipped. Fixture coverage unchanged (450 of 452).
+- **Undo:** put `NewCMMath-Regular.otf` back (from `typst-assets` 0.15.1) and bump `RENDER_VERSION`.
 
 ## 2026-11-29: round 2 (input, figures, cache, web shell)
 
