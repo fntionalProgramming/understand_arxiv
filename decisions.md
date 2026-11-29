@@ -3,6 +3,102 @@
 Choices made without asking, for you to review. Newest first. Each entry says what was chosen,
 what else was considered, why, and how to undo it.
 
+## Status of round 2 branches (not merged into `main` yet)
+
+Each branch builds on the one before it, so `try/math` contains all five. Try that one:
+
+```sh
+git switch try/math
+cargo run --release -p app -- 2402.08954        # Mac app: real link field, figures from cache
+cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
+```
+
+| Branch | What it adds | Checked |
+|---|---|---|
+| `try/cache` | Versioned cache: files in `cache/v1/`, IndexedDB in the browser | Native run plus tests. The browser path type-checks but hasn't run |
+| `try/figures` | Figures cached as bytes and drawn from them | Native: 4 figures cached as PNG bytes. Not yet seen in a browser |
+| `try/input` | Real gpui link field; paste no longer opens; Open paper button | Simulated-keystroke tests (type, select all, copy, cut, paste, Return) |
+| `try/web-shell` | HTML bar in the browser, gpui draws only the paper | wasm build, lint and a JS syntax check. **Not opened in a browser** |
+| `try/math` (on top of `try/web-shell`) | Real math rendering (Typst): display and inline formulas | Fixture test: 450 of 452 formulas render. Mac runs: DDPM, Transformer. **Not yet seen on screen** |
+
+Say "merge" once you've tried them, or turn on Safari's remote automation (D8) and I'll check
+the web side myself first.
+
+## 2026-11-29: math rendering
+
+### D9. Typst's math engine, with mitex converting LaTeX
+- **Chosen:** `crates/math` converts LaTeX to Typst math with mitex and lays it out with Typst
+  (TeX-quality, pure Rust). It writes SVG, and gpui draws that as an image.
+- **Considered:**
+  - Our own MathML renderer (best long-term fit, but a TeX layout engine of 1,500+ lines).
+  - Unicode approximations (no fractions or roots).
+  - The `katex` crate (needs a C JavaScript engine).
+- **Coverage:** 450 of 452 formulas in the fixtures render. The 2 failures use `\textsc`, and are
+  shown as LaTeX instead.
+- **Speed:** DDPM's 126 unique formulas render in 0.55 s in the background, and come from the cache
+  in 4.5 ms after that.
+- **Undo:** remove `crates/math` and the `render_formulas` task; formulas go back to monospace LaTeX.
+
+### D10. Accepted: a small assembly shim under Typst
+- Typst's evaluator depends on `stacker`, which uses `psm` to build a few hundred lines of assembly
+  with the system C compiler, so the stack can grow during deep recursion. No C library is linked,
+  and nothing is built for wasm.
+- It can't be removed without forking Typst. This is the only C-toolchain use in the app.
+
+### D11. Size cost: bundle one font instead of Typst's 9.6 MB set
+- Measured, release builds:
+
+  | Build | Before math | With math |
+  |---|---|---|
+  | Mac binary | 17.5 MB | **58.5 MB** |
+  | Web bundle | 13.2 MB | **39.0 MB** (14.7 MB gzipped) |
+
+- Most of the increase is Typst's own code. Its bibliography, syntax-highlighting and image modules
+  can't be switched off.
+- The 1.4 MB font (New Computer Modern Math Book since D14, GUST licence) is also used for `\text{…}`. The GPL-licensed
+  text font is not bundled.
+- **If size matters later:** D9's alternative (our own MathML renderer) removes Typst entirely.
+
+### D12. Inline math as wrapped word and formula pieces
+- gpui text can't hold images. A paragraph or list item with math is therefore laid out as pieces
+  that wrap like text: words with their styles, plus formula images. Every piece hangs its baseline
+  on the bottom of its line, using gpui's own baseline rule and the real font metrics.
+- Paragraphs without math are unchanged.
+- **Known limits:** selecting text inside these paragraphs will need extra work later. (Inline math
+  in captions, table cells, notes and headings: done in D15.)
+
+### D13. Formulas render again on zoom and light/dark changes
+- Each zoom level and theme gets its own sharp picture, cached per size and colour.
+
+## 2026-11-29: round 3 (math in captions, bolder math)
+
+### D14. Bolder math: the font's Book weight, not a stroke
+- **Chosen:** bundle New Computer Modern Math **Book** in place of Regular. It has the same family
+  name and metrics, and it is the heavier weight the font's authors made for screens.
+- **Considered:**
+  - A thin text stroke in Typst (`#set text(stroke: …)`). The stroke is in points, so it doesn't
+    scale with the formula, it thickens joins unevenly, and it grows the glyphs past their measured
+    bounds.
+  - Bundling both weights (2.7 MB) to switch later. Not needed.
+- **Measured** at 15 pt, rasterized at 8×: 13.6% more ink over five sample formulas, identical
+  widths and baselines, nothing clipped. Fixture coverage unchanged (450 of 452).
+- **Undo:** put `NewCMMath-Regular.otf` back (from `typst-assets` 0.15.1) and bump `RENDER_VERSION`.
+
+### D15. Inline math everywhere text appears, each text size with its own pictures
+- **The report:** "below 3.2.2, a small description with LaTeX rendering missing" in *Attention Is
+  All You Need*. The Figure 2 caption there has no math. The small text is footnote 4, shown just
+  above the 3.2.2 heading: its `q`, `k` and `q·k = Σ qᵢkᵢ` were raw LaTeX, because only paragraphs
+  and list items used the word/formula flow (D12).
+- **Chosen:** figure and table captions, table cells, footnotes, references and headings all use
+  the same `Body` as paragraphs. A flow carries its text type (size, line height) and sets it
+  itself, so its words, its formulas and its baseline can't disagree. One collector,
+  `paper_view::formulas`, walks every text, so everything it finds is rendered.
+- **Considered:** drawing the 15 px pictures scaled down to 13 px in captions. gpui rasterizes an
+  SVG once at its own size and then scales the bitmap, so that would be softer (and headings would
+  be scaled *up*). Each size is rendered instead (13 px for captions, 16–21 px for headings),
+  cached per size like the zoom levels (D13). A formula used at two sizes renders twice.
+- **Undo:** make `body()` return `Body::Text` for the small types; their math goes back to LaTeX.
+
 ## 2026-11-29: round 2 (input, figures, cache, web shell)
 
 ### D1. The HTML shell is for the web build only; the Mac app stays all gpui

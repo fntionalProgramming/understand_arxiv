@@ -77,9 +77,9 @@ pub struct Reader {
     figures: Option<Task<()>>,
     /// Formula rendering for the open paper; dropped (stopped) when another paper opens.
     math: Option<Task<()>>,
-    /// The open paper's formulas (LaTeX, display?), rendered again when the zoom or the
-    /// light/dark appearance changes.
-    formula_list: Arc<Vec<(String, bool)>>,
+    /// The open paper's formulas, rendered again when the zoom or the light/dark appearance
+    /// changes.
+    formula_list: Arc<Vec<paper_view::FormulaRef>>,
     /// The bottom panel, reserved for the prompt terminal (an empty placeholder in Phase 1).
     panel_open: bool,
     panel_height: Pixels,
@@ -233,17 +233,7 @@ impl Reader {
                         if perf::enabled() {
                             perf::after_open(view.clone(), started, window);
                         }
-                        // Display equations first, then inline ones in reading order.
-                        let formulas: Vec<_> = paper_view::display_formulas(&items_for_math)
-                            .into_iter()
-                            .map(|latex| (latex, true))
-                            .chain(
-                                paper_view::inline_formulas(&items_for_math)
-                                    .into_iter()
-                                    .map(|latex| (latex, false)),
-                            )
-                            .collect();
-                        this.formula_list = Arc::new(formulas);
+                        this.formula_list = Arc::new(paper_view::formulas(&items_for_math));
                         this.figures = Some(download_figures(
                             paper.meta.id,
                             missing,
@@ -465,29 +455,30 @@ impl Reader {
 /// Renders each formula (or loads it from the cache) after the paper is on screen, so opening
 /// stays fast; each replaces its LaTeX text as soon as it's ready.
 fn render_formulas(
-    latexes: Arc<Vec<(String, bool)>>,
+    wanted: Arc<Vec<paper_view::FormulaRef>>,
     color: u32,
-    size: f32,
+    zoom: f32,
     view: Entity<PaperView>,
     store: Arc<Store>,
     window: &Window,
     cx: &mut Context<Reader>,
 ) -> Task<()> {
     cx.spawn_in(window, async move |_, cx| {
-        let (started, total) = (Instant::now(), latexes.len());
+        let (started, total) = (Instant::now(), wanted.len());
         let mut rendered_count = 0;
-        for (latex, display) in latexes.iter().cloned() {
+        for formula in wanted.iter() {
+            let size = formula.size * zoom;
             let style = math::Style {
-                display,
+                display: formula.display,
                 size,
                 color,
             };
-            let (store, source) = (store.clone(), latex.clone());
+            let (store, source) = (store.clone(), formula.latex.clone());
             let rendered =
                 tokio_bridge::spawn(async move { formulas::render(&store, &source, &style).await })
                     .await;
             if let Some(r) = rendered {
-                let formula = paper_view::Formula {
+                let picture = paper_view::Formula {
                     image: Arc::new(gpui::Image::from_bytes(
                         gpui::ImageFormat::Svg,
                         r.svg.into_bytes(),
@@ -497,8 +488,8 @@ fn render_formulas(
                     baseline: r.baseline,
                     size,
                 };
-                let key = paper_view::formula_key(&latex, display);
-                view.update(cx, |view, cx| view.formula_ready(key, formula, cx));
+                let key = formula.key();
+                view.update(cx, |view, cx| view.formula_ready(key, picture, cx));
                 rendered_count += 1;
             }
         }
@@ -571,11 +562,11 @@ impl Reader {
             return;
         };
         let color = Theme::for_window(window).text_rgb();
-        let size = paper_view::BODY_SIZE * view.read(cx).zoom_level();
+        let zoom = view.read(cx).zoom_level();
         let formulas = self.formula_list.clone();
         let store = self.store.clone();
         self.math = Some(render_formulas(
-            formulas, color, size, view, store, window, cx,
+            formulas, color, zoom, view, store, window, cx,
         ));
     }
 

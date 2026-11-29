@@ -139,8 +139,9 @@ struct Fonts {
     fonts: Vec<Font>,
 }
 
-/// The one font formulas use (see `fonts/README.md`).
-const MATH_FONT: &[u8] = include_bytes!("../fonts/NewCMMath-Regular.otf");
+/// The one font formulas use (see `fonts/README.md`): the Book weight, a little heavier than
+/// Regular, so formulas hold their own next to the screen's body text.
+const MATH_FONT: &[u8] = include_bytes!("../fonts/NewCMMath-Book.otf");
 
 /// Fonts and the standard library are loaded once and shared by every formula.
 static FONTS: LazyLock<Fonts> = LazyLock::new(|| {
@@ -303,6 +304,16 @@ mod tests {
         // A fraction's baseline is below its bar: the denominator straddles it.
         let (below, frac) = depth(r"\frac{a}{b}");
         assert!(below > 3. && frac.baseline > frac.height / 2., "{frac:?}");
+    }
+
+    #[test]
+    fn formulas_use_the_book_weight() {
+        let weights: Vec<u16> = FONTS
+            .fonts
+            .iter()
+            .map(|f| f.info().variant.weight.to_number())
+            .collect();
+        assert_eq!(weights, [450]);
     }
 
     #[test]
