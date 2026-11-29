@@ -69,7 +69,35 @@ impl Parser {
                     self.push(id, BlockKind::Paragraph(spans));
                 }
             }
+            "table" if class(e, "ltx_equationgroup") => {
+                for body in el.children().filter_map(ElementRef::wrap) {
+                    self.display_math(body);
+                }
+            }
+            "table" if class(e, "ltx_equation") => self.display_math(el),
             _ => self.children(el),
+        }
+    }
+
+    /// One equation (a table, or one `tbody` of an aligned group). Each row's cells hold pieces
+    /// of the LaTeX (`lhs`, `= rhs`); rows are joined with `\\` as in the source environment.
+    fn display_math(&mut self, el: ElementRef) {
+        let mut rows = Vec::new();
+        let mut number = None;
+        for row in descendants(el, "tr") {
+            let cells: Vec<_> = descendants(row, "math")
+                .filter_map(|m| m.value().attr("alttext"))
+                .collect();
+            if !cells.is_empty() {
+                rows.push(cells.join(" "));
+            }
+            let tag = descendants(row, "span").find(|s| class(s.value(), "ltx_tag_equation"));
+            number = number.or_else(|| tag.map(|t| squash(&t.text().collect::<String>())));
+        }
+        if !rows.is_empty() {
+            let id = self.id_of(el);
+            let latex = rows.join(" \\\\\n");
+            self.push(id, BlockKind::DisplayMath { latex, number });
         }
     }
 
@@ -158,6 +186,12 @@ impl Parser {
         *n += 1;
         format!("{parent}.b{n}")
     }
+}
+
+fn descendants<'a>(el: ElementRef<'a>, name: &'a str) -> impl Iterator<Item = ElementRef<'a>> {
+    el.descendants()
+        .filter_map(ElementRef::wrap)
+        .filter(move |d| d.value().name() == name)
 }
 
 fn class(e: &Element, name: &str) -> bool {

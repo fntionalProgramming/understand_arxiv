@@ -108,3 +108,37 @@ fn front_matter_and_navigation_are_skipped() {
             .any(|b| b.plain_text() == "Attention Is All You Need")
     );
 }
+
+fn display_math<'a>(doc: &'a Document, id: &str) -> (&'a str, Option<&'a str>) {
+    match &block(doc, id).kind {
+        BlockKind::DisplayMath { latex, number } => (latex, number.as_deref()),
+        other => panic!("{id} is not display math: {other:?}"),
+    }
+}
+
+#[test]
+fn single_equation_keeps_latex_and_number() {
+    let doc = parse("1706.03762v7");
+    let (latex, number) = display_math(&doc, "S3.E1");
+    assert_eq!(
+        latex,
+        r"\mathrm{Attention}(Q,K,V)=\mathrm{softmax}(\frac{QK^{T}}{\sqrt{d_{k}}})V"
+    );
+    assert_eq!(number, Some("(1)"));
+}
+
+#[test]
+fn aligned_group_gives_one_block_per_equation() {
+    let doc = parse("2006.11239v2");
+    let (latex, number) = display_math(&doc, "S2.E1");
+    assert!(
+        latex.starts_with(r"\displaystyle p_{\theta}(\mathbf{x}_{0:T}) \displaystyle\coloneqq")
+    );
+    assert_eq!(number, Some("(1)"));
+    let count = doc
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.kind, BlockKind::DisplayMath { .. }))
+        .count();
+    assert_eq!(count, 26, "DDPM numbers its equations (1)–(26)");
+}
