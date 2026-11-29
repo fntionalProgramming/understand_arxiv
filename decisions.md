@@ -29,6 +29,30 @@ cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
 Say "merge" once you've tried `try/round3`, or turn on Safari's remote automation (D8) and I'll
 check the web side myself first.
 
+## 2026-11-30: tables (`try/tables`, on top of `try/round3`)
+
+### T3. Tables keep merged cells, headers and rules
+- **Chosen:** no more "too complex" placeholder.
+  - Each top-level `ltx_tabular` in a table float becomes a grid of cells, with rowspan/colspan, header
+    (`th`, `ltx_th`, `thead`), alignment, and thin or thick horizontal rules (`ltx_border_t/b`,
+    `_tt/_bb`).
+  - A tabular nested in a cell stays part of that cell's text.
+  - Drawn with gpui's CSS grid (columns `minmax(min-content, 1fr)`), so merged cells span as in the
+    paper.
+- **Result:** Transformer Table 3 (rowspans) and Llama 2's tables now render. Llama 2 has exactly its
+  53 non-empty top-level tabulars. Checked by eye in offscreen screenshots.
+- **Known issue:** a table slightly wider than the column scrolls sideways inside its box, but gpui
+  shows no scrollbar, so the last column looks cut off (Llama 2 Table 1's LR column). Possible fixes:
+  shrink wide tables to fit, or draw a scroll hint.
+
+### T4. File format 2, and old papers rebuilt from their saved HTML
+- **Format:** a table is a pipe table (a merged cell padded with empty cells across its columns),
+  with its cells' layout in the block's JSON attributes; defaults are left out.
+- **Migration:** a format-1 file is reported as outdated. The app rebuilds it from the
+  `source.html` kept beside it (no download), keeps the metadata, and saves it as format 2. Without
+  that HTML it's fetched again.
+- Checked on the real cache: the Transformer paper was migrated on open.
+
 ## 2026-11-29: round 3 (bolder math, math in captions, contents, white figures)
 
 ### D14. Bolder math: the font's Book weight, not a stroke
