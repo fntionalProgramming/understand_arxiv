@@ -272,3 +272,37 @@ fn citations_and_footnote_marks_resolve_to_blocks() {
         }
     }
 }
+
+#[test]
+fn inline_content_never_spans_lines() {
+    fn check(spans: &[Span], name: &str) {
+        for span in spans {
+            match span {
+                Span::Text(t) | Span::Math(t) => assert!(!t.contains('\n'), "{name}: {t:?}"),
+                Span::Emph(inner) | Span::Strong(inner) => check(inner, name),
+                Span::Cite { text, .. } | Span::Ref { text, .. } | Span::Url { text, .. } => {
+                    assert!(!text.contains('\n'), "{name}: {text:?}")
+                }
+            }
+        }
+    }
+    for name in FIXTURES {
+        for b in &parse(name).blocks {
+            match &b.kind {
+                BlockKind::Table { caption, rows } => {
+                    check(caption, name);
+                    for cell in rows.iter().flatten().flatten() {
+                        check(cell, name);
+                    }
+                }
+                BlockKind::Heading { spans, .. }
+                | BlockKind::Paragraph(spans)
+                | BlockKind::ListItem { spans, .. }
+                | BlockKind::Footnote { spans, .. }
+                | BlockKind::Reference { spans, .. }
+                | BlockKind::Figure { caption: spans, .. } => check(spans, name),
+                BlockKind::DisplayMath { .. } => {}
+            }
+        }
+    }
+}

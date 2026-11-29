@@ -288,8 +288,12 @@ impl Parser {
         let italic =
             matches!(e.name(), "em" | "i") || class(e, "ltx_emph") || class(e, "ltx_font_italic");
         match e.name() {
+            // A newline in math is just a space to TeX; keeping inline math on one line keeps
+            // table rows and captions one line each in the Markdown file.
             "math" => out.push(Span::Math(
-                e.attr("alttext").unwrap_or_default().to_string(),
+                e.attr("alttext")
+                    .unwrap_or_default()
+                    .replace(['\n', '\r'], " "),
             )),
             "a" => out.push(link(el)),
             "br" => out.push(Span::Text(" ".into())),
