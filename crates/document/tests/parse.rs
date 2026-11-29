@@ -195,3 +195,80 @@ fn simple_tables_are_grids_and_merged_cells_are_placeholders() {
         .expect("a simple table");
     assert!(grid.len() > 1 && grid.iter().all(|row| !row.is_empty()));
 }
+
+#[test]
+fn list_items_are_blocks_with_marker_and_depth() {
+    let doc = parse("1706.03762v7");
+    let b = block(&doc, "S3.I1.i1");
+    let BlockKind::ListItem { depth, marker, .. } = &b.kind else {
+        panic!("S3.I1.i1 is not a list item");
+    };
+    assert_eq!((*depth, marker.as_str()), (0, "•"));
+    assert!(
+        b.plain_text()
+            .starts_with("In \"encoder-decoder attention\" layers")
+    );
+}
+
+#[test]
+fn footnotes_follow_the_block_that_marks_them() {
+    let doc = parse("1706.03762v7");
+    let at = doc.blocks.iter().position(|b| b.id == "footnote1").unwrap();
+    let BlockKind::Footnote { mark, .. } = &doc.blocks[at].kind else {
+        panic!("footnote1 is not a footnote");
+    };
+    assert!(
+        doc.blocks[at]
+            .plain_text()
+            .starts_with("To illustrate why the dot products get large")
+    );
+    let BlockKind::Paragraph(spans) = &doc.blocks[at - 1].kind else {
+        panic!("block before footnote1 is not a paragraph");
+    };
+    assert!(spans.contains(&Span::Ref {
+        target: "footnote1".into(),
+        text: mark.clone()
+    }));
+}
+
+#[test]
+fn references_have_label_and_text() {
+    let doc = parse("1706.03762v7");
+    let b = block(&doc, "bib.bib1");
+    let BlockKind::Reference { label, .. } = &b.kind else {
+        panic!("bib.bib1 is not a reference");
+    };
+    assert_eq!(label, "[1]");
+    assert_eq!(
+        b.plain_text(),
+        "Jimmy Lei Ba, Jamie Ryan Kiros, and Geoffrey E Hinton. Layer normalization. arXiv preprint arXiv:1607.06450, 2016."
+    );
+}
+
+#[test]
+fn citations_and_footnote_marks_resolve_to_blocks() {
+    fn targets<'a>(spans: &'a [Span], out: &mut Vec<&'a str>) {
+        for span in spans {
+            match span {
+                Span::Cite { target, .. } => out.push(target),
+                Span::Ref { target, .. } if target.starts_with("footnote") => out.push(target),
+                Span::Emph(inner) | Span::Strong(inner) => targets(inner, out),
+                _ => {}
+            }
+        }
+    }
+    for name in FIXTURES {
+        let doc = parse(name);
+        let ids: HashSet<_> = doc.blocks.iter().map(|b| b.id.as_str()).collect();
+        let mut found = Vec::new();
+        for b in &doc.blocks {
+            if let BlockKind::Paragraph(spans) | BlockKind::ListItem { spans, .. } = &b.kind {
+                targets(spans, &mut found);
+            }
+        }
+        assert!(!found.is_empty(), "{name}: no citations found");
+        for target in found {
+            assert!(ids.contains(target), "{name}: dangling target {target}");
+        }
+    }
+}

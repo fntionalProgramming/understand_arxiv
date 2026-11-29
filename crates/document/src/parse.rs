@@ -44,6 +44,12 @@ struct Parser {
     blocks: Vec<Block>,
     /// Per-parent counters for blocks without their own id.
     derived: HashMap<String, usize>,
+    /// Footnotes found inline, emitted right after the block that marks them.
+    footnotes: Vec<Block>,
+    /// Nesting depth of the list being walked.
+    list_depth: u8,
+    /// The list item (id, marker) whose first paragraph becomes its text.
+    open_item: Option<(String, String)>,
 }
 
 impl Parser {
@@ -64,11 +70,33 @@ impl Parser {
             "h2" | "h3" | "h4" | "h5" | "h6" if class(e, "ltx_title") => self.heading(el),
             "p" if class(e, "ltx_p") => {
                 let spans = finish(self.inline(el));
-                if !spans.is_empty() {
+                if let Some((id, marker)) = self.open_item.take() {
+                    let depth = self.list_depth.saturating_sub(1);
+                    self.push(
+                        id,
+                        BlockKind::ListItem {
+                            depth,
+                            marker,
+                            spans,
+                        },
+                    );
+                } else if !spans.is_empty() {
                     let id = self.id_of(el);
                     self.push(id, BlockKind::Paragraph(spans));
                 }
             }
+            "ul" | "ol" => {
+                self.list_depth += 1;
+                for item in el.children().filter_map(ElementRef::wrap) {
+                    if class(item.value(), "ltx_item") {
+                        self.list_item(item);
+                    } else {
+                        self.block(item);
+                    }
+                }
+                self.list_depth -= 1;
+            }
+            "li" if class(e, "ltx_bibitem") => self.reference(el),
             "table" if class(e, "ltx_equationgroup") => {
                 for body in el.children().filter_map(ElementRef::wrap) {
                     self.display_math(body);
@@ -109,6 +137,82 @@ impl Parser {
             let latex = rows.join(" \\\\\n");
             self.push(id, BlockKind::DisplayMath { latex, number });
         }
+    }
+
+    fn list_item(&mut self, item: ElementRef) {
+        let marker = item
+            .children()
+            .filter_map(ElementRef::wrap)
+            .find(|c| class(c.value(), "ltx_tag"))
+            .map(|tag| squash(&tag.text().collect::<String>()))
+            .unwrap_or_else(|| "•".to_string());
+        let id = self.id_of(item);
+        let outer = self.open_item.replace((id, marker));
+        self.children(item);
+        // An item without any paragraph (e.g. only a nested list) still gets its block.
+        if let Some((id, marker)) = self.open_item.take() {
+            let depth = self.list_depth - 1;
+            let spans = Vec::new();
+            self.push(
+                id,
+                BlockKind::ListItem {
+                    depth,
+                    marker,
+                    spans,
+                },
+            );
+        }
+        self.open_item = outer;
+    }
+
+    /// A bibliography entry: its printed label, then its blocks (authors, title, venue).
+    fn reference(&mut self, el: ElementRef) {
+        let mut label = String::new();
+        let mut spans = Vec::new();
+        for child in el.children().filter_map(ElementRef::wrap) {
+            if class(child.value(), "ltx_tag") {
+                label = squash(&child.text().collect::<String>());
+            } else if class(child.value(), "ltx_bibblock") {
+                spans.push(Span::Text(" ".into()));
+                spans.extend(self.inline(child));
+            }
+        }
+        let id = self.id_of(el);
+        let spans = finish(spans);
+        self.push(id, BlockKind::Reference { label, spans });
+    }
+
+    /// Leaves a `Ref` mark inline and queues the footnote's own block.
+    fn footnote(&mut self, el: ElementRef, out: &mut Vec<Span>) {
+        let mark = descendants(el, "sup")
+            .find(|s| class(s.value(), "ltx_note_mark"))
+            .map(|s| squash(&s.text().collect::<String>()))
+            .unwrap_or_default();
+        let mut spans = Vec::new();
+        if let Some(content) =
+            descendants(el, "span").find(|s| class(s.value(), "ltx_note_content"))
+        {
+            for node in content.children() {
+                match ElementRef::wrap(node) {
+                    Some(c)
+                        if ["ltx_note_mark", "ltx_tag", "ltx_note_type"]
+                            .iter()
+                            .any(|name| class(c.value(), name)) => {}
+                    Some(c) => self.inline_element(c, &mut spans),
+                    None => push_node_text(node.value(), &mut spans),
+                }
+            }
+        }
+        let id = self.id_of(el);
+        out.push(Span::Ref {
+            target: id.clone(),
+            text: mark.clone(),
+        });
+        let spans = finish(spans);
+        self.footnotes.push(Block {
+            id,
+            kind: BlockKind::Footnote { mark, spans },
+        });
     }
 
     /// A float: a table if it holds a tabular, a figure if it holds images, else walked into.
@@ -189,7 +293,8 @@ impl Parser {
             )),
             "a" => out.push(link(el)),
             "br" => out.push(Span::Text(" ".into())),
-            // shortcut: footnote content is skipped until footnote blocks are parsed.
+            _ if class(e, "ltx_role_footnote") => self.footnote(el, out),
+            // Other notes (footnote marks repeated in the author list) carry nothing new.
             _ if class(e, "ltx_note") => {}
             _ if bold && italic => out.push(Span::Strong(vec![Span::Emph(self.inline(el))])),
             _ if bold => out.push(Span::Strong(self.inline(el))),
@@ -200,6 +305,7 @@ impl Parser {
 
     fn push(&mut self, id: String, kind: BlockKind) {
         self.blocks.push(Block { id, kind });
+        self.blocks.append(&mut self.footnotes);
     }
 
     fn id_of(&mut self, el: ElementRef) -> String {
