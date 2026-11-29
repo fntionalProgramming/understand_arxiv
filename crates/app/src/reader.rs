@@ -212,6 +212,8 @@ impl Reader {
             .border_b_1()
             .border_color(theme.divider)
             .bg(theme.surface)
+            // The title bar is transparent, so this bar is what the user drags the window by.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
             .child(
                 div()
                     .flex_1()
@@ -222,7 +224,10 @@ impl Reader {
                     .text_color(theme.text)
                     .child(title),
             )
-            .child(self.input_field(theme, px(320.)))
+            // The empty state has its own, centered input: show only one.
+            .when(!matches!(self.view, View::Empty), |bar| {
+                bar.child(self.input_field(theme, px(320.)))
+            })
     }
 
     fn input_field(&self, theme: Theme, width: gpui::Pixels) -> impl IntoElement {
