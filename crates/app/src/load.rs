@@ -4,7 +4,7 @@
 
 use arxiv::{ArxivError, ArxivId, Client, IdError, parse_id};
 use document::{ParseError, parse_html};
-use store::{Paper, Store, StoreError};
+use store::{FormatError, Paper, Store, StoreError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
@@ -43,12 +43,16 @@ pub async fn open(
     input: &str,
 ) -> Result<(Paper, Origin), LoadError> {
     let id = parse_id(input)?;
-    if opens_offline(&id, store).await {
-        return Ok((store.read(&id).await?, Origin::Saved));
+    if opens_offline(&id, store).await
+        && let Some(paper) = read_saved(store, &id).await?
+    {
+        return Ok((paper, Origin::Saved));
     }
     let meta = client.fetch_meta(&id).await?;
-    if store.has(&meta.id).await {
-        return Ok((store.read(&meta.id).await?, Origin::Saved));
+    if store.has(&meta.id).await
+        && let Some(paper) = read_saved(store, &meta.id).await?
+    {
+        return Ok((paper, Origin::Saved));
     }
     let html = client.fetch_html(&meta.id).await?;
     // Keep the raw HTML even if parsing fails, so a parser fix never needs a re-download.
@@ -69,16 +73,20 @@ pub async fn open(
     input: &str,
 ) -> Result<(Paper, Origin), LoadError> {
     let id = parse_id(input)?;
-    if opens_offline(&id, store).await {
-        return Ok((store.read(&id).await?, Origin::Saved));
+    if opens_offline(&id, store).await
+        && let Some(paper) = read_saved(store, &id).await?
+    {
+        return Ok((paper, Origin::Saved));
     }
     let html = client.fetch_html(&id).await?;
     let version = arxiv::version_in_page(&html, &id)
         .or(id.version())
         .ok_or_else(|| LoadError::UnknownVersion { id: id.to_string() })?;
     let id = id.with_version(version);
-    if store.has(&id).await {
-        return Ok((store.read(&id).await?, Origin::Saved));
+    if store.has(&id).await
+        && let Some(paper) = read_saved(store, &id).await?
+    {
+        return Ok((paper, Origin::Saved));
     }
     // Keep the raw HTML even if parsing fails, so a parser fix never needs a re-download.
     store.write_source(&id, &html).await?;
@@ -96,6 +104,30 @@ pub async fn open(
     let paper = Paper { meta, doc };
     store.write(&paper).await?;
     Ok((paper, Origin::Downloaded))
+}
+
+/// A saved paper. One saved in an older file format is rebuilt from the HTML kept beside it
+/// ("fetch once, then store": no download) and saved again; `None` if that HTML isn't there,
+/// so the paper is fetched as if it had never been saved.
+async fn read_saved(store: &Store, id: &ArxivId) -> Result<Option<Paper>, LoadError> {
+    match store.read(id).await {
+        Ok(paper) => Ok(Some(paper)),
+        Err(StoreError::Format {
+            source: FormatError::Outdated(meta),
+            ..
+        }) => {
+            let Some(html) = store.read_source(id).await? else {
+                return Ok(None);
+            };
+            let paper = Paper {
+                meta: *meta,
+                doc: parse_html(&html)?,
+            };
+            store.write(&paper).await?;
+            Ok(Some(paper))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -164,6 +196,45 @@ mod tests {
         assert_eq!(
             (paper.meta.title.as_str(), origin),
             ("Saved", Origin::Saved)
+        );
+        std::fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[test]
+    fn old_format_papers_are_rebuilt_from_their_saved_html() {
+        // 2402.99999 doesn't exist on arXiv: any network call would fail with NotFound.
+        let store = Arc::new(temp_store("migrate"));
+        let id = parse_id("2402.99999v1").unwrap();
+        save(&store, "2402.99999v1");
+        let source = r#"<article class="ltx_document"><figure id="T1" class="ltx_table">
+            <table class="ltx_tabular"><tr><td colspan="2">merged</td></tr></table>
+            </figure></article>"#;
+        block_on(store.write_source(&id, source)).unwrap();
+        // Turn the saved file into a version-1 file.
+        let path = store.cache().root().join("v1/papers/2402.99999v1.md");
+        let old = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("format_version: 2", "format_version: 1");
+        std::fs::write(&path, old).unwrap();
+
+        let client = Arc::new(Client::new().unwrap());
+        let (paper, origin) = {
+            let store = store.clone();
+            block_on(spawn(
+                async move { open(&client, &store, "2402.99999v1").await },
+            ))
+            .unwrap()
+        };
+        assert_eq!(origin, Origin::Saved);
+        assert_eq!(paper.meta.title, "Saved", "metadata kept from the old file");
+        assert!(
+            matches!(&paper.doc.blocks[0].kind, document::BlockKind::Table { grids, .. } if grids[0].rows[0][0].colspan == 2)
+        );
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("format_version: 2"),
+            "saved again in the new format"
         );
         std::fs::remove_dir_all(store.cache().root()).unwrap();
     }
