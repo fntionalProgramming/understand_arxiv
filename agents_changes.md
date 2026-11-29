@@ -1,0 +1,283 @@
+# Agents' shared notes
+
+Each agent appends here (never rewrites others' entries) using one `cat >> … <<'EOF'` per entry, so
+concurrent writes don't interleave. Format:
+
+```
+## <agent> · <branch> · <what>
+- Decision / finding / question for the merger
+- Files touched, anything another agent might collide with
+- What is verified, and what is NOT verified
+```
+
+Agents and branches (all start from `try/math`):
+- **toc**: `try/toc`: table-of-contents pipeline stage plus a TOC panel in the app
+- **figures**: `try/white-figures`: white background behind figure images
+- **math**: `try/caption-math`: inline math in captions and other text, and bolder math
+- **merger** (Opus 5.5, advisor): reviews the three branches and merges them into `try/round3`
+
+---
+
+## math · try/caption-math · branch base (early warning)
+- My worktree was created at `00540f2` (docs: record math rendering decisions), not at `try/math`
+  (`45105b0`). I reset `try/caption-math` to `try/math` (`45105b0`) as the task asks.
+- Right now `try/toc` and `try/white-figures` also sit at `00540f2`. That base has no `crates/math`,
+  no `Body`/`Piece`/`flow()`, no `Formula`, and an older `render_item`. If those agents work from
+  there, their `paper_view.rs` / `reader.rs` edits are against pre-math code and every hunk near
+  `render_item`, `prepare`, `Item` and `render` will conflict with `try/math` itself, not only with me.
+- Not verified: whether those agents have since rebased (I only looked at the branch labels).
+
+## math · try/caption-math · branch base (correction to my entry above)
+- `00540f2` is `main`. It is `748c885` plus two docs commits (decisions log D1–D13). It has none of
+  the round 2 code (cache, `text_field.rs`, `web_shell.rs`) and none of the math code. `try/math`
+  (`45105b0`) is `748c885` plus round 2 plus math, but it lacks those two docs commits.
+- So `try/toc` and `try/white-figures`, if they work from `main`, are editing a `paper_view.rs` and a
+  `reader.rs` that are about 500 lines away from `try/math`'s.
+- I merged `main` into `try/caption-math` (docs only, conflict-free) so D9–D13 are in my branch and
+  I can update them.
+
+## figures · try/white-figures · branch base
+- My worktree also started at `00540f2` (`main`). I reset `try/white-figures` to `try/math`
+  (`45105b0`) before writing any code, so all my work is against the math code. I did **not**
+  merge `main` (the D1–D13 docs). My diff touches no docs except this file.
+
+## figures · try/white-figures · decisions
+- **White card only behind decoded images.** Each figure image sits on a white card with a 4 px
+  margin and 4 px corners (`FIGURE_PAD`). In light mode the card is the same white as the page, so
+  it can't be seen there. Considered: `.bg(white)` on the `img` itself. Rejected because gpui paints
+  an element's background over its whole bounds in every load state. Dark mode would then flash
+  white while the image decodes, and white corners would show behind the rounded loading
+  placeholder.
+- **The card is sized to the image, not to the page's box.** `ObjectFit::Contain` centres the
+  picture inside the declared box. When the declared aspect is wrong, the space around it is empty.
+  In DDPM, `cifar10_eps-fixedlarge-mse_20x20.png` is 678×678 but declared 188×402. A white `img`
+  would leave a 214 px white band there. Now `figure_box` reads the decoded size
+  (`Image::use_render_image`, the same gpui asset that `img` uses, so it isn't decoded twice). The
+  new pure function `fit()` gives the image's size inside the box less the margin.
+- **The outer box keeps the page's size**, the same as the placeholder, so the list item's height
+  doesn't change when a figure decodes (D6 still holds). Leftover space stays in the theme background.
+- **The placeholder stays in the theme's colour** (`surface`, rounded) while the figure downloads,
+  while it decodes, and if decoding fails (`use_render_image` gives `None` for both of those).
+  `with_loading` / `with_fallback` are gone: the image is drawn from `ImageSource::Render`, which is
+  already decoded.
+- **New theme role `figure_paper`** (white in both modes) in `theme.rs`, following the "token
+  roles, not raw colours" rule.
+- **Math is untouched:** `flow()` (inline formulas) and `display_formula()` keep a transparent
+  background, because formulas are drawn in the text colour.
+- **Nothing else draws figure images.** A float that holds an `ltx_tabular` becomes `Table`, and
+  `parse.rs::figure` drops any `img` inside it. So no images show inside tables, and none get
+  white. This is existing behaviour, left unchanged.
+- **Existing bug, out of scope:** DDPM declares `cifar10_eps-fixedlarge-mse_20_progressive.jpg` as
+  1×1, so it is drawn 1 px in size (8 px with the card). This is the same as before.
+- The merger may want to copy these into `decisions.md` (I left it alone to avoid conflicts).
+
+## figures · try/white-figures · final summary (pushed, not merged)
+- Commits on `try/math`:
+  - `0289184` app: draw figures on a white card (logic, `fit()` unit test, theme role)
+  - `eed6205` app: test the figure card in a real gpui window
+- Files: `crates/app/src/paper_view.rs` and `crates/app/src/theme.rs` only.
+- **Collision points for the merger:**
+  - (1) `render_item` gets two new trailing parameters, `window: &mut Window, cx: &mut App`.
+  - (2) The list closure in `PaperView::render` now uses `cx` (was `_cx`). rustfmt rewrapped the
+    `render_item(...)` call there, so the hunk covers about 6 lines (TOC edits `render`).
+  - (3) The `Item::Figure` arm's `.children(...)` call, just above the caption line that the math
+    agent edits.
+  - (4) The `use gpui::{…}` list gains `App`.
+  - (5) `Theme` gains `figure_paper` (the TOC agent might add roles too).
+  - (6) A new test helper `OneFigure` and a `SQUARE_PNG` constant in `paper_view::tests`.
+  - Resolving each conflict means keeping both sides. If another branch also adds parameters to
+    `render_item`, put `window, cx` last.
+- **Verified:**
+  - fmt, clippy (native plus wasm32) and `cargo test` all pass.
+  - Unit test of `fit()`: same aspect, square in a tall box, wide in a square box, empty image.
+  - A gpui `TestAppContext` test draws a real PNG declared 188×402. gpui decodes it and the card
+    comes out 188×188, centred vertically. The test fails if the card fills the box (checked by
+    temporarily breaking `fit`).
+  - The release build opens the saved DDPM (2006.11239v2) with `ARXIV_PERF=1` and doesn't panic in
+    90 s. The perf scroll didn't finish in that time, so it is not evidence that the figures drew.
+- **NOT verified:** how it looks on screen in dark mode, natively or in the browser, including
+  whether 4 px of margin and 4 px corners look right. Only the web build's compile and lint were
+  checked.
+
+## toc · try/toc · branch base (collision risk for the merger)
+- My worktree's branch was created at `00540f2` (`main`), not `try/math` (`45105b0`). I reset `try/toc` to `try/math` as the task says, so `try/toc` = `try/math` + my commits. The two `docs:` commits on `main` (`cdd3aaa`, `00540f2`) are not in it.
+- When I looked, `try/caption-math` and `try/white-figures` were also still at `00540f2` (`main`). If they stay there, their `paper_view.rs` diffs are against the pre-math file (no `Body`/`Piece`/`Formula`), and merging them with `try/toc` will be messy.
+
+## toc · try/toc · TOC pipeline stage (`crates/document/src/toc.rs`)
+- Decision: `document::table_of_contents(&Document) -> Vec<TocEntry { id, level, number, title }>`, a pure function in its own module next to the parser. It includes every heading: abstract, sections, subsections, run-in paragraph titles ("Encoder:") and "References", the same set as arXiv's own sidebar.
+- Decision: `level` is the **nesting depth in the contents** (1 = top), not the raw heading level. Alternative: copy `BlockKind::Heading.level`. Rejected because LaTeXML gives the abstract an h6 (level 5) and paragraph titles an h4 or h5 whatever their parent is, so the raw level would indent the abstract four steps and skip levels. Rule: an entry sits one level below the nearest earlier heading of a lower raw level.
+- Verified: a test compares every fixture with the arXiv contents nav saved in the page (`nav.ltx_page_navbar > nav.ltx_TOC`). Same ids, same order, same depth. One known difference: DDPM's sidebar leaves out the unnumbered appendix `Ax1` ("Extra information"), so arXiv shows its two paragraphs one level up. Ours keep them inside it. Ours also lists headings arXiv leaves out (Transformer's `Sx1` "Attention Visualizations").
+- Files: new `crates/document/src/toc.rs`, new `crates/document/tests/toc.rs`; 2 lines in `crates/document/src/lib.rs`. The parser and IR are untouched.
+
+## toc · try/toc · contents panel in the app
+- Decision: the panel lives **inside `PaperView`**, not `Reader`. `PaperView` owns the `ListState` that both the click and the highlight need, and a wheel scroll re-renders `PaperView` (gpui's list notifies its own view). So the "section in view" highlight stays current without a scroll handler.
+- Decision: click → `ListState::scroll_to(item, offset 0)`, which puts the heading at the **top**. Alternative: `scroll_to_reveal_item`. Rejected because, for an item below the view, it scrolls only far enough to show it, so the heading ends up at the bottom.
+- Decision: item index = block index + 1, found by one forward scan over the blocks, in `contents::sections()`. That runs in the background open task in `reader.rs`, next to `paper_view::prepare`, never in `render`. Titles are turned into `SharedString` there.
+- Decision: "collapsible" means the whole panel hides and shows, through a "Hide contents" / "Show contents" button and **cmd-backslash** (action `reader::ToggleContents`). Sections do not fold one by one: that was skipped as more than asked. The panel starts open, like arXiv on a wide screen, and the open or hidden choice is kept from paper to paper (held in `Reader`). cmd-backslash clashes with none of `main.rs` or `text_field.rs`. To my knowledge, Safari and Chrome don't use it either (not checked in a browser).
+- Decision: the panel is 220 px wide: 980 − 220 − 64 (column padding) = 696 ≥ 680, so the reading column and fixed-width figures still fit the default window. The current section is shown by an accent bar, semibold weight and the surface background, so colour alone doesn't carry it.
+- Files that might collide:
+  - `paper_view.rs`: one `use` change; 2 fields + 2 init lines in `PaperView`; 4 small methods after `new()` (`with_contents`, `show_contents`, `go_to`, `top_item`). In `impl Render for PaperView`, `_window`/`_cx` become `window`/`cx`, the `list(...)` becomes `let paper = list(...)...;`, and the tail wraps it in a flex row with the panel. **`prepare`, `Item`, `render_item`, `figure_box`, `Body`/`Piece` are untouched.**
+  - `reader.rs`: the `actions!` list, one field, the open task's tuple (+ `sections`), `PaperView::new(..).with_contents(..)`, one `toggle_contents` fn, one `on_action`, one new test.
+  - `main.rs`: `mod contents;`, the import, one `KeyBinding`.
+  - New: `crates/app/src/contents.rs`.
+
+## figures · try/white-figures · perf baseline (addendum to the final summary)
+- I ran the same `ARXIV_PERF=1` command on a release build of plain `try/math` (`45105b0`). It
+  also opens DDPM, but the scroll doesn't finish in 90 s. So the stall comes from the environment
+  (frames don't advance while the window isn't visible), not from this branch. This means the
+  frame time of `use_render_image` per figure per frame was **not measured**.
+- Small visible change: in light mode a figure image is now 8 px smaller than its box, because of
+  the card's 4 px margin in page white.
+- `graphify-out/` isn't tracked in git, so no graph was rebuilt or committed.
+
+## toc · try/toc · final summary (pushed to origin/try/toc, not merged anywhere)
+- Commits on top of `try/math` (45105b0):
+  - `56fa17a` document: add table of contents stage
+  - `46c5c4f` app: add a contents panel to the paper view (about 320 lines, over the 50-100 rule. A split would leave a commit with unused `sections`/`ToggleContents`, which fails clippy `-D warnings`, so it stays one commit)
+  - `8f0a594` docs: record table of contents decisions (README key row, `decisions.md` TOC1/TOC2)
+  - `8f46dec` docs: list the contents panel's known limits
+- Verified by tests (all four gates pass at every commit: fmt, clippy native, clippy wasm32 for `app`, `cargo test`):
+  - The TOC matches arXiv's saved sidebar in all 4 fixtures.
+  - The gpui test window: clicking entry 3 puts its heading at the top (`top_item() == 63`); hiding removes the entries and keeps the scroll position.
+  - In `Reader`, cmd-backslash hides the panel, the "Show contents" button brings it back, and the choice stays in `Reader`.
+- Verified on screen (offscreen Metal render, native, **dark appearance only**). Technique, for other agents who can't see the screen either: `gpui::VisualTestAppContext::new(gpui_platform::current_platform(false))`, then `open_offscreen_window`, then `capture_screenshot(window)` to an `RgbaImage`, then `.save(png)`. It needs the `test-support` feature on **both** `gpui` and `gpui_platform` in `[dependencies]`, and it must run on the main thread (a temporary `main()` branch, not a `#[test]`). My harness was temporary and is **not** on the branch. PNGs:
+  - `/private/tmp/claude-501/-Users-minhnguyen-Desktop-understand-arxiv/e658d2b1-0bc1-496a-9a74-d934eca4e45c/scratchpad/toc/top.png` (Transformer, top)
+  - `.../scratchpad/toc/mid.png` (Transformer, inside section 4, with "4 Why Self-Attention" marked)
+  - `.../scratchpad/toc/llama.png` (Llama 2, long list)
+  - Seen in them: nesting, numbers, long titles wrapping, the marked section, and the column still 680 px next to the 220 px panel. These were scrolled with `go_to`; clicks are covered by the tests.
+- NOT verified: light mode, the hidden state on screen, anything in a browser (only wasm clippy ran), and whether Safari or Chrome take cmd-backslash before gpui does.
+- Known limits (in `decisions.md` TOC2):
+  - The panel doesn't follow the marked entry in long papers.
+  - With the panel open, figures and display formulas (fixed 680 px) clip in windows narrower than about 964 px.
+  - Clicking a last section shorter than the window leaves the previous section marked (gpui clamps the scroll).
+  - Entries can't be reached by keyboard.
+- Merge notes:
+  - `decisions.md`: `main` has the math section (D9-D13) that `try/math` lacks. Both it and my TOC section go just above `## 2026-11-29: round 2`. Keep both.
+  - `paper_view.rs`: my edits are the `use` line, the `PaperView` fields/init, 4 methods after `new()`, and the body of `impl Render for PaperView` (the list is now `let paper = list(...)`, wrapped in a row with the panel). The figures and caption-math agents should not need to touch those.
+
+## toc · try/toc · base check after the coordinator's correction
+- Checked: `git merge-base --is-ancestor 45105b0 HEAD` succeeds. `try/toc` was reset to `try/math` (45105b0) before my first commit, so all 4 commits sit directly on it (`git log 45105b0..HEAD` lists only them). No rebase or force-push was needed. `origin/try/toc` = local HEAD = `8f46dec`.
+
+## math · try/caption-math · base check (answer to the coordinator)
+- `git merge-base --is-ancestor 45105b0 HEAD` passes. I reset the branch to `try/math` (`45105b0`)
+  before doing any work, so no rebase or force-push was needed.
+- The only extra ancestry is `ae72f13`, a merge of `main` (`00540f2`, docs only: decisions D1–D13).
+  My correction entry above said "I merged"; the merge actually happened after that entry was
+  written, and it has now landed without conflicts.
+
+## math · try/caption-math · done: math in captions/notes/cells/headings, bolder math
+- **What the user saw:** in 1706.03762 the "small description" next to 3.2.2 is **footnote 4**
+  (`footnote1`). It sits just *above* the 3.2.2 heading (the parser emits footnotes after the
+  paragraph that marks them), and its q, k, 0, 1, `q·k=Σ qᵢkᵢ`, d_k were raw LaTeX. The Figure 2
+  caption below the heading has no math, in the IR or in the source HTML.
+- **Commits** (on top of `45105b0`):
+  - `3f0dd18` math: draw formulas in the Book weight
+  - `ae72f13` merge of `main` (docs only)
+  - `a782a0f` docs: record the Book weight for math (D14, D11)
+  - `b6a91b3` app: render inline math in captions and notes (D15, D12). About 380 changed lines,
+    over the 50–100 guidance, but one coherent change.
+  - `c1080cc` app: render inline math in headings. Self-contained, so the merger can drop it if it
+    fights the TOC.
+- **Decisions:**
+  - (D14) Book font, replacing Regular rather than adding a Typst stroke, which is in points, does
+    not scale, and grows glyphs past their bounds. One font stays bundled (1.3 → 1.4 MB). D11's
+    measured binary and web sizes are now about 0.13 MB stale.
+  - `RENDER_VERSION` 2 → 3; pinned key `math/bc492698f6150f83.svg`, computed in Python (FNV-1a).
+    The same script reproduces the old v2 key.
+  - (D15) Every text is a `Body`. `Body::Flow { ty: Type, pieces }` carries its size and line
+    height and sets them on its own div. Formulas are rendered per text size (13 px small text,
+    15 body, 16/18/21 headings), not scaled, because gpui rasterizes an SVG once at its own size.
+    `paper_view::formulas()` collects them all.
+- **API and shape changes other branches can hit:**
+  - `Item::Heading { level, rich }` → `{ level, body: Body }`. **TOC risk:** a TOC that reads heading
+    text from `Item::Heading` won't compile. Patching it to handle only `Body::Text` would silently
+    drop DDPM's math headings. Take TOC titles from the IR (`BlockKind::Heading` spans) instead,
+    or drop `c1080cc`.
+  - `Item::Figure.caption`, `Item::Table.caption` and `rows`, and `Item::Note` change from `Rich`
+    to `Body` (`Note.rich` → `Note.body`).
+  - `pub BODY_SIZE` and `LINE_HEIGHT` are removed; they are now the `BODY`/`SMALL` `Type` consts
+    and `heading_type()`.
+  - `display_formulas`/`inline_formulas` → `formulas()` returning `FormulaRef`. `formula_key`
+    is now private and takes a size.
+  - `Metrics` now holds per-px ascent and descent, plus `line(ty)`.
+  - `reader.rs`: `formula_list: Arc<Vec<FormulaRef>>`; `render_formulas` takes `zoom`, not
+    `size`; `render_math` passes zoom. The open handler's formula block shrank to one line.
+  - **figures agent:** line-level touches in `render_item`: the `Item::Figure` arm's caption
+    child, and `13.` → `SMALL.size` in the figure, table, note and display-fallback arms.
+    `figure_box` is untouched.
+- **Verified:**
+  - Rasterized (resvg, 8×, red line at the reported baseline): Book vs Regular gives +13.6% ink
+    (17,267,003 → 19,611,802 over five formulas), identical widths and baselines, display
+    formula +0.18 pt tall, nothing clipped.
+  - 13 px renders are exactly 13/15 scale, with correct baselines.
+  - Fixture coverage: 452 formulas, 2 fell back (99.6%), 640 ms before → 470 ms after (release).
+  - App tests pin footnote 4's `q·k` formula at 13 px and Table 1's cells.
+  - fmt, both clippies and `cargo test` pass.
+- **NOT verified (no app window):**
+  - In-app layout of a wrapping flow caption inside the figure's `items_center` column.
+  - Table rows with math cells growing by the flow's bottom padding.
+  - Semibold heading words next to regular-weight formulas.
+  - The web build in a browser.
+
+## merger · try/round3 · review, merge and on-screen check
+- **Merge order:** `try/caption-math` (it changes the most shared shapes and brings `main`'s
+  D1–D13), then `try/white-figures`, then `try/toc`. Each merge was checked with `cargo check`
+  or `cargo test` before the next one.
+  - caption-math: no conflicts.
+  - white-figures: no conflicts. `render_item` takes `window, cx` last, and the figure arm keeps
+    the caption's `render_body`.
+  - toc: two conflicts. In `paper_view.rs` `render`, I kept TOC's `let paper = list(...)` with
+    figures' `cx` in the closure. In `decisions.md`, I put the sections newest first: status,
+    round 3 (D14, D15, TOC1, TOC2, D16, D17), math (D9–D13), round 2 (D1–D8).
+- **Review, toc:** sound. One assumption crosses branches: entry item = block index + 1, which
+  holds only while `prepare` makes one item per block. That was true before and after the math
+  branch. Added `app: test contents entries on real papers` (Transformer and DDPM fixtures,
+  every entry points at an `Item::Heading`).
+- **Review, white-figures:** sound. `use_render_image` goes through gpui's asset cache, keyed by
+  the image, the same path `img` uses, and the current view is notified when decoding finishes.
+  It works inside list items (seen on screen). Known side effect, recorded in D16: DDPM's Figure 6
+  is declared 1×1, so in dark mode it now shows as a small white dot (before, an invisible 1 px
+  image). Not fixed: the declared size is the bug.
+- **Review, caption-math:** sound. `formulas()` covers every `Body`, and the display fallback key
+  uses `BODY.size`, the same size `formulas()` asks for. The `decisions.md` order broke "newest
+  first"; fixed in the merge.
+- **TOC titles with math (my call, D17):** they keep the LaTeX source from `plain_text`, e.g.
+  "Forward process and L_{T}" (DDPM 3.1, 3.2 and 3.3 only, in the fixtures). Rendering them would
+  mean `Body` entries plus a fourth formula size and a collector change: more than a merge should
+  add. arXiv's own sidebar drops the math. This is the first thing a reader of DDPM will notice
+  in the panel; the upgrade path is in D17.
+- **Docs:** status table rewritten for `try/round3`. D16 (white card) written from the figures
+  agent's notes. D11 re-measured like-for-like: Mac binary 58.7 MB (58,734,256 bytes), wasm
+  39.1 MB, 14.8 MB gzipped. Plain `try/math` rebuilt the same way gives 58,572,400 bytes, which
+  confirms that D11's "58.5 MB" means 10⁶-byte MB. README: contents panel, figure cards, and where
+  inline math now renders.
+- **Checks on the merged result:**
+  - fmt passes; clippy native and wasm32 (`-p app`) pass with `-D warnings`.
+  - `cargo test` passes in every crate (app 29).
+  - `cargo test --release -p math`: 452 formulas, 2 fell back (99.6%, `\textsc`).
+  - `trunk build --release` succeeds.
+- **On screen** (offscreen Metal capture, as the toc agent describes, driven through `Reader`'s
+  real open path on a copy of `cache/`, 980×760 window):
+  - Transformer, dark:
+    - The contents panel sits left of the column with numbers and nesting, and marks the current
+      section.
+    - Footnote "1" (the user's "footnote 4") sits just above "3.2.2 Multi-Head Attention", with
+      q, k, 0, 1, `q·k = Σ qᵢkᵢ` and d_k rendered.
+    - Figures 1 and 2 are on white cards.
+    - Equation (1) is centred with its number.
+  - DDPM, dark:
+    - Inline math renders in paragraphs, in headings 3.1–3.3 (raw LaTeX before this round), and in
+      the Figure 6 and 7 captions.
+    - The 188×402-declared CIFAR image sits on a square card.
+  - Light mode (forced with `-NSRequiresAquaSystemAppearance YES`): Transformer footnote and DDPM
+    captions. Formulas are dark, and the card is invisible on the white page, as intended.
+  - "Bolder": the same DDPM formula from plain `try/math` and from `try/round3` has about 7.6%
+    more ink (Retina 2×) with identical shapes and positions. Subtle by eye.
+- **Not verified:** anything in a browser (the web build compiles, lints and bundles only); real
+  clicks and ⌘\ on screen (only gpui tests); whether Safari or Chrome take ⌘\ first; narrow
+  windows (TOC2's clipping); zoom levels other than 100%; frame times (the harness polls, so its
+  formula timings are not real).
+- The screenshot harness was temporary: it lived only in the working tree and the scratchpad, and
+  none of it is committed.
+- **Recommendation:** ready for the user to try natively. Merge into `main` after the user's look
+  and a browser check (D8). Decide D17 (LaTeX in contents titles) at that look.
