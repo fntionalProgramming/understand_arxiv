@@ -3,6 +3,29 @@
 Choices made without asking, for you to review. Newest first. Each entry says what was chosen,
 what else was considered, why, and how to undo it.
 
+## 2026-11-29: table of contents (`try/toc`)
+
+### TOC1. Every heading, nested by the paper's structure, as on arXiv
+- **Chosen:** `document::table_of_contents` lists every heading: the abstract, sections,
+  subsections, run-in paragraph titles and References. This is the same set as arXiv's own sidebar.
+  An entry's depth is one below the nearest earlier heading of a lower level.
+- **Considered:** using the raw heading level. Rejected because LaTeXML gives the abstract an
+  `h6` and paragraph titles an `h4`/`h5`, so the abstract would be indented four steps.
+- **Checked:** against the arXiv sidebar saved in each fixture: same entries, order and depth.
+  The one difference is that DDPM's sidebar drops an unnumbered appendix.
+
+### TOC2. A panel left of the paper that hides and shows as a whole
+- **Chosen:**
+  - 220 px wide, so the 680 px column still fits the default window.
+  - Clicking an entry puts its heading at the top of the view.
+  - The section at the top of the view is marked with an accent bar and bold text.
+  - ⌘\\ or the Hide / Show contents button toggles it. It starts open, and the choice is kept from
+    paper to paper.
+- **Considered:** folding each section separately. Skipped as more than needed.
+- **Known limit:** in a long paper, the marked entry can scroll out of the panel; the panel
+  doesn't follow it.
+- **Undo:** remove `crates/app/src/contents.rs` and its calls.
+
 ## 2026-11-29: round 2 (input, figures, cache, web shell)
 
 ### D1. The HTML shell is for the web build only; the Mac app stays all gpui

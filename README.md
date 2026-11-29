@@ -47,6 +47,7 @@ older ones). For the rest, the app shows an error.
 | ↓ / ↑ | Scroll by a line |
 | ⌘↓ / ⌘↑, End / Home | Jump to the end / top |
 | ⌘= / ⌘- / ⌘0 | Bigger / smaller / default text |
+| ⌘\\, or Hide / Show contents | Hide or show the table of contents (click an entry to go there) |
 | ⌘J | Toggle the bottom panel (placeholder for the prompt terminal) |
 | ⌘Q | Quit |
 
