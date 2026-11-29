@@ -80,6 +80,8 @@ pub async fn open(
     if store.has(&id).await {
         return Ok((store.read(&id).await?, Origin::Saved));
     }
+    // Keep the raw HTML even if parsing fails, so a parser fix never needs a re-download.
+    store.write_source(&id, &html).await?;
     let front = document::parse_front(&html)?;
     let doc = parse_html(&html)?;
     let meta = arxiv::Metadata {

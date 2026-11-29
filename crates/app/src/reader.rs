@@ -141,7 +141,7 @@ impl Reader {
                 self.field_error = None;
                 self.loading = None;
                 self.figures = None;
-                window.focus(&self.field.focus_handle(cx), cx);
+                self.focus_field(window, cx);
                 self.announce();
                 cx.notify();
             }
@@ -166,7 +166,7 @@ impl Reader {
         // A link that can't be an arXiv ID is reported at the field; the typed text stays.
         if let Err(e) = arxiv::parse_id(&input) {
             self.field_error = Some(e.to_string().into());
-            window.focus(&self.field.focus_handle(cx), cx);
+            self.focus_field(window, cx);
             self.announce();
             return cx.notify();
         }
@@ -241,6 +241,15 @@ impl Reader {
             })
             .ok();
         }));
+    }
+
+    /// Puts the keyboard in the link field. In the browser the page's own `<input>` is the field
+    /// and its JS owns focus: focusing gpui's field there would move the browser's focus to
+    /// gpui's hidden text area and away from the page's input.
+    fn focus_field(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(not(target_family = "wasm")) {
+            window.focus(&self.field.focus_handle(cx), cx);
+        }
     }
 
     /// In the browser the page's HTML bar shows the state, so tell it; natively the gpui top bar

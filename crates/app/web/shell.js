@@ -11,7 +11,9 @@ const title = byId("title");
 const status = byId("status");
 const hint = byId("hint");
 
-let app = null; // the wasm exports, once the module has started
+// The wasm exports, once the module has started. Trunk's start script may run before or after
+// this module, so take them now if they're already there, and listen for the event if not.
+let app = window.wasmBindings ?? null;
 let pending = null; // a link submitted before that
 
 window.addEventListener("TrunkApplicationStarted", () => {

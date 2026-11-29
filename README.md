@@ -39,8 +39,9 @@ older ones). For the rest, the app shows an error.
 
 | Keys | Action |
 |---|---|
-| ⌘V, or the Paste link button | Paste a link and open it |
-| Click the field, type, Return / Esc | Open the typed link / clear it |
+| ⌘V in the link field | Paste a link (it doesn't open yet) |
+| Return, or the Open paper button | Open the link in the field (the button appears once there's text) |
+| ⌘A ⌘C ⌘X, ← → Home End, Shift | Edit the link like any text field |
 | ⌘[, or ‹ Back | Back to the previous paper, or the start screen |
 | Space, Shift-Space, PageDown, PageUp | Scroll by a page |
 | ↓ / ↑ | Scroll by a line |

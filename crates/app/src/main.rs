@@ -100,7 +100,10 @@ fn run() {
         };
         let opened = cx.open_window(options, |window, cx| {
             let reader = cx.new(|cx| Reader::new(client, store, window, cx));
-            window.focus(&reader.focus_handle(cx), cx);
+            // The browser page focuses its own link field (web/shell.js).
+            if cfg!(not(target_family = "wasm")) {
+                window.focus(&reader.focus_handle(cx), cx);
+            }
             // `arxiv-reader <link>` opens a paper at launch.
             if let Some(link) = std::env::args().nth(1) {
                 reader.update(cx, |reader, cx| reader.open_input(link, window, cx));
