@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use scraper::{ElementRef, Html, Node, Selector, node::Element};
 
-use crate::{Block, BlockKind, Document, Span};
+use crate::{Block, BlockKind, Document, Image, Span};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
@@ -75,6 +75,16 @@ impl Parser {
                 }
             }
             "table" if class(e, "ltx_equation") => self.display_math(el),
+            "figure" => self.figure(el),
+            "table" if class(e, "ltx_tabular") => {
+                let rows = table_rows(&[el], |cell| finish(self.inline(cell)));
+                // Layout-only tabulars (rules, spacing) have no content worth a block.
+                if rows.as_ref().is_none_or(|r| !r.is_empty()) {
+                    let id = self.id_of(el);
+                    let caption = Vec::new();
+                    self.push(id, BlockKind::Table { caption, rows });
+                }
+            }
             _ => self.children(el),
         }
     }
@@ -99,6 +109,31 @@ impl Parser {
             let latex = rows.join(" \\\\\n");
             self.push(id, BlockKind::DisplayMath { latex, number });
         }
+    }
+
+    /// A float: a table if it holds a tabular, a figure if it holds images, else walked into.
+    fn figure(&mut self, el: ElementRef) {
+        let caption = el
+            .children()
+            .filter_map(ElementRef::wrap)
+            .find(|c| c.value().name() == "figcaption")
+            .map(|c| finish(self.inline(c)))
+            .unwrap_or_default();
+        let tabulars: Vec<_> = descendants(el, "table")
+            .filter(|t| class(t.value(), "ltx_tabular"))
+            .collect();
+        let kind = if !tabulars.is_empty() {
+            let rows = table_rows(&tabulars, |cell| finish(self.inline(cell)));
+            BlockKind::Table { caption, rows }
+        } else {
+            let images: Vec<_> = descendants(el, "img").filter_map(image).collect();
+            if images.is_empty() {
+                return self.children(el);
+            }
+            BlockKind::Figure { images, caption }
+        };
+        let id = self.id_of(el);
+        self.push(id, kind);
     }
 
     fn heading(&mut self, el: ElementRef) {
@@ -186,6 +221,53 @@ impl Parser {
         *n += 1;
         format!("{parent}.b{n}")
     }
+}
+
+/// Relative figure paths in arXiv pages resolve against `/html/`.
+const FIGURE_BASE: &str = "https://arxiv.org/html/";
+
+fn image(img: ElementRef) -> Option<Image> {
+    let e = img.value();
+    let src = e.attr("src")?;
+    let dimension = |name| e.attr(name).and_then(|v: &str| v.parse().ok());
+    Some(Image {
+        src: if src.starts_with("https://") {
+            src.to_string()
+        } else {
+            format!("{FIGURE_BASE}{}", src.trim_start_matches('/'))
+        },
+        width: dimension("width"),
+        height: dimension("height"),
+    })
+}
+
+/// A simple grid, or `None` when the table needs more than one: merged cells, several tabulars
+/// in one float, or a tabular nested in a cell.
+fn table_rows(
+    tabulars: &[ElementRef],
+    mut cell_spans: impl FnMut(ElementRef) -> Vec<Span>,
+) -> Option<Vec<Vec<Vec<Span>>>> {
+    let [table] = tabulars else { return None };
+    if descendants(*table, "table").count() > 1 {
+        return None;
+    }
+    let mut rows = Vec::new();
+    for tr in descendants(*table, "tr") {
+        let mut row = Vec::new();
+        for cell in tr.children().filter_map(ElementRef::wrap) {
+            let merged = ["rowspan", "colspan"]
+                .iter()
+                .any(|a| cell.value().attr(a).is_some_and(|v| v != "1"));
+            if merged {
+                return None;
+            }
+            row.push(cell_spans(cell));
+        }
+        if row.iter().any(|cell| !cell.is_empty()) {
+            rows.push(row);
+        }
+    }
+    Some(rows)
 }
 
 fn descendants<'a>(el: ElementRef<'a>, name: &'a str) -> impl Iterator<Item = ElementRef<'a>> {
