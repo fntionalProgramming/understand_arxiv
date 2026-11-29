@@ -1,6 +1,6 @@
 //! The window's root view: top bar with the link input, and the paper area.
 
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
 use web_time::Instant;
 
@@ -224,27 +224,39 @@ impl Reader {
             let net_client = client.clone();
             let result = tokio_bridge::spawn(async move {
                 let (paper, origin) = load::open(&net_client, &net_store, &input).await?;
-                let items = Arc::new(paper_view::prepare(&paper, &net_store));
-                let saved = paper_view::saved_figures(&items);
-                Ok::<_, load::LoadError>((paper, origin, items, saved))
+                let items = Arc::new(paper_view::prepare(&paper));
+                // Figures already in the cache show at once; the rest download afterwards.
+                let mut images = paper_view::Images::new();
+                let mut missing = Vec::new();
+                for src in paper_view::figure_srcs(&items) {
+                    // A figure the cache can't read is simply fetched again.
+                    match net_store
+                        .read_figure(&paper.meta.id, &src)
+                        .await
+                        .ok()
+                        .flatten()
+                    {
+                        Some(bytes) => {
+                            if let Some(image) = paper_view::figure_image(&src, bytes) {
+                                images.insert(src, image);
+                            }
+                        }
+                        None => missing.push(src),
+                    }
+                }
+                Ok::<_, load::LoadError>((paper, origin, items, images, missing))
             })
             .await;
             this.update_in(cx, |this, window, cx| {
                 this.view = match result {
-                    Ok((paper, origin, items, saved)) => {
+                    Ok((paper, origin, items, images, missing)) => {
                         eprintln!(
                             "opened {} ({origin:?}) in {:?}",
                             paper.meta.id,
                             started.elapsed()
                         );
-                        // The browser shows figures straight from arXiv: nothing to download.
-                        let missing: Vec<_> = paper_view::figures(&items)
-                            .filter(|_| cfg!(not(target_family = "wasm")))
-                            .filter(|f| !saved.contains(&f.path))
-                            .map(|f| (f.src.clone(), f.path.clone()))
-                            .collect();
                         this.history.opened(paper.meta.id.clone());
-                        let view = cx.new(|_| PaperView::new(items, saved));
+                        let view = cx.new(|_| PaperView::new(items, images));
                         if perf::enabled() {
                             perf::after_open(view.clone(), started, window);
                         }
@@ -432,11 +444,11 @@ impl Reader {
     }
 }
 
-/// Downloads each missing figure once (the client's rate limit spaces them), showing each as
-/// soon as its file is saved. A failed figure keeps its placeholder.
+/// Downloads each missing figure once (the client's rate limit spaces them) into the cache, and
+/// shows it from those bytes. A failed figure keeps its placeholder.
 fn download_figures(
     id: ArxivId,
-    missing: Vec<(String, Arc<Path>)>,
+    missing: Vec<String>,
     view: Entity<PaperView>,
     client: Arc<Client>,
     store: Arc<Store>,
@@ -444,16 +456,20 @@ fn download_figures(
     cx: &mut Context<Reader>,
 ) -> Task<()> {
     cx.spawn_in(window, async move |_, cx| {
-        for (src, path) in missing {
-            let (client, store, id) = (client.clone(), store.clone(), id.clone());
+        for src in missing {
+            let (client, store, id, key) = (client.clone(), store.clone(), id.clone(), src.clone());
             let fetched = tokio_bridge::spawn(async move {
-                let bytes = client.fetch_bytes(&src).await?;
-                store.write_figure(&id, &src, &bytes).await?;
-                Ok::<_, load::LoadError>(())
+                let bytes = client.fetch_bytes(&key).await?;
+                // Still show a figure the cache failed to keep; it's fetched again next time.
+                if let Err(e) = store.write_figure(&id, &key, &bytes).await {
+                    eprintln!("figure not cached: {e}");
+                }
+                Ok::<_, load::LoadError>(bytes)
             })
             .await;
-            match fetched {
-                Ok(()) => view.update(cx, |view, cx| view.figure_saved(path, cx)),
+            match fetched.map(|bytes| paper_view::figure_image(&src, bytes)) {
+                Ok(Some(image)) => view.update(cx, |view, cx| view.figure_ready(src, image, cx)),
+                Ok(None) => eprintln!("figure in a format that can't be shown: {src}"),
                 Err(e) => eprintln!("figure not downloaded: {e}"),
             }
         }

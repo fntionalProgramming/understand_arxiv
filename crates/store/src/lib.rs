@@ -118,12 +118,6 @@ impl Store {
     ) -> Result<(), StoreError> {
         self.cache.put(&figure_key(id, src), bytes).await
     }
-
-    /// Native only: the file holding a figure, for loading it straight from disk.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn figure_path(&self, id: &ArxivId, src: &str) -> PathBuf {
-        self.cache.file(&figure_key(id, src))
-    }
 }
 
 /// Key-safe form of an ID: old-style IDs contain a `/`, e.g. `math/0601001v1` → `math_0601001v1`.
@@ -174,11 +168,6 @@ mod tests {
                 "https://arxiv.org/html/1706.03762v7/Figures/ModalNet-21.png"
             ),
             "papers/1706.03762v7/figures/1706.03762v7_Figures_ModalNet-21.png"
-        );
-        let store = Store::at("/c");
-        assert_eq!(
-            store.figure_path(&new, "https://arxiv.org/html/1706.03762v7/x1.png"),
-            PathBuf::from("/c/v1/papers/1706.03762v7/figures/1706.03762v7_x1.png")
         );
     }
 

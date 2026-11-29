@@ -27,12 +27,6 @@ impl Cache {
         &self.root
     }
 
-    /// Native only: the file that holds `key`.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn file(&self, key: &str) -> PathBuf {
-        self.root.join(LAYOUT).join(key)
-    }
-
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
         let (base, key) = self.entry(key);
         backend::get(&base, &key)

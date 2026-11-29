@@ -3,15 +3,15 @@
 //! [`prepare`] turns the paper into display items once per open, off the UI thread; rendering
 //! only lays out the blocks near the viewport (gpui's virtualized `list`).
 
-use std::{collections::HashSet, ops::Range, path::Path, sync::Arc};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use document::{BlockKind, Span};
 use gpui::{
-    AnyElement, Context, FontStyle, FontWeight, HighlightStyle, ImageSource, ListAlignment,
-    ListOffset, ListState, SharedString, StyledImage, StyledText, UnderlineStyle, Window, div, img,
-    list, prelude::*, px, relative,
+    AnyElement, Context, FontStyle, FontWeight, HighlightStyle, Image, ImageFormat, ImageSource,
+    ListAlignment, ListOffset, ListState, ObjectFit, SharedString, StyledImage, StyledText,
+    UnderlineStyle, Window, div, img, list, prelude::*, px, relative,
 };
-use store::{Paper, Store};
+use store::Paper;
 
 use crate::theme::Theme;
 
@@ -30,13 +30,15 @@ pub struct Rich {
     mono: Vec<Range<usize>>,
 }
 
-/// One image of a figure: where it lives on arXiv and where its local copy goes.
+/// One image of a figure, known by its arXiv URL (also its cache key).
 pub struct Figure {
     pub src: String,
-    pub path: Arc<Path>,
     width: Option<u32>,
     height: Option<u32>,
 }
+
+/// Figure images by URL. gpui decodes them off the UI thread when first drawn.
+pub type Images = HashMap<String, Arc<Image>>;
 
 pub enum Item {
     Title {
@@ -72,7 +74,7 @@ pub enum Item {
 }
 
 /// One display item per block, plus the title. Call it off the UI thread.
-pub fn prepare(paper: &Paper, store: &Store) -> Vec<Item> {
+pub fn prepare(paper: &Paper) -> Vec<Item> {
     let mut items = vec![Item::Title {
         title: paper.meta.title.clone().into(),
         authors: paper.meta.authors.join(", ").into(),
@@ -109,7 +111,6 @@ pub fn prepare(paper: &Paper, store: &Store) -> Vec<Item> {
                     .iter()
                     .map(|image| Figure {
                         src: image.src.clone(),
-                        path: figure_file(store, &paper.meta.id, &image.src).into(),
                         width: image.width,
                         height: image.height,
                     })
@@ -197,26 +198,45 @@ fn flatten(spans: &[Span], style: HighlightStyle, text: &mut String, out: &mut R
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-fn figure_file(store: &Store, id: &arxiv::ArxivId, src: &str) -> std::path::PathBuf {
-    store.figure_path(id, src)
+/// Wraps cached figure bytes for gpui, telling the format from the bytes themselves (falling
+/// back to the URL's extension). `None` for a format gpui can't draw.
+pub fn figure_image(src: &str, bytes: Vec<u8>) -> Option<Arc<Image>> {
+    let start = bytes.trim_ascii_start();
+    let format = if bytes.starts_with(b"\x89PNG") {
+        ImageFormat::Png
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        ImageFormat::Jpeg
+    } else if bytes.starts_with(b"GIF8") {
+        ImageFormat::Gif
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        ImageFormat::Webp
+    } else if start.starts_with(b"<svg") || start.starts_with(b"<?xml") {
+        ImageFormat::Svg
+    } else {
+        match src.rsplit('.').next()?.to_ascii_lowercase().as_str() {
+            "png" => ImageFormat::Png,
+            "jpg" | "jpeg" => ImageFormat::Jpeg,
+            "gif" => ImageFormat::Gif,
+            "webp" => ImageFormat::Webp,
+            "svg" => ImageFormat::Svg,
+            _ => return None,
+        }
+    };
+    Some(Arc::new(Image::from_bytes(format, bytes)))
 }
 
-/// The browser loads figures by URL, so there's no file.
-#[cfg(target_family = "wasm")]
-fn figure_file(_: &Store, _: &arxiv::ArxivId, _: &str) -> std::path::PathBuf {
-    std::path::PathBuf::new()
+/// Each figure URL once, in reading order.
+pub fn figure_srcs(items: &[Item]) -> Vec<String> {
+    let mut srcs: Vec<String> = Vec::new();
+    for figure in figures(items) {
+        if !srcs.contains(&figure.src) {
+            srcs.push(figure.src.clone());
+        }
+    }
+    srcs
 }
 
-/// The figures whose files are already on disk. Does file I/O: call it off the UI thread.
-pub fn saved_figures(items: &[Item]) -> HashSet<Arc<Path>> {
-    figures(items)
-        .filter(|f| f.path.is_file())
-        .map(|f| f.path.clone())
-        .collect()
-}
-
-pub fn figures(items: &[Item]) -> impl Iterator<Item = &Figure> {
+fn figures(items: &[Item]) -> impl Iterator<Item = &Figure> {
     items.iter().flat_map(|item| match item {
         Item::Figure { images, .. } => images.as_slice(),
         _ => &[],
@@ -236,18 +256,18 @@ pub struct PaperView {
     items: Arc<Vec<Item>>,
     /// Text zoom, 1.0 = default size.
     zoom: f32,
-    /// Figures with a local file; the rest show placeholders until downloaded.
-    saved: Arc<HashSet<Arc<Path>>>,
+    /// Figures loaded from the cache; the rest show placeholders until downloaded.
+    images: Arc<Images>,
     list: ListState,
 }
 
 impl PaperView {
-    pub fn new(items: Arc<Vec<Item>>, saved: HashSet<Arc<Path>>) -> Self {
+    pub fn new(items: Arc<Vec<Item>>, images: Images) -> Self {
         let list = ListState::new(items.len(), ListAlignment::Top, px(1000.));
         Self {
             items,
             zoom: 1.0,
-            saved: Arc::new(saved),
+            images: Arc::new(images),
             list,
         }
     }
@@ -287,8 +307,8 @@ impl PaperView {
         self.list.is_scrolled_to_end() == Some(true)
     }
 
-    pub fn figure_saved(&mut self, path: Arc<Path>, cx: &mut Context<Self>) {
-        Arc::make_mut(&mut self.saved).insert(path);
+    pub fn figure_ready(&mut self, src: String, image: Arc<Image>, cx: &mut Context<Self>) {
+        Arc::make_mut(&mut self.images).insert(src, image);
         cx.notify();
     }
 }
@@ -296,7 +316,7 @@ impl PaperView {
 impl Render for PaperView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let items = self.items.clone();
-        let saved = self.saved.clone();
+        let images = self.images.clone();
         let zoom = self.zoom;
         list(self.list.clone(), move |ix, window, _cx| {
             let theme = Theme::for_window(window);
@@ -309,7 +329,7 @@ impl Render for PaperView {
                     div()
                         .w(px(COLUMN_WIDTH))
                         .max_w_full()
-                        .child(render_item(&items[ix], &saved, theme, zoom)),
+                        .child(render_item(&items[ix], &images, theme, zoom)),
                 )
                 .into_any_element()
         })
@@ -323,7 +343,7 @@ fn styled(rich: &Rich) -> StyledText {
         .with_font_family_overrides(rich.mono.iter().map(|r| (r.clone(), MONO_FONT.into())))
 }
 
-fn render_item(item: &Item, saved: &HashSet<Arc<Path>>, theme: Theme, zoom: f32) -> AnyElement {
+fn render_item(item: &Item, images: &Images, theme: Theme, zoom: f32) -> AnyElement {
     let block = div()
         .pb(px(14.))
         .text_size(px(15. * zoom))
@@ -373,16 +393,15 @@ fn render_item(item: &Item, saved: &HashSet<Arc<Path>>, theme: Theme, zoom: f32)
             )
             .child(div().flex_1().min_w_0().child(styled(rich)))
             .into_any_element(),
-        Item::Figure { images, caption } => block
+        Item::Figure {
+            images: parts,
+            caption,
+        } => block
             .flex()
             .flex_col()
             .items_center()
             .gap_2()
-            .children(
-                images
-                    .iter()
-                    .map(|figure| figure_image(figure, saved, theme)),
-            )
+            .children(parts.iter().map(|figure| figure_box(figure, images, theme)))
             .child(
                 div()
                     .text_size(px(13. * zoom))
@@ -470,9 +489,9 @@ fn render_item(item: &Item, saved: &HashSet<Arc<Path>>, theme: Theme, zoom: f32)
     }
 }
 
-/// The figure from its local file (decoded off the UI thread by gpui), or a box of its aspect
-/// ratio while it downloads.
-fn figure_image(figure: &Figure, saved: &HashSet<Arc<Path>>, theme: Theme) -> AnyElement {
+/// The figure from its cached bytes, fitted inside a box of the page's aspect ratio without
+/// stretching, or that box alone while the figure downloads.
+fn figure_box(figure: &Figure, images: &Images, theme: Theme) -> AnyElement {
     let (width, height) = display_size(figure.width, figure.height);
     let placeholder = move || {
         div()
@@ -482,23 +501,13 @@ fn figure_image(figure: &Figure, saved: &HashSet<Arc<Path>>, theme: Theme) -> An
             .bg(theme.surface)
             .into_any_element()
     };
-    // In the browser figures load straight from arXiv (its images allow CORS); natively they
-    // load from the cache once downloaded.
-    #[cfg(target_family = "wasm")]
-    let source = {
-        let _ = saved;
-        ImageSource::from(figure.src.clone())
+    let Some(image) = images.get(&figure.src) else {
+        return placeholder();
     };
-    #[cfg(not(target_family = "wasm"))]
-    let source = {
-        if !saved.contains(&figure.path) {
-            return placeholder();
-        }
-        ImageSource::from(figure.path.clone())
-    };
-    img(source)
+    img(ImageSource::Image(image.clone()))
         .w(px(width))
         .h(px(height))
+        .object_fit(ObjectFit::Contain)
         .with_loading(placeholder)
         .with_fallback(placeholder)
         .into_any_element()
@@ -541,51 +550,38 @@ mod tests {
     }
 
     #[test]
-    fn saved_figures_are_the_ones_on_disk() {
-        use arxiv::{Metadata, parse_id};
-        use document::{Block, Document, Image};
-        let image = |name: &str| Image {
-            src: format!("https://arxiv.org/html/2402.08954v1/{name}"),
-            width: None,
-            height: None,
-        };
-        let meta = Metadata {
-            id: parse_id("2402.08954v1").unwrap(),
-            title: String::new(),
-            authors: vec![],
-            abstract_text: String::new(),
-            categories: vec![],
-            published: String::new(),
-            updated: String::new(),
-        };
-        let figure = Block {
-            id: "S1.F1".into(),
-            kind: BlockKind::Figure {
-                images: vec![image("a.png"), image("b.png")],
-                caption: vec![],
-            },
-        };
-        let paper = Paper {
-            meta,
-            doc: Document {
-                blocks: vec![figure],
-            },
-        };
-        let dir = std::env::temp_dir().join(format!("arxiv-figs-{}", std::process::id()));
-        let store = Store::at(&dir);
-        crate::tokio_bridge::block_on(store.write_figure(
-            &paper.meta.id,
-            &image("a.png").src,
-            b"png",
-        ))
-        .unwrap();
+    fn figure_format_comes_from_the_bytes() {
+        let format = |src: &str, bytes: &[u8]| figure_image(src, bytes.to_vec()).map(|i| i.format);
+        assert_eq!(format("x.bin", b"\x89PNG\r\n"), Some(ImageFormat::Png));
+        assert_eq!(
+            format("x.png", &[0xff, 0xd8, 0xff, 0xe0]),
+            Some(ImageFormat::Jpeg)
+        );
+        assert_eq!(format("x", b"RIFF\0\0\0\0WEBPVP8"), Some(ImageFormat::Webp));
+        assert_eq!(format("x", b"  <svg xmlns=..."), Some(ImageFormat::Svg));
+        assert_eq!(format("figure.JPG", b"????"), Some(ImageFormat::Jpeg));
+        assert_eq!(format("figure.eps", b"%!PS"), None);
+    }
 
-        let items = prepare(&paper, &store);
-        let saved = saved_figures(&items);
-        let all: Vec<_> = figures(&items).map(|f| f.path.clone()).collect();
-        assert_eq!(all.len(), 2);
-        assert!(saved.contains(&all[0]) && !saved.contains(&all[1]));
-        std::fs::remove_dir_all(dir).unwrap();
+    #[test]
+    fn figure_srcs_are_unique_in_reading_order() {
+        let figure = |srcs: &[&str]| Item::Figure {
+            images: srcs
+                .iter()
+                .map(|s| Figure {
+                    src: s.to_string(),
+                    width: None,
+                    height: None,
+                })
+                .collect(),
+            caption: rich(&[]),
+        };
+        let items = [
+            figure(&["b", "a"]),
+            Item::Paragraph(rich(&[])),
+            figure(&["a", "c"]),
+        ];
+        assert_eq!(figure_srcs(&items), ["b", "a", "c"]);
     }
 
     #[test]
