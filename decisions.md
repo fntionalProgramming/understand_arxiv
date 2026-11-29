@@ -64,8 +64,8 @@ the web side myself first.
   that wrap like text: words with their styles, plus formula images. Every piece hangs its baseline
   on the bottom of its line, using gpui's own baseline rule and the real font metrics.
 - Paragraphs without math are unchanged.
-- **Known limits:** inline math in captions, table cells and footnotes stays LaTeX; selecting text
-  inside these paragraphs will need extra work later.
+- **Known limits:** selecting text inside these paragraphs will need extra work later. (Inline math
+  in captions, table cells, notes and headings: done in D15.)
 
 ### D13. Formulas render again on zoom and light/dark changes
 - Each zoom level and theme gets its own sharp picture, cached per size and colour.
@@ -83,6 +83,21 @@ the web side myself first.
 - **Measured** at 15 pt, rasterized at 8×: 13.6% more ink over five sample formulas, identical
   widths and baselines, nothing clipped. Fixture coverage unchanged (450 of 452).
 - **Undo:** put `NewCMMath-Regular.otf` back (from `typst-assets` 0.15.1) and bump `RENDER_VERSION`.
+
+### D15. Inline math everywhere text appears, each text size with its own pictures
+- **The report:** "below 3.2.2, a small description with LaTeX rendering missing" in *Attention Is
+  All You Need*. The Figure 2 caption there has no math. The small text is footnote 4, shown just
+  above the 3.2.2 heading: its `q`, `k` and `q·k = Σ qᵢkᵢ` were raw LaTeX, because only paragraphs
+  and list items used the word/formula flow (D12).
+- **Chosen:** figure and table captions, table cells, footnotes, references and headings all use
+  the same `Body` as paragraphs. A flow carries its text type (size, line height) and sets it
+  itself, so its words, its formulas and its baseline can't disagree. One collector,
+  `paper_view::formulas`, walks every text, so everything it finds is rendered.
+- **Considered:** drawing the 15 px pictures scaled down to 13 px in captions. gpui rasterizes an
+  SVG once at its own size and then scales the bitmap, so that would be softer (and headings would
+  be scaled *up*). Each size is rendered instead (13 px for captions, 16–21 px for headings),
+  cached per size like the zoom levels (D13). A formula used at two sizes renders twice.
+- **Undo:** make `body()` return `Body::Text` for the small types; their math goes back to LaTeX.
 
 ## 2026-11-29: round 2 (input, figures, cache, web shell)
 

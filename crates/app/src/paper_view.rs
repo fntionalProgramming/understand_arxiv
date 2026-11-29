@@ -55,30 +55,96 @@ pub struct Formula {
 /// Rendered formulas by [`formula_key`]. Formulas not in here show as LaTeX text.
 pub type Formulas = HashMap<String, Formula>;
 
-pub fn formula_key(latex: &str, display: bool) -> String {
-    format!("{}:{latex}", if display { "display" } else { "inline" })
+/// `size` is the unzoomed text size the formula sits in: each size gets its own sharp picture.
+fn formula_key(latex: &str, display: bool, size: f32) -> String {
+    let kind = if display { "display" } else { "inline" };
+    format!("{kind}:{size}:{latex}")
 }
 
-/// Each display equation's LaTeX once, in reading order.
-pub fn display_formulas(items: &[Item]) -> Vec<String> {
-    let mut latexes: Vec<String> = Vec::new();
-    for item in items {
-        if let Item::Math { latex, .. } = item
-            && !latexes.iter().any(|l| l == latex.as_ref())
-        {
-            latexes.push(latex.to_string());
+/// A formula to render: its LaTeX, whether it's a display equation, and the unzoomed text size
+/// it sits in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormulaRef {
+    pub latex: String,
+    pub display: bool,
+    pub size: f32,
+}
+
+impl FormulaRef {
+    pub fn key(&self) -> String {
+        formula_key(&self.latex, self.display, self.size)
+    }
+}
+
+/// Every formula once: display equations first, then inline ones (in paragraphs, lists,
+/// captions, table cells and notes) in reading order.
+pub fn formulas(items: &[Item]) -> Vec<FormulaRef> {
+    let display = items.iter().filter_map(|item| match item {
+        Item::Math { latex, .. } => Some(FormulaRef {
+            latex: latex.to_string(),
+            display: true,
+            size: BODY.size,
+        }),
+        _ => None,
+    });
+    let inline = items.iter().flat_map(bodies).flat_map(|body| match body {
+        Body::Text(_) => Vec::new(),
+        Body::Flow { ty, pieces } => pieces
+            .iter()
+            .filter_map(|piece| match piece {
+                Piece::Math(latex) => Some(FormulaRef {
+                    latex: latex.to_string(),
+                    display: false,
+                    size: ty.size,
+                }),
+                Piece::Word(_) => None,
+            })
+            .collect(),
+    });
+    let mut out: Vec<FormulaRef> = Vec::new();
+    for formula in display.chain(inline) {
+        if !out.contains(&formula) {
+            out.push(formula);
         }
     }
-    latexes
+    out
 }
 
-/// The text of a paragraph or list item.
+/// The texts of an item that can hold inline math.
+fn bodies(item: &Item) -> Vec<&Body> {
+    match item {
+        Item::Paragraph(body) | Item::Bullet { body, .. } | Item::Note { body, .. } => vec![body],
+        Item::Figure { caption, .. } => vec![caption],
+        Item::Table { caption, rows } => std::iter::once(caption)
+            .chain(rows.iter().flatten().flatten())
+            .collect(),
+        Item::Title { .. } | Item::Heading { .. } | Item::Math { .. } => Vec::new(),
+    }
+}
+
+/// A text size and its line height (relative), before zoom.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Type {
+    size: f32,
+    line_height: f32,
+}
+
+/// Paragraphs and lists.
+const BODY: Type = Type {
+    size: 15.,
+    line_height: 1.55,
+};
+/// Captions, table cells and notes.
+const SMALL: Type = Type { size: 13., ..BODY };
+
+/// A text that can hold inline math: a paragraph, list item, caption, table cell or note.
 pub enum Body {
     /// No math: one styled text, laid out by gpui's text system.
     Text(Rich),
     /// Has inline math: words and formulas as pieces that wrap like a line of text (gpui text
-    /// can't hold images).
-    Flow(Vec<Piece>),
+    /// can't hold images). It sets its own text size, so its words, its formulas (rendered for
+    /// `ty.size`) and its baseline always agree.
+    Flow { ty: Type, pieces: Vec<Piece> },
 }
 
 pub enum Piece {
@@ -88,13 +154,13 @@ pub enum Piece {
     Math(SharedString),
 }
 
-fn body(spans: &[Span]) -> Body {
+fn body(spans: &[Span], ty: Type) -> Body {
     if !has_math(spans) {
         return Body::Text(rich(spans));
     }
     let mut pieces = Vec::new();
     collect_pieces(spans, HighlightStyle::default(), &mut pieces);
-    Body::Flow(pieces)
+    Body::Flow { ty, pieces }
 }
 
 fn has_math(spans: &[Span]) -> bool {
@@ -157,28 +223,6 @@ fn link_style(style: HighlightStyle) -> HighlightStyle {
     }
 }
 
-/// Each inline formula's LaTeX once, in reading order.
-pub fn inline_formulas(items: &[Item]) -> Vec<String> {
-    let mut latexes: Vec<String> = Vec::new();
-    for item in items {
-        if let Item::Paragraph(Body::Flow(pieces))
-        | Item::Bullet {
-            body: Body::Flow(pieces),
-            ..
-        } = item
-        {
-            for piece in pieces {
-                if let Piece::Math(latex) = piece
-                    && !latexes.iter().any(|l| l == latex.as_ref())
-                {
-                    latexes.push(latex.to_string());
-                }
-            }
-        }
-    }
-    latexes
-}
-
 pub enum Item {
     Title {
         title: SharedString,
@@ -196,11 +240,11 @@ pub enum Item {
     },
     Figure {
         images: Vec<Figure>,
-        caption: Rich,
+        caption: Body,
     },
     Table {
-        caption: Rich,
-        rows: Option<Vec<Vec<Rich>>>,
+        caption: Body,
+        rows: Option<Vec<Vec<Body>>>,
     },
     Math {
         latex: SharedString,
@@ -208,7 +252,7 @@ pub enum Item {
     },
     Note {
         label: SharedString,
-        rich: Rich,
+        body: Body,
     },
 }
 
@@ -235,7 +279,7 @@ pub fn prepare(paper: &Paper) -> Vec<Item> {
                     rich: rich(&all),
                 }
             }
-            BlockKind::Paragraph(spans) => Item::Paragraph(body(spans)),
+            BlockKind::Paragraph(spans) => Item::Paragraph(body(spans, BODY)),
             BlockKind::ListItem {
                 depth,
                 marker,
@@ -243,7 +287,7 @@ pub fn prepare(paper: &Paper) -> Vec<Item> {
             } => Item::Bullet {
                 depth: *depth,
                 marker: marker.clone().into(),
-                body: body(spans),
+                body: body(spans, BODY),
             },
             BlockKind::Figure { images, caption } => Item::Figure {
                 images: images
@@ -254,13 +298,13 @@ pub fn prepare(paper: &Paper) -> Vec<Item> {
                         height: image.height,
                     })
                     .collect(),
-                caption: rich(caption),
+                caption: body(caption, SMALL),
             },
             BlockKind::Table { caption, rows } => Item::Table {
-                caption: rich(caption),
+                caption: body(caption, SMALL),
                 rows: rows.as_ref().map(|rows| {
                     rows.iter()
-                        .map(|r| r.iter().map(|c| rich(c)).collect())
+                        .map(|r| r.iter().map(|c| body(c, SMALL)).collect())
                         .collect()
                 }),
             },
@@ -270,11 +314,11 @@ pub fn prepare(paper: &Paper) -> Vec<Item> {
             },
             BlockKind::Footnote { mark, spans } => Item::Note {
                 label: mark.clone().into(),
-                rich: rich(spans),
+                body: body(spans, SMALL),
             },
             BlockKind::Reference { label, spans } => Item::Note {
                 label: label.clone().into(),
-                rich: rich(spans),
+                body: body(spans, SMALL),
             },
         }
     }));
@@ -489,35 +533,46 @@ fn styled(rich: &Rich) -> StyledText {
         .with_font_family_overrides(rich.mono.iter().map(|r| (r.clone(), MONO_FONT.into())))
 }
 
-/// Body text geometry: where gpui puts the baseline in a line box, so inline formulas can sit on it.
+/// The text font's vertical metrics, so inline formulas can sit on the baseline of any text size.
 #[derive(Clone, Copy)]
 struct Metrics {
     zoom: f32,
-    line_height: f32,
-    /// From the top of a text line box to its baseline.
+    /// Ascent and descent at 1 px; gpui scales them linearly with the size.
+    ascent: f32,
+    descent: f32,
+}
+
+/// One text size's line box, in px at the current zoom.
+struct Line {
+    size: f32,
+    height: f32,
+    /// From the top of the line box to its baseline.
     baseline: f32,
 }
 
 impl Metrics {
     fn for_window(window: &Window, zoom: f32) -> Self {
-        let size = px(BODY_SIZE * zoom);
-        let line_height = BODY_SIZE * zoom * LINE_HEIGHT;
         let text_system = window.text_system();
         let font = text_system.resolve_font(&window.text_style().font());
-        let ascent = text_system.ascent(font, size).as_f32();
-        let descent = text_system.descent(font, size).as_f32();
-        // As gpui's line painter does: padding split evenly above and below the glyphs.
-        let baseline = (line_height - ascent - descent) / 2. + ascent;
         Self {
             zoom,
-            line_height,
-            baseline,
+            ascent: text_system.ascent(font, px(1.)).as_f32(),
+            descent: text_system.descent(font, px(1.)).as_f32(),
+        }
+    }
+
+    fn line(&self, ty: Type) -> Line {
+        let size = ty.size * self.zoom;
+        let height = size * ty.line_height;
+        let (ascent, descent) = (self.ascent * size, self.descent * size);
+        Line {
+            size,
+            height,
+            // As gpui's line painter does: padding split evenly above and below the glyphs.
+            baseline: (height - ascent - descent) / 2. + ascent,
         }
     }
 }
-
-pub const BODY_SIZE: f32 = 15.;
-const LINE_HEIGHT: f32 = 1.55;
 
 fn render_item(
     item: &Item,
@@ -529,8 +584,8 @@ fn render_item(
     let zoom = metrics.zoom;
     let block = div()
         .pb(px(14.))
-        .text_size(px(BODY_SIZE * zoom))
-        .line_height(relative(LINE_HEIGHT));
+        .text_size(px(BODY.size * zoom))
+        .line_height(relative(BODY.line_height));
     match item {
         Item::Title { title, authors } => block
             .pt(px(40.))
@@ -594,16 +649,16 @@ fn render_item(
             .children(parts.iter().map(|figure| figure_box(figure, images, theme)))
             .child(
                 div()
-                    .text_size(px(13. * zoom))
+                    .text_size(px(SMALL.size * zoom))
                     .text_color(theme.muted)
-                    .child(styled(caption)),
+                    .child(render_body(caption, formulas, metrics)),
             )
             .into_any_element(),
         Item::Table { caption, rows } => {
             let grid = match rows {
                 None => div()
                     .p_3()
-                    .text_size(px(13. * zoom))
+                    .text_size(px(SMALL.size * zoom))
                     .text_color(theme.muted)
                     .bg(theme.surface)
                     .rounded_md()
@@ -612,7 +667,7 @@ fn render_item(
                 Some(rows) => div()
                     .flex()
                     .flex_col()
-                    .text_size(px(13. * zoom))
+                    .text_size(px(SMALL.size * zoom))
                     .children(rows.iter().map(|row| {
                         div()
                             .flex()
@@ -624,7 +679,7 @@ fn render_item(
                                     .min_w_0()
                                     .px_1()
                                     .py(px(3.))
-                                    .child(styled(cell))
+                                    .child(render_body(cell, formulas, metrics))
                             }))
                     }))
                     .into_any_element(),
@@ -635,9 +690,9 @@ fn render_item(
                 .gap_2()
                 .child(
                     div()
-                        .text_size(px(13. * zoom))
+                        .text_size(px(SMALL.size * zoom))
                         .text_color(theme.muted)
-                        .child(styled(caption)),
+                        .child(render_body(caption, formulas, metrics)),
                 )
                 .child(grid)
                 .into_any_element()
@@ -646,7 +701,7 @@ fn render_item(
             .flex()
             .items_center()
             .gap_3()
-            .child(match formulas.get(&formula_key(latex, true)) {
+            .child(match formulas.get(&formula_key(latex, true, BODY.size)) {
                 Some(formula) => display_formula(formula, zoom),
                 None => div()
                     .flex_1()
@@ -656,7 +711,7 @@ fn render_item(
                     .rounded_md()
                     .bg(theme.surface)
                     .font_family(MONO_FONT)
-                    .text_size(px(13. * zoom))
+                    .text_size(px(SMALL.size * zoom))
                     .child(latex.clone())
                     .into_any_element(),
             })
@@ -666,17 +721,22 @@ fn render_item(
                     .map(|n| div().text_color(theme.muted).child(n)),
             )
             .into_any_element(),
-        Item::Note { label, rich } => block
+        Item::Note { label, body } => block
             .flex()
             .gap_2()
-            .text_size(px(13. * zoom))
+            .text_size(px(SMALL.size * zoom))
             .child(
                 div()
                     .flex_none()
                     .text_color(theme.muted)
                     .child(label.clone()),
             )
-            .child(div().flex_1().min_w_0().child(styled(rich)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(render_body(body, formulas, metrics)),
+            )
             .into_any_element(),
     }
 }
@@ -684,15 +744,16 @@ fn render_item(
 fn render_body(body: &Body, formulas: &Formulas, metrics: Metrics) -> AnyElement {
     match body {
         Body::Text(rich) => styled(rich).into_any_element(),
-        Body::Flow(pieces) => flow(pieces, formulas, metrics),
+        Body::Flow { ty, pieces } => flow(pieces, *ty, formulas, metrics),
     }
 }
 
 /// Words and inline formulas wrapped like a line of text. Every piece hangs its baseline on the
 /// bottom of its flex line (a negative bottom margin of its depth below the baseline), so text
 /// and formulas share one baseline; the gap between lines then makes room for the deepest part.
-fn flow(pieces: &[Piece], formulas: &Formulas, metrics: Metrics) -> AnyElement {
-    let text_depth = metrics.line_height - metrics.baseline;
+fn flow(pieces: &[Piece], ty: Type, formulas: &Formulas, metrics: Metrics) -> AnyElement {
+    let line = metrics.line(ty);
+    let text_depth = line.height - line.baseline;
     let mut deepest = text_depth;
     let children: Vec<AnyElement> = pieces
         .iter()
@@ -701,9 +762,9 @@ fn flow(pieces: &[Piece], formulas: &Formulas, metrics: Metrics) -> AnyElement {
                 .mb(px(-text_depth))
                 .child(styled(rich))
                 .into_any_element(),
-            Piece::Math(latex) => match formulas.get(&formula_key(latex, false)) {
+            Piece::Math(latex) => match formulas.get(&formula_key(latex, false, ty.size)) {
                 Some(formula) => {
-                    let scale = BODY_SIZE * metrics.zoom / formula.size;
+                    let scale = line.size / formula.size;
                     let (width, height) = (formula.width * scale, formula.height * scale);
                     let depth = (formula.height - formula.baseline) * scale;
                     deepest = deepest.max(depth);
@@ -722,6 +783,8 @@ fn flow(pieces: &[Piece], formulas: &Formulas, metrics: Metrics) -> AnyElement {
         })
         .collect();
     div()
+        .text_size(px(line.size))
+        .line_height(px(line.height))
         .flex()
         .flex_wrap()
         .items_end()
@@ -734,7 +797,7 @@ fn flow(pieces: &[Piece], formulas: &Formulas, metrics: Metrics) -> AnyElement {
 /// A display equation, centred; scaled down to fit the column if it's wider (numbers stay visible).
 fn display_formula(formula: &Formula, zoom: f32) -> AnyElement {
     let room = COLUMN_WIDTH - 48.;
-    let scale = (BODY_SIZE * zoom / formula.size).min(room / formula.width.max(1.));
+    let scale = (BODY.size * zoom / formula.size).min(room / formula.width.max(1.));
     div()
         .flex_1()
         .min_w_0()
@@ -812,14 +875,17 @@ mod tests {
     #[test]
     fn paragraphs_with_math_become_word_and_formula_pieces() {
         let text = |s: &str| Span::Text(s.into());
-        assert!(matches!(body(&[text("no math here")]), Body::Text(_)));
+        assert!(matches!(body(&[text("no math here")], BODY), Body::Text(_)));
 
-        let Body::Flow(pieces) = body(&[
-            text("Let "),
-            Span::Math("x^2".into()),
-            text(" be "),
-            Span::Emph(vec![text("very big")]),
-        ]) else {
+        let Body::Flow { pieces, .. } = body(
+            &[
+                text("Let "),
+                Span::Math("x^2".into()),
+                text(" be "),
+                Span::Emph(vec![text("very big")]),
+            ],
+            BODY,
+        ) else {
             panic!("math should make a flow");
         };
         let shown: Vec<String> = pieces
@@ -835,10 +901,73 @@ mod tests {
             panic!()
         };
         assert_eq!(very.styles[0].1.font_style, Some(FontStyle::Italic));
+    }
+
+    #[test]
+    fn formulas_come_from_every_text_at_its_own_size() {
+        let math = |latex: &str| vec![Span::Math(latex.into())];
+        let items = [
+            Item::Paragraph(body(&math("x"), BODY)),
+            Item::Note {
+                label: "1".into(),
+                body: body(&math("x"), SMALL),
+            },
+            Item::Figure {
+                images: Vec::new(),
+                caption: body(&math("y"), SMALL),
+            },
+            Item::Table {
+                caption: body(&math("z"), SMALL),
+                rows: Some(vec![vec![body(&math("x"), SMALL), body(&math("w"), SMALL)]]),
+            },
+            Item::Math {
+                latex: "E".into(),
+                number: None,
+            },
+        ];
+        let found: Vec<(String, bool, f32)> = formulas(&items)
+            .into_iter()
+            .map(|f| (f.latex, f.display, f.size))
+            .collect();
+        let row = |latex: &str, display, size| (latex.to_string(), display, size);
         assert_eq!(
-            inline_formulas(&[Item::Paragraph(body(&[Span::Math("x^2".into())]))]),
-            ["x^2"]
+            found,
+            [
+                row("E", true, 15.),
+                row("x", false, 15.),
+                // The same formula in smaller text gets its own picture, once.
+                row("x", false, 13.),
+                row("y", false, 13.),
+                row("z", false, 13.),
+                row("w", false, 13.),
+            ]
         );
+    }
+
+    #[test]
+    fn math_in_the_transformer_footnote_is_rendered() {
+        // Footnote 4, just above section 3.2.2: its q, k and q·k = Σ qᵢkᵢ showed as raw LaTeX.
+        let html = include_str!("../../document/tests/fixtures/1706.03762v7.html");
+        let paper = Paper {
+            meta: arxiv::Metadata {
+                id: arxiv::parse_id("1706.03762v7").unwrap(),
+                title: String::new(),
+                authors: Vec::new(),
+                abstract_text: String::new(),
+                categories: Vec::new(),
+                published: String::new(),
+                updated: String::new(),
+            },
+            doc: document::parse_html(html).unwrap(),
+        };
+        let wanted = formulas(&prepare(&paper));
+        assert!(wanted.contains(&FormulaRef {
+            latex: r"q\cdot k=\sum_{i=1}^{d_{k}}q_{i}k_{i}".into(),
+            display: false,
+            size: SMALL.size,
+        }));
+        // Table 1's cells.
+        assert!(wanted.iter().any(|f| f.latex == r"O(n^{2}\cdot d)"));
     }
 
     #[test]
@@ -866,11 +995,11 @@ mod tests {
                     height: None,
                 })
                 .collect(),
-            caption: rich(&[]),
+            caption: body(&[], SMALL),
         };
         let items = [
             figure(&["b", "a"]),
-            Item::Paragraph(body(&[])),
+            Item::Paragraph(body(&[], BODY)),
             figure(&["a", "c"]),
         ];
         assert_eq!(figure_srcs(&items), ["b", "a", "c"]);
