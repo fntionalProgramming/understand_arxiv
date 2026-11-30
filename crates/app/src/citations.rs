@@ -558,10 +558,27 @@ impl Cites {
             .into_iter()
             .flatten()
             .collect();
+        let card = r.card.map(|c| {
+            let has_label = self
+                .list
+                .get(c.target.cite)
+                .is_some_and(|c| !c.label.is_empty());
+            (c.spot, has_label)
+        });
         let (frame, view) = (self.frame.clone(), cx.weak_entity());
         canvas(
             |_, _, _| (),
             move |_, _, window, cx| {
+                // A card that has lost its room (the window shrank) isn't drawn, so it mustn't
+                // stay open to take the next Esc.
+                if card.is_some_and(|(spot, label)| {
+                    room(spot, window.viewport_size(), label).is_none()
+                }) {
+                    let view = view.clone();
+                    window.defer(cx, move |_, cx| {
+                        view.update(cx, |view, cx| view.cites.dismiss(cx)).ok();
+                    });
+                }
                 let drawn = std::mem::take(&mut *frame.borrow_mut());
                 let moved = watched
                     .iter()
@@ -2340,5 +2357,75 @@ pub(crate) mod tests {
         // The wait for the card goes on, and the marker isn't dismissed.
         wait(cx, 300);
         assert_eq!(open_preview(cx, &view), Some(0));
+    }
+
+    /// A window too short for any card beside the first line of text in view, with that line's
+    /// first citation under a selection (something Esc normally clears).
+    fn short_window(cx: &mut TestAppContext) -> (Entity<PaperView>, &mut VisualTestContext) {
+        let (view, cx) = open(cx);
+        cx.update(|window, cx| {
+            crate::paper_view::bind_keys(cx);
+            window.focus(&view.focus_handle(cx), cx);
+        });
+        cx.simulate_resize(gpui::size(px(800.), px(100.)));
+        // Scroll until the first paragraph is just under the toolbar: little room below it, and
+        // above it only the toolbar.
+        for _ in 0..12 {
+            if cx
+                .debug_bounds("text-0-0")
+                .is_some_and(|b| b.top() < px(70.))
+            {
+                break;
+            }
+            view.update(cx, |v, cx| {
+                v.scroll(crate::paper_view::Scroll::Line(0.5), cx)
+            });
+            cx.run_until_parked();
+        }
+        (view, cx)
+    }
+
+    fn select_along(cx: &mut VisualTestContext, start: gpui::Point<Pixels>) {
+        let none = Modifiers::none();
+        cx.simulate_mouse_down(start, MouseButton::Left, none);
+        cx.simulate_mouse_move(start + point(px(30.), px(0.)), MouseButton::Left, none);
+        cx.simulate_mouse_up(start + point(px(30.), px(0.)), MouseButton::Left, none);
+    }
+
+    #[gpui::test]
+    fn a_card_with_no_room_is_not_open_and_esc_does_its_normal_job(cx: &mut TestAppContext) {
+        let (view, cx) = short_window(cx);
+        let start = line_start(cx, "text-0-0");
+        select_along(cx, start);
+        assert!(view.read_with(cx, |v, _| v.selected_text()).is_some());
+        rest_on(cx, &view, start, 0);
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), None, "no card is open");
+        assert!(cx.debug_bounds("citation-preview").is_none());
+        cx.simulate_keystrokes("escape");
+        assert!(
+            view.read_with(cx, |v, _| v.selected_text()).is_none(),
+            "the first Esc cleared the selection"
+        );
+    }
+
+    #[gpui::test]
+    fn an_open_card_that_has_no_room_any_more_is_cleared_and_esc_works_again(
+        cx: &mut TestAppContext,
+    ) {
+        // A resize normally ends the hover first; this puts the card in the state a resize that
+        // keeps the pointer in place would leave: open, with no room.
+        let (view, cx) = short_window(cx);
+        let start = line_start(cx, "text-0-0");
+        select_along(cx, start);
+        rest_on(cx, &view, start, 0);
+        view.update(cx, |v, cx| {
+            v.cites.rules.show(0, true);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(open_preview(cx, &view), None, "cleared after the frame");
+        cx.simulate_keystrokes("escape");
+        assert!(view.read_with(cx, |v, _| v.selected_text()).is_none());
     }
 }
