@@ -3,14 +3,13 @@
 Choices made without asking, for you to review. Newest first. Each entry says what was chosen,
 what else was considered, why, and how to undo it.
 
-## Status of branches (not merged into `main` yet)
+## Status of branches (all merged into `main`)
 
-`try/round3` holds everything: the five round 2 branches (stacked, ending in `try/math`) plus the
-three round 3 branches merged on top. Try that one:
+Everything below is in `main`, merged after you tried it and said so. The "Checked" column says
+what had been checked before the merge.
 
 ```sh
-git switch try/round3
-cargo run --release -p app -- 1706.03762v7      # Mac app: contents panel, footnote math, figure cards
+cargo run --release -p app -- 1706.03762v7      # Mac app
 cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
 ```
 
@@ -27,9 +26,6 @@ cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
 | `try/tables` (on `try/round3`) | Tables with merged cells, headers and rules; file format 2 (T3, T4) | Tests; offscreen screenshots of Transformer Table 3 and Llama 2 Table 1 |
 | `try/annotate` (on `try/tables`) | Select, copy, highlight, underline, notes panel, ⌘/ sheet (A1–A6) | gpui window tests for every gesture and key, including real mouse events over laid-out text; offscreen dark-mode screenshots. **Not tried by hand yet** |
 | `try/round3` | All of the above, merged | All checks pass. Offscreen Metal screenshots (dark and light) of the Transformer and DDPM. **Not opened in a browser; clicks and keys checked only in tests** |
-
-Say "merge" once you've tried `try/round3`, or turn on Safari's remote automation (D8) and I'll
-check the web side myself first.
 
 ## 2026-11-30: annotations (`try/annotate`, on top of `try/tables`)
 
