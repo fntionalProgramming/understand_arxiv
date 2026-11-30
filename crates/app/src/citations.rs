@@ -205,37 +205,216 @@ pub fn track(layout: TextLayout, keys: Vec<(usize, usize)>, frame: Frame) -> Any
     .into_any_element()
 }
 
-/// What the paper knows about citations while it's open.
+/// What to do about the two timers, and whether the paper needs drawing again.
+#[derive(Debug, Default, PartialEq)]
+struct Act {
+    /// The 400 ms wait for the card of a citation.
+    wait: Timer<usize>,
+    /// The 300 ms grace time before the card closes.
+    grace: Timer<()>,
+    redraw: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Clone, Copy)]
+enum Timer<T> {
+    #[default]
+    Keep,
+    Stop,
+    Start(T),
+}
+
+/// The open card: the marker it belongs to and the spot on that marker's line it hangs from.
+#[derive(Clone, Copy)]
+struct Card {
+    target: Target,
+    spot: Bounds<Pixels>,
+}
+
+/// The rules for the hovered marker, the card and the dismissed marker. No window, no timers:
+/// each event changes the state and says what the timers should do ([`Act`]), so the table is
+/// tested without drawing anything. [`Cites`] applies the answers.
+///
+/// A *marker* is a citation plus the text it is drawn in ([`Target`]). H is the hovered marker,
+/// C the open card, D the dismissed marker (its card was closed by a press or Esc, and it must not
+/// open again by itself). "Over the card" means the pointer is on the card, which also makes the
+/// paper unhovered.
+///
+/// | Event | H | D | C | Wait | Grace |
+/// |---|---|---|---|---|---|
+/// | move, no button, onto marker m | m | kept if m, else none | kept | start for m unless C or D is m | stop if C is m, else start if C |
+/// | move, no button, onto the same marker | follows its text | | | | |
+/// | move, no button, off a marker | none | none | kept | stop | start if C |
+/// | move with a button held (a drag) | none | kept | kept | stop | |
+/// | press (any button) anywhere outside the card | kept | H (even none) | closed | stop | stop |
+/// | release, double-click | as for a move | | | | |
+/// | pointer into the card | | | kept | | stop |
+/// | pointer out of the card | | | kept | | start if C |
+/// | pointer leaves the paper (button or not) | none | kept | kept, unless over the card | stop | start if C and not over the card |
+/// | pointer leaves the window | none | none | closed | stop | stop |
+/// | Esc | as a press | | | | key stops only if C was open |
+/// | scroll, jump, zoom, panel change | none | none | closed | stop | stop |
+/// | H, C or D drawn elsewhere or not drawn | none | none | closed | stop | stop |
+/// | wait ends for m | m | | opened (even with no room: nothing is drawn) | | stop |
+/// | grace ends | | | closed | | |
+/// | another paper opens | everything is dropped with the view, timers included | | | | |
+///
+/// Markers are compared by citation number: every drawn part of one citation (each word of a
+/// flow) is that citation, so moving between its words changes nothing.
+///
+/// Not handled yet: Esc closing a card in another window, a right press during the wait, a drag
+/// that starts outside the paper.
+#[derive(Default)]
+struct Rules {
+    hover: Option<Target>,
+    dismissed: Option<Target>,
+    card: Option<Card>,
+    over_card: bool,
+    /// The line of text the pointer is on, and where the pointer is.
+    line: Bounds<Pixels>,
+    pointer: Point<Pixels>,
+}
+
+impl Rules {
+    fn cites(&self) -> (Option<usize>, Option<usize>, Option<usize>) {
+        (
+            self.hover.map(|t| t.cite),
+            self.dismissed.map(|t| t.cite),
+            self.card.map(|c| c.target.cite),
+        )
+    }
+
+    /// The pointer moved over the paper onto `seen` (or off any marker).
+    fn moved(&mut self, pointer: Point<Pixels>, seen: Option<Seen>, dragging: bool) -> Act {
+        self.pointer = pointer;
+        if let Some(seen) = seen {
+            self.line = seen.line;
+        }
+        if dragging {
+            let was = self.hover.take().is_some();
+            return Act {
+                wait: Timer::Stop,
+                redraw: was,
+                ..Act::default()
+            };
+        }
+        let target = seen.map(|seen| seen.target);
+        if target.map(|t| t.cite) != self.dismissed.map(|t| t.cite) {
+            self.dismissed = None;
+        }
+        let before = self.hover.map(|t| t.cite);
+        // The marker follows the text it's drawn in, which can change under the pointer.
+        self.hover = target;
+        let (hover, dismissed, card) = self.cites();
+        if hover == before {
+            return Act::default();
+        }
+        Act {
+            // A new marker restarts the wait; moving within one, or a redraw, doesn't.
+            wait: match hover {
+                Some(cite) if card != Some(cite) && dismissed != Some(cite) => Timer::Start(cite),
+                _ => Timer::Stop,
+            },
+            // Crossing another marker doesn't end the countdown early, or restart it.
+            grace: match (hover, card) {
+                (Some(h), Some(c)) if h == c => Timer::Stop,
+                (_, Some(_)) => Timer::Start(()),
+                _ => Timer::Keep,
+            },
+            redraw: true,
+        }
+    }
+
+    /// The pointer left the paper. Onto the card, which also unhovers the paper, it doesn't
+    /// count: the card says so itself, in whichever order the two hear it.
+    fn left_paper(&mut self, _dragging: bool) -> Act {
+        let was = self.hover.take().is_some();
+        Act {
+            wait: Timer::Stop,
+            grace: if self.card.is_some() && !self.over_card {
+                Timer::Start(())
+            } else {
+                Timer::Keep
+            },
+            redraw: was,
+        }
+    }
+
+    fn over_card(&mut self, over: bool) -> Act {
+        self.over_card = over;
+        Act {
+            grace: match (over, self.card.is_some()) {
+                (true, _) => Timer::Stop,
+                (false, true) => Timer::Start(()),
+                _ => Timer::Keep,
+            },
+            ..Act::default()
+        }
+    }
+
+    /// A press or Esc: closes the card, and the marker under the pointer must not open it again
+    /// by itself.
+    fn close(&mut self) -> Act {
+        self.dismissed = self.hover;
+        let was = self.dismiss().redraw;
+        Act {
+            wait: Timer::Stop,
+            grace: Timer::Stop,
+            redraw: was,
+        }
+    }
+
+    /// The text under the pointer changed, or the pointer is gone: forget what was under it.
+    fn reset(&mut self) -> Act {
+        let was = self.hover.take().is_some();
+        let mut act = self.close();
+        act.redraw |= was;
+        act
+    }
+
+    /// The grace time ended: closes the card, leaving the rest alone.
+    fn dismiss(&mut self) -> Act {
+        self.over_card = false;
+        Act {
+            grace: Timer::Stop,
+            redraw: self.card.take().is_some(),
+            ..Act::default()
+        }
+    }
+
+    /// The wait for `cite` ended.
+    fn show(&mut self, cite: usize) -> Act {
+        let Some(target) = self.hover.filter(|t| t.cite == cite) else {
+            return Act::default();
+        };
+        // Hung from the line under the pointer, so it never covers the glyphs there.
+        let (at, line) = (self.pointer, self.line);
+        let spot = Bounds::new(
+            point(at.x - px(8.), line.top()),
+            gpui::size(px(16.), line.size.height),
+        );
+        self.card = Some(Card { target, spot });
+        Act {
+            wait: Timer::Stop,
+            grace: Timer::Stop,
+            redraw: true,
+        }
+    }
+}
+
+/// What the paper knows about citations while it's open: the rules and their timers.
 #[derive(Default)]
 pub struct Cites {
     list: Vec<Citation>,
     pub hit: Hit,
     pub frame: Frame,
-    /// The marker under the pointer, as drawn when it got there, and the marker of the open card.
-    hover_at: Option<Target>,
-    open_at: Option<Target>,
-    /// The resolved citation under the pointer.
-    hover: Option<usize>,
-    pointer: Point<Pixels>,
-    /// The line of text the hovered citation is on.
-    line: Bounds<Pixels>,
-    /// The citation whose card a press or Esc closed while the pointer was on it. It doesn't open
-    /// again until the pointer moves off it with no button held, or the hover is reset; a drag
-    /// from the press clears the hover but not this.
-    dismissed: Option<usize>,
-    /// Where that marker was drawn, so it counts as new if it moves.
-    dismissed_at: Option<Target>,
-    /// Waits out [`DELAY`] over `hover`; dropping it cancels the wait.
+    rules: Rules,
+    /// Waits out [`DELAY`]; dropping it cancels the wait.
     wait: Option<Task<()>>,
-    /// The citation whose preview is open, and the spot on its line the preview hangs from.
-    open: Option<(usize, Bounds<Pixels>)>,
-    /// Counts down [`GRACE`] after the pointer leaves the citation, the paper or the preview.
+    /// Counts down [`GRACE`]; dropping it cancels it.
     grace: Option<Task<()>>,
-    /// The pointer is on the preview, which makes the paper itself unhovered.
-    over_preview: bool,
     /// Whether the notes and contents panels were open when last drawn.
     panels: (bool, bool),
-    /// Esc closes an open preview wherever the focus is, before anything else sees the key.
+    /// Esc closes an open card wherever the focus is, before anything else sees the key.
     _escape: Option<Subscription>,
 }
 
@@ -244,10 +423,10 @@ const LINE: f32 = 20.;
 const CARD_PADDING: f32 = 26.;
 const MAX_LINES: f32 = 8.;
 
-/// How long the preview stays after the pointer leaves, so it can be reached across the gap.
+/// How long the card stays after the pointer leaves, so it can be reached across the gap.
 const GRACE: Duration = Duration::from_millis(300);
 
-/// How long the pointer rests on a citation before its preview opens.
+/// How long the pointer rests on a citation before its card opens.
 const DELAY: Duration = Duration::from_millis(400);
 
 impl Cites {
@@ -255,7 +434,52 @@ impl Cites {
         self.list = list;
     }
 
-    /// Esc with a preview open closes it and goes no further, so an open note keeps its text.
+    /// Carries out what the rules ask of the timers.
+    fn apply(&mut self, act: Act, window: &mut Window, cx: &mut Context<PaperView>) {
+        match act.wait {
+            Timer::Keep => {}
+            Timer::Stop => self.wait = None,
+            Timer::Start(cite) => {
+                self.wait = Some(cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(DELAY).await;
+                    this.update(cx, |view, cx| view.cites.show(cite, cx)).ok();
+                }));
+            }
+        }
+        match act.grace {
+            Timer::Keep => {}
+            Timer::Stop => self.grace = None,
+            Timer::Start(()) => {
+                if self.grace.is_none() {
+                    self.grace = Some(cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(GRACE).await;
+                        this.update(cx, |view, cx| view.cites.dismiss(cx)).ok();
+                    }));
+                }
+            }
+        }
+        if act.redraw {
+            cx.notify();
+        }
+    }
+
+    /// [`Self::apply`] for the events that have no window to hand: they only stop timers.
+    fn apply_stopping(&mut self, act: Act, cx: &mut Context<PaperView>) {
+        debug_assert!(
+            !matches!(act.wait, Timer::Start(_)) && !matches!(act.grace, Timer::Start(()))
+        );
+        if act.wait == Timer::Stop {
+            self.wait = None;
+        }
+        if act.grace == Timer::Stop {
+            self.grace = None;
+        }
+        if act.redraw {
+            cx.notify();
+        }
+    }
+
+    /// Esc with a card open closes it and goes no further, so an open note keeps its text.
     /// With none open the key goes on as before, in the paper and in text fields.
     pub fn watch_escape(&mut self, cx: &mut Context<PaperView>) {
         let view = cx.weak_entity();
@@ -277,11 +501,10 @@ impl Cites {
     pub fn follow_panels(&mut self, notes: bool, contents: bool) {
         if self.panels != (notes, contents) {
             self.panels = (notes, contents);
-            self.hover = None;
+            let act = self.rules.reset();
             self.wait = None;
             self.grace = None;
-            self.open = None;
-            self.over_preview = false;
+            debug_assert!(act.wait == Timer::Stop);
         }
     }
 
@@ -290,7 +513,8 @@ impl Cites {
     /// change is made after the frame, and only when there is something to forget, so a frame
     /// never asks for another.
     pub fn watch(&self, cx: &mut Context<PaperView>) -> AnyElement {
-        let watched: Vec<Target> = [self.hover_at, self.open_at, self.dismissed_at]
+        let r = &self.rules;
+        let watched: Vec<Target> = [r.hover, r.card.map(|c| c.target), r.dismissed]
             .into_iter()
             .flatten()
             .collect();
@@ -332,13 +556,23 @@ impl Cites {
         .into_any_element()
     }
 
+    #[cfg(test)]
+    pub(crate) fn hovered(&self) -> Option<usize> {
+        self.rules.hover.map(|t| t.cite)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_card(&self) -> Option<usize> {
+        self.rules.card.map(|c| c.target.cite)
+    }
+
     /// True over a citation that leads to a reference.
     pub fn pointing(&self) -> bool {
-        self.hover.is_some()
+        self.rules.hover.is_some()
     }
 
     /// The pointer moved over the paper: reads what the texts under it reported. While a button
-    /// is held for a drag, citations are not hovered: a preview would block the drag.
+    /// is held for a drag, citations are not hovered: a card would block the drag.
     pub fn moved(
         &mut self,
         pointer: Point<Pixels>,
@@ -346,135 +580,62 @@ impl Cites {
         window: &mut Window,
         cx: &mut Context<PaperView>,
     ) {
-        self.pointer = pointer;
-        let seen = self.hit.take();
-        if let Some(seen) = seen {
-            self.line = seen.line;
-        }
-        let hit = seen.map(|seen| seen.target.cite);
-        if dragging {
-            self.wait = None;
-            self.hover_at = None;
-            if self.hover.take().is_some() {
-                cx.notify();
-            }
-            return;
-        }
-        let hover = hit.filter(|i| *i < self.list.len());
-        if hover != self.dismissed {
-            self.dismissed = None;
-            self.dismissed_at = None;
-        }
-        // The marker is followed by the text it's drawn in, which can change under the pointer.
-        self.hover_at = seen.map(|seen| seen.target).filter(|_| hover.is_some());
-        if hover == self.hover {
-            return;
-        }
-        self.hover = hover;
-        let open = self.open.map(|(open, _)| open);
-        if hover.is_some() && hover == open {
-            self.grace = None;
-        } else if open.is_some() {
-            // Crossing another citation doesn't end the countdown early, or restart it.
-            self.start_grace(window, cx);
-        }
-        // A new citation restarts the wait; moving within one, or a redraw, doesn't.
-        self.wait = hover
-            .filter(|i| open != Some(*i) && self.dismissed != Some(*i))
-            .map(|cite| {
-                cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor().timer(DELAY).await;
-                    this.update(cx, |view, cx| view.cites.show(cite, cx)).ok();
-                })
-            });
-        cx.notify();
+        let seen = self
+            .hit
+            .take()
+            .filter(|seen| seen.target.cite < self.list.len());
+        let act = self.rules.moved(pointer, seen, dragging);
+        self.apply(act, window, cx);
     }
 
     fn show(&mut self, cite: usize, cx: &mut Context<PaperView>) {
-        self.wait = None;
-        self.grace = None;
-        // Hung from the line under the pointer, so it never covers the glyphs there.
-        let (at, line) = (self.pointer, self.line);
-        let spot = Bounds::new(
-            point(at.x - px(8.), line.top()),
-            gpui::size(px(16.), line.size.height),
-        );
-        self.open = Some((cite, spot));
-        self.open_at = self.hover_at;
-        cx.notify();
+        let act = self.rules.show(cite);
+        self.apply_stopping(act, cx);
     }
 
-    fn start_grace(&mut self, window: &mut Window, cx: &mut Context<PaperView>) {
-        if self.grace.is_none() {
-            self.grace = Some(cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(GRACE).await;
-                this.update(cx, |view, cx| view.cites.dismiss(cx)).ok();
-            }));
-        }
+    /// The grace time ended.
+    fn dismiss(&mut self, cx: &mut Context<PaperView>) {
+        let act = self.rules.dismiss();
+        self.apply_stopping(act, cx);
     }
 
-    /// Closes the preview, leaving any wait for another citation alone.
-    fn dismiss(&mut self, cx: &mut Context<PaperView>) -> bool {
-        self.grace = None;
-        self.over_preview = false;
-        self.open_at = None;
-        let was_open = self.open.take().is_some();
-        if was_open {
-            cx.notify();
-        }
-        was_open
-    }
-
-    /// Closes the preview at once (Esc, any press outside it) and drops the wait for a citation.
-    /// The pointer stays on its citation, so the preview doesn't open again by itself. True if it
+    /// Closes the card at once (Esc, any press outside it) and drops the wait. The pointer stays
+    /// on its marker, which is remembered so the card doesn't open again by itself. True if it
     /// was open.
     pub fn close(&mut self, cx: &mut Context<PaperView>) -> bool {
-        self.wait = None;
-        self.dismissed = self.hover;
-        self.dismissed_at = self.hover_at;
-        self.dismiss(cx)
+        let was = self.rules.card.is_some();
+        let act = self.rules.close();
+        self.apply_stopping(act, cx);
+        was
     }
 
     /// [`Self::close`], and forget the hover as well: the text under the pointer has changed or
     /// the pointer is gone. The next real move works out the hover again.
     pub fn reset(&mut self, cx: &mut Context<PaperView>) {
-        self.hover_at = None;
-        if self.hover.take().is_some() {
-            cx.notify();
-        }
-        self.close(cx);
+        let act = self.rules.reset();
+        self.apply_stopping(act, cx);
     }
 
-    /// The pointer left the paper. Onto the preview, which also unhovers the paper, it doesn't
-    /// count: the preview says so itself, in whichever order the two hear it.
-    pub fn left_paper(&mut self, window: &mut Window, cx: &mut Context<PaperView>) {
-        self.wait = None;
-        if self.hover.take().is_some() {
-            cx.notify();
-        }
-        if self.open.is_some() && !self.over_preview {
-            self.start_grace(window, cx);
-        }
+    /// The pointer left the paper.
+    pub fn left_paper(&mut self, dragging: bool, window: &mut Window, cx: &mut Context<PaperView>) {
+        let act = self.rules.left_paper(dragging);
+        self.apply(act, window, cx);
     }
 
-    fn over_preview(&mut self, over: bool, window: &mut Window, cx: &mut Context<PaperView>) {
-        self.over_preview = over;
-        if over {
-            self.grace = None;
-        } else if self.open.is_some() {
-            self.start_grace(window, cx);
-        }
+    fn over_card(&mut self, over: bool, window: &mut Window, cx: &mut Context<PaperView>) {
+        let act = self.rules.over_card(over);
+        self.apply(act, window, cx);
     }
 
-    /// The preview of the citation the pointer rested on, near where it rested.
+    /// The card of the citation the pointer rested on, near where it rested.
     pub fn preview(
         &self,
         theme: Theme,
         window: &Window,
         cx: &mut Context<PaperView>,
     ) -> Option<AnyElement> {
-        let (cite, spot) = self.open?;
-        let citation = self.list.get(cite)?;
+        let Card { target, spot } = self.rules.card?;
+        let citation = self.list.get(target.cite)?;
         // The card must fit on the roomier side of the line, with 12 px for the gap to it and the
         // margin to the window's edge, or none opens. Its text shows whole lines only.
         let height = window.viewport_size().height;
@@ -493,40 +654,41 @@ impl Cites {
                 .text_color(theme.muted)
                 .child(citation.label.clone())
         });
-        let card = div()
-            .id("citation-preview")
-            .debug_selector(|| "citation-preview".into())
-            .max_w(px(360.))
-            .p_3()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.divider)
-            .bg(theme.surface)
-            .shadow_md()
-            .text_size(px(14.))
-            .line_height(px(LINE))
-            .max_h(room)
-            .overflow_hidden()
-            .text_color(theme.text)
-            // Nothing under it reacts to the pointer, and a press on it isn't a press on the paper.
-            .block_mouse_except_scroll()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            // A key press clears ordinary hover, which would end the preview under a still pointer.
-            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
-            .on_hover(cx.listener(|view, over: &bool, window, cx| {
-                view.cites.over_preview(*over, window, cx)
-            }))
-            // Any button, anywhere else: the toolbar and the margins included.
-            .on_mouse_down_out(cx.listener(|view, _, _, cx| {
-                view.cites.close(cx);
-            }))
-            .children(label)
-            .child(
-                div()
-                    .debug_selector(|| "citation-text".into())
-                    .line_clamp(lines as usize)
-                    .child(citation.text.clone()),
-            );
+        let card =
+            div()
+                .id("citation-preview")
+                .debug_selector(|| "citation-preview".into())
+                .max_w(px(360.))
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.divider)
+                .bg(theme.surface)
+                .shadow_md()
+                .text_size(px(14.))
+                .line_height(px(LINE))
+                .max_h(room)
+                .overflow_hidden()
+                .text_color(theme.text)
+                // Nothing under it reacts to the pointer, and a press on it isn't a press on the paper.
+                .block_mouse_except_scroll()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // A key press clears ordinary hover, which would end the card under a still pointer.
+                .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+                .on_hover(cx.listener(|view, over: &bool, window, cx| {
+                    view.cites.over_card(*over, window, cx)
+                }))
+                // Any button, anywhere else: the toolbar and the margins included.
+                .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                    view.cites.close(cx);
+                }))
+                .children(label)
+                .child(
+                    div()
+                        .debug_selector(|| "citation-text".into())
+                        .line_clamp(lines as usize)
+                        .child(citation.text.clone()),
+                );
         // Below the line, or above it where there is no room, and inside the window.
         Some(
             deferred(
@@ -765,7 +927,7 @@ pub(crate) mod tests {
         let mut seen = Vec::new();
         while x < area.left() + until {
             cx.simulate_mouse_move(point(x, y), None, Modifiers::none());
-            seen.push(view.read_with(cx, |v, _| v.cites.hover));
+            seen.push(view.read_with(cx, |v, _| v.cites.hovered()));
             x += px(2.);
         }
         seen
@@ -788,7 +950,7 @@ pub(crate) mod tests {
         // Past the end of the line is inside the text's box but not over a glyph.
         let past = point(area.left() + px(600.), area.top() + px(6.));
         cx.simulate_mouse_move(past, None, Modifiers::none());
-        assert_eq!(view.read_with(cx, |v, _| v.cites.hover), None);
+        assert_eq!(view.read_with(cx, |v, _| v.cites.hovered()), None);
     }
 
     #[gpui::test]
@@ -840,7 +1002,7 @@ pub(crate) mod tests {
         assert!(hand(cx));
         cx.simulate_mouse_move(point(px(2.), y), None, Modifiers::none());
         cx.run_until_parked();
-        assert_eq!(view.read_with(cx, |v, _| v.cites.hover), None);
+        assert_eq!(view.read_with(cx, |v, _| v.cites.hovered()), None);
         assert!(!hand(cx));
     }
 
@@ -854,7 +1016,7 @@ pub(crate) mod tests {
         let mut at = from;
         for _ in 0..400 {
             cx.simulate_mouse_move(at, None, Modifiers::none());
-            if view.read_with(cx, |v, _| v.cites.hover) == Some(cite) {
+            if view.read_with(cx, |v, _| v.cites.hovered()) == Some(cite) {
                 return at;
             }
             at.x += px(2.);
@@ -880,7 +1042,7 @@ pub(crate) mod tests {
         cx: &mut VisualTestContext,
         view: &Entity<PaperView>,
     ) -> Option<usize> {
-        view.read_with(cx, |v, _| v.cites.open.map(|(cite, _)| cite))
+        view.read_with(cx, |v, _| v.cites.open_card())
     }
 
     #[gpui::test]
@@ -914,7 +1076,7 @@ pub(crate) mod tests {
         assert_eq!(open_preview(cx, &view), Some(0));
         // Resting on the second citation starts its own 400 ms.
         view.update(cx, |v, cx| {
-            v.cites.open = None;
+            v.cites.reset(cx);
             cx.notify();
         });
         rest_on(cx, &view, start, 1);
@@ -989,7 +1151,7 @@ pub(crate) mod tests {
         let (view, cx) = open(cx);
         // Leave the first citation for the plain text after it.
         let mut gap = open_on(cx, &view);
-        while view.read_with(cx, |v, _| v.cites.hover) == Some(0) {
+        while view.read_with(cx, |v, _| v.cites.hovered()) == Some(0) {
             gap.x += px(2.);
             cx.simulate_mouse_move(gap, None, Modifiers::none());
         }
@@ -1101,7 +1263,7 @@ pub(crate) mod tests {
         let start = line_start(cx, "text-0-0");
         let from = rest_on(cx, &view, start, 0);
         let mut to = from;
-        while view.read_with(cx, |v, _| v.cites.hover) == Some(0) {
+        while view.read_with(cx, |v, _| v.cites.hovered()) == Some(0) {
             to.x += px(2.);
             cx.simulate_mouse_move(to, None, Modifiers::none());
         }
@@ -1161,7 +1323,7 @@ pub(crate) mod tests {
             let mut x = area.left() + px(0.5);
             while x < area.right() {
                 cx.simulate_mouse_move(point(x, y), None, Modifiers::none());
-                if view.read_with(cx, |v, _| v.cites.hover) == Some(cite) {
+                if view.read_with(cx, |v, _| v.cites.hovered()) == Some(cite) {
                     return point(x, y);
                 }
                 x += px(1.);
@@ -1253,7 +1415,7 @@ pub(crate) mod tests {
         cx.simulate_mouse_down(start, MouseButton::Left, none);
         let mut at = start;
         // Drag along the line until the pointer is over the citation, then pause.
-        while view.read_with(cx, |v, _| v.cites.hover).is_none() && at.x < start.x + px(300.) {
+        while view.read_with(cx, |v, _| v.cites.hovered()).is_none() && at.x < start.x + px(300.) {
             at.x += px(2.);
             cx.simulate_mouse_move(at, MouseButton::Left, none);
         }
@@ -1557,7 +1719,7 @@ pub(crate) mod tests {
             let mut x = start.x;
             while x < start.x + px(500.) {
                 cx.simulate_mouse_move(point(x, start.y), None, Modifiers::none());
-                seen.push(view.read_with(cx, |v, _| v.cites.hover));
+                seen.push(view.read_with(cx, |v, _| v.cites.hovered()));
                 x += px(0.25);
             }
             // The citation is one run; the last word's own slack and the empty end are not it.
@@ -1872,7 +2034,7 @@ pub(crate) mod tests {
         let area = cx.debug_bounds("text-1-0").unwrap();
         // A point on the marker's last line, which is not its first.
         let mut at = point(area.left() + px(1.), area.bottom() - px(8.));
-        while view.read_with(cx, |v, _| v.cites.hover) != Some(0) {
+        while view.read_with(cx, |v, _| v.cites.hovered()) != Some(0) {
             at.x += px(2.);
             cx.simulate_mouse_move(at, None, Modifiers::none());
             assert!(at.x < area.right());
@@ -1900,8 +2062,132 @@ pub(crate) mod tests {
         // The pointer goes straight to where the citation is now.
         let moved = line_start(cx, "text-1-0");
         cx.simulate_mouse_move(point(on.x, moved.y), None, none);
-        assert_eq!(view.read_with(cx, |v, _| v.cites.hover), Some(0));
+        assert_eq!(view.read_with(cx, |v, _| v.cites.hovered()), Some(0));
         wait(cx, 400);
         assert_eq!(open_preview(cx, &view), Some(0));
+    }
+
+    #[gpui::test]
+    fn a_stale_marker_left_behind_does_not_close_the_card_when_it_moves(cx: &mut TestAppContext) {
+        let none = Modifiers::none();
+        // A above the equation, B below it: a formula arriving moves B and not A.
+        let blocks = vec![
+            cited("a"),
+            equation(),
+            cited("b"),
+            reference("bib.b1", "[22]", "body"),
+        ];
+        let (view, wanted, cx) = open_with_formulas(cx, blocks);
+        let start = line_start(cx, "text-0-0");
+        rest_on(cx, &view, start, 0);
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), Some(0));
+        let card = cx.debug_bounds("citation-preview").unwrap();
+        // Across B, then into A's card.
+        let start = line_start(cx, "text-2-0");
+        rest_on(cx, &view, start, 1);
+        cx.simulate_mouse_move(card.center(), None, none);
+        wait(cx, 1000);
+        assert_eq!(
+            open_preview(cx, &view),
+            Some(0),
+            "the pointer is on the card"
+        );
+        arrive(cx, &view, &wanted);
+        assert_eq!(open_preview(cx, &view), Some(0), "B moved, A's card stays");
+    }
+
+    fn marker(cite: usize) -> Seen {
+        let text = Bounds::new(point(px(10.), px(10.)), gpui::size(px(300.), px(23.)));
+        Seen {
+            target: Target {
+                cite,
+                part: 0,
+                text,
+            },
+            line: text,
+        }
+    }
+
+    fn at() -> gpui::Point<Pixels> {
+        point(px(50.), px(20.))
+    }
+
+    fn open_card(rules: &mut Rules, cite: usize) {
+        rules.moved(at(), Some(marker(cite)), false);
+        rules.show(cite);
+        assert_eq!(rules.card.map(|c| c.target.cite), Some(cite));
+    }
+
+    #[test]
+    fn the_table_moving_over_markers() {
+        let mut r = Rules::default();
+        let onto = r.moved(at(), Some(marker(1)), false);
+        assert_eq!(
+            (onto.wait, onto.grace, onto.redraw),
+            (Timer::Start(1), Timer::Keep, true)
+        );
+        // The same marker again: nothing to do.
+        assert_eq!(r.moved(at(), Some(marker(1)), false), Act::default());
+        // Another one restarts the wait; off any marker stops it.
+        assert_eq!(r.moved(at(), Some(marker(2)), false).wait, Timer::Start(2));
+        let off = r.moved(at(), None, false);
+        assert_eq!((off.wait, off.redraw), (Timer::Stop, true));
+        // With a button held, nothing is hovered, and the wait stops.
+        r.moved(at(), Some(marker(1)), false);
+        let drag = r.moved(at(), Some(marker(1)), true);
+        assert_eq!((drag.wait, r.hover.is_none()), (Timer::Stop, true));
+    }
+
+    #[test]
+    fn the_table_card_and_grace() {
+        let mut r = Rules::default();
+        open_card(&mut r, 1);
+        // Onto another marker: its own wait, and the grace time starts.
+        let other = r.moved(at(), Some(marker(2)), false);
+        assert_eq!(
+            (other.wait, other.grace),
+            (Timer::Start(2), Timer::Start(()))
+        );
+        // Back onto the card's marker: no wait, the grace time stops.
+        let back = r.moved(at(), Some(marker(1)), false);
+        assert_eq!((back.wait, back.grace), (Timer::Stop, Timer::Stop));
+        // Off the marker: grace starts. Into the card: stops. Out of it: starts.
+        assert_eq!(r.moved(at(), None, false).grace, Timer::Start(()));
+        assert_eq!(r.over_card(true).grace, Timer::Stop);
+        assert_eq!(r.over_card(false).grace, Timer::Start(()));
+        // Leaving the paper onto the card doesn't start it; leaving elsewhere does.
+        r.over_card(true);
+        assert_eq!(r.left_paper(false).grace, Timer::Keep);
+        r.over_card(false);
+        assert_eq!(r.left_paper(false).grace, Timer::Start(()));
+        // The grace time ending closes the card and leaves the rest.
+        assert!(r.dismiss().redraw && r.card.is_none());
+    }
+
+    #[test]
+    fn the_table_closing_and_forgetting() {
+        let mut r = Rules::default();
+        open_card(&mut r, 1);
+        // A press closes the card and remembers the marker, which doesn't open again.
+        let press = r.close();
+        assert_eq!(
+            (press.wait, press.grace, press.redraw),
+            (Timer::Stop, Timer::Stop, true)
+        );
+        assert_eq!(r.dismissed.map(|t| t.cite), Some(1));
+        r.moved(at(), None, false);
+        let again = r.moved(at(), Some(marker(1)), false);
+        assert_eq!(
+            again.wait,
+            Timer::Start(1),
+            "it was left with no button, so it is new"
+        );
+        // Reset forgets the hover and the card; the next move starts again.
+        open_card(&mut r, 1);
+        r.reset();
+        assert!(r.hover.is_none() && r.card.is_none() && r.dismissed.is_none());
+        // Showing for a marker that is no longer hovered does nothing.
+        assert_eq!(r.show(1), Act::default());
     }
 }

@@ -1674,7 +1674,8 @@ impl Render for PaperView {
                             .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
                             .on_hover(cx.listener(|view, over: &bool, window, cx| {
                                 if !*over {
-                                    view.cites.left_paper(window, cx);
+                                    let dragging = view.drag_button.is_some();
+                                    view.cites.left_paper(dragging, window, cx);
                                 }
                             }))
                             .on_scroll(cx.listener(|view, _, _, cx| {
