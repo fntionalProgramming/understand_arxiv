@@ -153,14 +153,24 @@ fn first_http(spans: &[Span]) -> Option<String> {
     })
 }
 
+/// Where `marker` starts a word in `text` (case-insensitive): at the start or after a non-alphanumeric char.
+/// Yields the text after each marker.
+fn after_markers<'a>(text: &'a str, marker: &'a str) -> impl Iterator<Item = &'a str> {
+    let lower = text.to_ascii_lowercase(); // same byte offsets as `text`
+    let hits: Vec<usize> = lower
+        .match_indices(marker)
+        .map(|(i, _)| i)
+        .filter(|&i| i == 0 || !text.as_bytes()[i - 1].is_ascii_alphanumeric())
+        .collect();
+    hits.into_iter().map(move |i| &text[i + marker.len()..])
+}
+
 /// The first arXiv ID after an `arXiv:` or `abs/` marker, version kept.
 fn arxiv_id(text: &str) -> Option<&str> {
-    let lower = text.to_ascii_lowercase(); // same byte offsets as `text`
     ["arxiv:", "abs/"].iter().find_map(|marker| {
-        lower.match_indices(marker).find_map(|(i, _)| {
-            let rest = text[i + marker.len()..].trim_start();
-            let len = id_len(rest)?;
-            Some(&rest[..len])
+        after_markers(text, marker).find_map(|rest| {
+            let rest = rest.trim_start();
+            Some(&rest[..id_len(rest)?])
         })
     })
 }
@@ -176,7 +186,8 @@ fn id_len(s: &str) -> Option<usize> {
     };
     let mut end = if digits(0) == 4 && b.get(4) == Some(&b'.') {
         let n = digits(5);
-        if !(4..=5).contains(&n) {
+        let month = s[2..4].parse::<u8>().unwrap_or(0);
+        if !(4..=5).contains(&n) || !(1..=12).contains(&month) {
             return None;
         }
         5 + n
@@ -196,16 +207,25 @@ fn id_len(s: &str) -> Option<usize> {
     Some(end)
 }
 
-/// The first DOI (`10.NNNN/…`), ended at whitespace, trailing punctuation dropped, path-encoded.
+/// The first DOI after a `doi:` or `doi.org/` marker, ended at whitespace, trailing punctuation
+/// dropped, path-encoded.
 fn doi(text: &str) -> Option<String> {
-    let b = text.as_bytes();
-    let start = text.match_indices("10.").find_map(|(i, _)| {
-        let boundary = i == 0 || !b[i - 1].is_ascii_alphanumeric();
-        let n = b[i + 3..].iter().take_while(|c| c.is_ascii_digit()).count();
-        (boundary && (4..=9).contains(&n) && b.get(i + 3 + n) == Some(&b'/')).then_some(i)
+    let doi = ["doi:", "doi.org/"].iter().find_map(|marker| {
+        after_markers(text, marker).find_map(|rest| {
+            let token = rest.trim_start().split_whitespace().next()?;
+            let doi = token.trim_end_matches([
+                '.', ',', ';', ':', ')', ']', '}', '"', '\'', '`', '’', '”', '‘', '“', '»', '«',
+            ]);
+            let b = doi.as_bytes();
+            let n = b
+                .strip_prefix(b"10.")?
+                .iter()
+                .take_while(|c| c.is_ascii_digit())
+                .count();
+            // The registrant code, a slash, and a non-empty suffix.
+            ((4..=9).contains(&n) && b.get(3 + n) == Some(&b'/') && b.len() > 4 + n).then_some(doi)
+        })
     })?;
-    let token = text[start..].split_whitespace().next()?;
-    let doi = token.trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '"', '\'', '’', '”']);
     let mut out = String::new();
     for c in doi.chars() {
         if c.is_ascii_alphanumeric() || "-._~!$&'()*+,;=:@/".contains(c) {
@@ -499,9 +519,85 @@ mod tests {
             Some("https://doi.org/10.1000/a(b)c")
         );
         assert_eq!(
-            src("doi 10.1000/a<b>\"é x").as_deref(),
+            src("doi: 10.1000/a<b>\"é x").as_deref(),
             Some("https://doi.org/10.1000/a%3Cb%3E%22%C3%A9")
         );
+    }
+
+    fn arxiv(s: &str) -> Option<String> {
+        src(s).map(|u| {
+            u.strip_prefix("https://arxiv.org/abs/")
+                .unwrap()
+                .to_string()
+        })
+    }
+    fn doi_of(s: &str) -> Option<String> {
+        src(s).map(|u| u.strip_prefix("https://doi.org/").unwrap().to_string())
+    }
+
+    #[test]
+    fn valid_marked_forms_still_resolve() {
+        assert_eq!(
+            doi_of("doi:10.1038/nature14539").as_deref(),
+            Some("10.1038/nature14539")
+        );
+        assert_eq!(
+            doi_of("DOI: 10.1038/nature14539").as_deref(),
+            Some("10.1038/nature14539")
+        );
+        assert_eq!(
+            doi_of("https://doi.org/10.1038/nature14539").as_deref(),
+            Some("10.1038/nature14539")
+        );
+        assert_eq!(arxiv("arXiv:1706.03762v7").as_deref(), Some("1706.03762v7"));
+        assert_eq!(arxiv("(arXiv:1706.03762)").as_deref(), Some("1706.03762"));
+        assert_eq!(
+            arxiv("arxiv.org/abs/hep-th/9901001").as_deref(),
+            Some("hep-th/9901001")
+        );
+    }
+
+    #[test]
+    fn a_doi_needs_a_marker() {
+        assert_eq!(src("08.10.2016/12.10.2016"), None);
+        assert_eq!(src("pages 5–10.1234/7"), None);
+        assert_eq!(src("Amsterdam, 10.2016/2017"), None);
+        assert_eq!(src("held 10.2016/11.2016"), None);
+        assert_eq!(src("see 10.1038/nature14539"), None);
+        assert_eq!(src("xdoi:10.1038/nature14539"), None);
+    }
+
+    #[test]
+    fn a_marker_must_start_a_word() {
+        assert_eq!(src("HP Labs/2001.1234"), None);
+        assert_eq!(src("http://x.com/labs/reports/1234567"), None);
+        assert_eq!(src("xarXiv:1706.03762"), None);
+    }
+
+    #[test]
+    fn new_style_ids_need_a_month() {
+        assert_eq!(src("arXiv: 2019.1234–1240"), None);
+        assert_eq!(src("arXiv:1713.00001"), None);
+        assert_eq!(src("arXiv:0000.00001"), None);
+        assert_eq!(arxiv("arXiv:1712.00001").as_deref(), Some("1712.00001"));
+    }
+
+    #[test]
+    fn a_doi_needs_text_after_its_slash() {
+        assert_eq!(src("doi: 10.1145/ 3292500.3330701"), None);
+        assert_eq!(src("doi:10.1234/."), None);
+        assert_eq!(
+            doi_of("doi:10.1234/ doi:10.1038/nature14539").as_deref(),
+            Some("10.1038/nature14539")
+        );
+    }
+
+    #[test]
+    fn trailing_quotes_of_every_kind_are_dropped() {
+        for q in ["“", "”", "‘", "’", "»", "«", "`", "'", "\""] {
+            let got = doi_of(&format!("doi:10.1000/a{q}"));
+            assert_eq!(got.as_deref(), Some("10.1000/a"), "{q}");
+        }
     }
 
     #[test]
