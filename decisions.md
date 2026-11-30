@@ -32,135 +32,79 @@ cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
 Phase 1, task 2. Citation markers that lead to a reference in the paper are links on screen. The
 click, the jump and opening a reference's link come in later tasks.
 
-### L1. A hit counts only over the glyphs, and reports a citation, not a position
-- **Chose:** each text with citations hit-tests its own layout on every mouse move and reports the
-  citation index under the pointer, with the line box it's on, in a `Hit` cell beside `Pointer`.
-  Only `Ok` from `index_for_position` counts; `Err` (empty space past a line's end, including a
-  wrapped line's end) is no hit. The paper takes the cell on every move, so a margin never shows
-  an old hit. Selection keeps its nearest-character snapping. Table cells report a citation but
-  stay unselectable. A marker over several words is one index, so one link. In a flow every word
-  is its own box, rounded up to whole pixels, so inside a marker the whole box of each word
-  except the last counts, which closes the gaps of about half a pixel between words; the last
-  word's own slack and the empty end of a line do not. Nothing is hovered while a mouse button
-  is held for a drag.
-- **Alternatives:** reuse `Pointer` and look the position up afterwards (cells have no position;
-  the nearest-character snapping would make the empty space after a line a hit); gpui's
-  `InteractiveText` (A4 says why not).
+### L1. A hit counts only over the glyphs, and each event reports its own hit
+- **Chose:** each text with citations hit-tests its own layout on every mouse move, press and
+  release and reports the citation under the pointer (and the line box) in a `Hit` cell; the paper
+  takes the cell in that same event, so a press or release never reads an older hit. Only `Ok` from
+  `index_for_position` counts, so the empty space past a line's end is no hit; a marker over
+  several words is one citation. Table cells report too but stay unselectable. Nothing is hovered
+  while a button is held (a drag, even one that started outside the paper).
+- **Alternatives:** reuse `Pointer` (cells have none, and its nearest-character snapping would make
+  line ends hits); gpui's `InteractiveText` (A4).
 - **Undo:** stop calling `Cites::moved` in `PaperView::drag`.
 
-### L2. The hand cursor follows state, one frame late
-- **Chose:** the paper area gets `cursor_pointer` while the pointer is over a resolved citation.
-  The state changes on a mouse move and redraws only when it changes.
-- **Alternatives:** a hitbox over each marker (would sit over the text and could block selection).
+### L2. The hand cursor follows the hover
+- **Chose:** the paper area gets `cursor_pointer` while a resolved citation is hovered.
+- **Alternatives:** a hitbox per marker (sits over the text and could block selection).
 - **Undo:** remove the `when(pointing)` line in `PaperView::render`.
 
-### L3. The preview waits 400 ms, and 300 ms of grace lets the pointer reach it
-The rules for every event (moves, presses, drags, double-clicks, Esc, scrolling, leaving the
-paper or the window, moved text, timers) are one table, in the doc comment of `Rules` in
-`crates/app/src/citations.rs`; each row has a test. This entry gives the choices behind it.
-- **Opens:** after 400 ms with the pointer on one marker that has a reference (timed with gpui's
-  background executor, so tests move the clock). Not while a mouse button is held for a drag, and
-  not for the marker whose card a press or Esc just closed (see "After closing").
-- **Size and place:** it hangs from the line of text the pointer is on: below it, or above it
-  where there is more room, never over the glyphs under the pointer. One check (`room`) decides
-  opening, drawing and keeping it open. Height: the roomier side of the line less 12 px. Width:
-  at most 360 px and at most the window's width less 16 px. The label is one line, ending in
-  "…"; the text shows whole 20 px lines, at most eight. **No card opens when the roomier side
-  can't hold the label and one line of text (66 px, or 46 without a label, plus the 12 px), or
-  when the window is under 136 px wide** (120 px of card is the least worth reading). Nothing is
-  then open, so Esc does its normal job; a card whose room goes away later is cleared after the
-  next frame, never during it. Nothing is covered or cut off at any edge.
-- **Grace time:** 300 ms after the pointer leaves the marker, the paper or the card, if a card is
-  open; entering the card cancels it; crossing another marker neither ends it early nor
-  restarts it.
-- **Closes at once, with no grace time:** a press with any button anywhere outside the card (a
-  press inside it never closes it); Esc; the pointer leaving the window; scrolling by wheel, keys
-  or the automatic scroll; a jump (`go_to`); zooming; a side panel opening or closing; and a
-  marker the hover, the card or the dismissal depends on being drawn elsewhere or not at all.
-- **Esc:** with a card open it closes it, wherever the keyboard focus is, and does nothing else
-  (an open note keeps its text; the next Esc cancels it as before). With none open Esc changes
-  nothing: it goes on as before and the hover, a pending wait and the dismissal are untouched. In
-  the app this is a keystroke interceptor (a paper key binding never sees Esc in the note field
-  or without focus). On the web the link field has the keyboard and the app never hears its Esc,
-  so a page-level `keydown` listener (`web/shell.js`, deciding in `web/escape.js`) calls
-  `close_card`, which takes the same path. It skips events already handled, ones from gpui's
-  hidden textarea, the Esc that ends an IME composition (`isComposing`, or `keyCode` 229, which
-  is what Safari sends) and Esc with Shift, Control, Option or Command (the app ignores those).
-- **After closing:** a press or Esc remembers the marker it was made on (a press while the hover
-  is empty, such as the second press of a double-click after a small drag, keeps what the first
-  one dismissed). That marker doesn't open again until the pointer moves off it with no button
-  held, or leaves the paper with no button held, or the text moves; a drag from the press
-  doesn't count as leaving.
-- **Which marker:** the hover, the card and the dismissal each hold one marker, a citation plus
-  the text it is drawn in. Their rules compare the citation number only, because each word of a
-  multi-word marker in a flow is its own text and moving between them must change nothing; the
-  texts record where they are each frame and a watcher after the paper compares whole markers
-  (citation and text), resetting after the frame, never during it.
-- **Alternatives:** 200 ms grace (too short to cross the gap at a normal speed); 500 ms (the
-  card lingers over text the reader has moved on from); closing as soon as the paper is
-  unhovered (entering the card unhovers the paper, so it could never be reached); `on_mouse_exit`
-  (needs the element to be hovered, which it isn't after a key press or from the toolbar); a
-  fixed card height or width (it covered the citation in short windows and ran off narrow ones).
-- **Why a flag:** the paper's and the card's hover events can arrive in either order; the card
-  sets `over_card` and the paper's "left" handler checks it, so the order doesn't matter. Both
-  use `InputModalityIndependent`, since a key press would otherwise clear hover under a still
-  pointer.
-- **Undo:** change `DELAY`, `GRACE`, `MIN_WIDTH` in `citations.rs`; remove `watch_escape` for
-  Esc, and the `keydown` listener in `web/shell.js` for the web.
-- **Not verified:** the web's Esc path in a browser; the minimum width of 120 px is a choice, not
-  a measurement.
-
-### L4. The preview isn't a dialog and has no catalog key
-- **Chose:** a small card with the reference's label and text. It does not take focus, so the
-  keyboard stays on the paper. It blocks the mouse for what's under it but still lets the wheel
-  through (which then closes it).
-- **Alternatives:** a modal or side panel (`dialog.*`: it interrupts, takes focus and needs a
-  click to close, too heavy for a glance at a reference); expanding the reference inline (moves
-  the text the reader is reading); gpui's tooltips (below).
-- **gpui's tooltips, read in `elements/text.rs` and `elements/div.rs`:** `InteractiveText::tooltip`
-  does take a character index (`text.rs:1152`), so a marker's glyphs could get one. But it is
-  built non-hoverable (`tooltip_is_hoverable = false`, `text.rs:1317`) and passes no delay, so it
-  uses gpui's default 500 ms (`DEFAULT_TOOLTIP_SHOW_DELAY`, `div.rs:53`) and closes on a press or
-  a scroll (`clear_active_tooltip_if_not_hoverable`, `div.rs:3855` and `:3896`), so the pointer
-  can't enter it. An element's `hoverable_tooltip` stays open through presses and scrolls and its
-  delay can be set with `tooltip_show_delay`, but it belongs to one element's whole box, not to a
-  marker's glyphs inside a text. Neither gives the card's own rules: closing on Esc, a drag, a
-  jump or moved text, the dismissed marker, a 300 ms grace, and a placement that never covers the
-  line. Using `InteractiveText` would also replace the `StyledText` that selection and the
-  per-word flow use (A4). It could host the card if those rules were added around it.
-- **Catalog:** `ui-ux-dialog` and `ui-ux-passive` have no key for a hover preview (`dialog.*` are
-  modal or side panels; `chart.tooltip` is for charts). No key was invented; the preview needs one
-  in the suite's catalog before it can be named there.
+### L3. A small text-only preview after 400 ms
+- **Chose:** after 400 ms over one citation a card shows its label and the reference (at most 8
+  lines), under the pointer's line, kept inside the window by gpui's `snap_to_window_with_margin`.
+  It **takes no mouse input**, so it never blocks a click, a drag or a scroll. Leaving the
+  citation or the paper, a press, a drag, a scroll, a zoom or a jump closes it and cancels the wait;
+  a drag never opens one. After a press the card doesn't return until the pointer leaves and comes
+  back. Esc is untouched (it does what it did before the preview).
+- **Alternatives:** a card the pointer can enter, with grace time, dismissal memory, room checks and
+  an Esc path (built first and removed at the user's request: too much state for a glance); gpui's
+  tooltip (500 ms, not tied to a marker's glyphs, closes on a press); a modal or side panel (too
+  heavy).
 - **Undo:** delete `Cites::preview` and its call in `PaperView::render`.
 
+### L4. The preview isn't a dialog and has no catalog key
+- **Chose:** no catalog key was invented: `dialog.*` is for modals and side panels, `chart.tooltip`
+  for charts. A hover preview needs a key in the suite's catalog before it is named there.
+
 ### L5. Accessibility: one real link node per marker, named by its reference
-- **Chose:** after each text with a citation, an absolute canvas places a `Role::Link` node (own
-  id, no mouse handlers, so it changes neither layout nor selection) over the marker's glyphs,
-  named "Reference 22" for the label `[22]` (the label without brackets; a non-numeric label
-  gives "Reference Smith"; a missing one "Reference"). For a marker split over lines or words
-  there is one node, over its **first part** (the first line of a wrapped text, the first word
-  of a flow). A marker that starts a wrapped line is placed at the left edge of that line, not
-  at the end of the line before. Markers without a reference have no node. Each citation also
-  carries its `source` (`document::source_url`), found in the background, for task 3 to open.
-- **Alternatives:** synthetic children (no bounds or actions of their own); one node per line
-  part (duplicate names for one link); a full-size overlay per flow word (the glyph bounds are
-  available for flows too, so the same canvas serves both).
-- **Not verified:** test windows use a no-op accessibility hook, so only the names and the
-  bounds of the node are tested. Nobody has checked it with VoiceOver.
+- **Chose:** after each text with a citation, an absolute canvas places a `Role::Link` node (no
+  mouse handlers, so no change to layout or selection) over the marker's first part, named
+  "Reference 22" for the label `[22]`. Markers without a reference have no node.
+- **Alternatives:** one node per line part (duplicate names); synthetic children (no bounds).
+- **Not verified:** VoiceOver, or any real accessibility tree; test windows have a no-op hook, so
+  only names and bounds are tested.
 - **Undo:** remove the `link_node` children in `styled`.
 
-### L6. Gaps, written down
-- **The keyboard can't reach citations until task 4.** A preview opens on hover only; there is no
-  Tab stop, key or accessibility action yet. Until then the links are for the pointer.
-- **No accessibility on the web (P1).** gpui_web has no accessibility adapter, so the link nodes
-  exist in the tree but nothing reads them in a browser. Hover, the cursor and the preview work
-  the same on wasm (it builds and lints; it hasn't been run in a browser).
-- **Unresolved markers** draw as plain text and are logged once per open (all unresolved hrefs,
-  citations or not). Other links look as before.
-- **Alternatives:** none worth the work. Making citations reachable by keyboard now would build
-  task 4; logging only unresolved citations is deferred.
-- **Undo:** the first two end with tasks 4 and a web accessibility adapter in gpui_web; for the
-  third, drop the `eprintln!` loop in `Reader::open`.
+### L6. Gaps
+- Citations can't be reached by keyboard until task 4. gpui_web has no accessibility adapter (P1),
+  so on the web nothing reads the link nodes. Unresolved markers draw as plain text and are logged
+  once per open. Nothing here has been seen in a browser.
+
+### L7. A click opens the source after the double-click time; a double-click jumps
+- **Chose:** a left press with `click_count` 1 on a resolved citation, released over the same
+  citation with no text selected, opens its source once the system double-click time has passed
+  (a gpui `Task`, so dropping it cancels). A press, a drag, a scroll, a zoom, a jump, or another
+  paper opening (or going back to the start screen) cancels it. The second press of a
+  double-click on a citation goes to its reference with `go_to(target + 1)` (`target` is the
+  resolved link's block, never a label lookup) and selects no word; the third press is a normal
+  triple-click. A drag is "any text got selected", as text selection already decides; middle
+  presses never open or jump. On an unresolved citation clicks select as before.
+- **Alternatives:** open at once (a double-click would open then jump); a click that opens while the
+  pointer still moves (selection already says what a drag is).
+- **Undo:** stop calling `Cites::pressed` and `released` in `PaperView`.
+
+### L8. The interval and opening a link are in `system.rs`
+- **Chose:** the interval is `NSEvent::doubleClickInterval()` on the Mac (objc2-app-kit 0.3, already
+  in the tree through gpui, features `std` and `NSEvent` only; it is a safe call and the click path
+  runs on the main thread) and 500 ms on the web (gpui_web groups clicks under 400 ms, and every
+  press cancels). `open_url` checks for http(s) again, in any letter case, before `cx.open_url` on
+  the Mac; on the web it calls `window.open(url, "_blank", "noopener,noreferrer")` through
+  `web-sys` (feature `Window`), because gpui_web's `open_url` sets neither.
+- **Web risk:** the open happens on a timer after the click ended, so a browser may block the new
+  tab as a popup. `noopener` makes `window.open` return nothing even on success, so a block can't
+  be told apart and no error is shown. Not checked in Chrome or Safari.
+- **Alternatives:** an "Open source" button in the preview (built, then removed to keep to the spec);
+  gpui_web's `open_url`.
+- **Undo:** change `system::open_url`.
 
 ## 2026-11-29: projects, zoom, canvas and Claude Code (planned)
 
