@@ -8,17 +8,15 @@ use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 use document::{Anchor, Annotation, BlockKind, Color, Mark, Position, Span};
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontStyle,
-    FontWeight, HighlightStyle, HoverListenerMode, Image, ImageFormat, ImageSource, KeyBinding,
-    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Pixels, Point, SharedString, StyledImage, StyledText, Subscription,
-    UnderlineStyle, Window, actions, div, img, list, prelude::*, px, relative,
+    FontWeight, HighlightStyle, Image, ImageFormat, ImageSource, KeyBinding, ListAlignment,
+    ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    Pixels, Point, SharedString, StyledImage, StyledText, Subscription, UnderlineStyle, Window,
+    actions, div, img, list, prelude::*, px, relative,
 };
 use store::Paper;
 
 use crate::{
-    citations::{
-        Citation, Citations, Cites, Frame, Hit, Marker, Seen, Spot, Target, link_node, track,
-    },
+    citations::{Citation, Citations, Cites, Hit, Marker, Seen, Spot, link_node},
     contents::{self, Section},
     text_field::{FieldEvent, TextField},
     theme::Theme,
@@ -68,7 +66,6 @@ impl Rich {
                     bytes,
                     cite,
                     first: spot.range.start >= at,
-                    part: at,
                     open_end: spot.range.end > at + len,
                     name: spot.name.clone(),
                 }),
@@ -831,7 +828,7 @@ pub struct PaperView {
 impl PaperView {
     pub fn new(items: Arc<Vec<Item>>, images: Images, cx: &mut Context<Self>) -> Self {
         let list = ListState::new(items.len(), ListAlignment::Top, px(1000.));
-        let mut view = Self {
+        Self {
             focus: cx.focus_handle(),
             texts: Arc::default(),
             pointer: Pointer::default(),
@@ -858,15 +855,7 @@ impl PaperView {
             contents: Vec::new(),
             contents_open: false,
             cites: Cites::default(),
-        };
-        view.cites.watch_escape(cx);
-        view
-    }
-
-    /// Closes an open citation card; true if there was one. Esc in the app and the web page's
-    /// Esc both come here.
-    pub fn close_preview(&mut self, cx: &mut Context<Self>) -> bool {
-        self.cites.escape(cx)
+        }
     }
 
     /// What the paper's citation markers lead to, from [`crate::citations::resolve`].
@@ -1234,6 +1223,7 @@ impl PaperView {
     fn release(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Only a press on the paper starts something to finish (releases elsewhere arrive too).
         let Some(button) = self.drag_button.take() else {
+            self.cites.discard_hit();
             return;
         };
         let started = self.drag_from.take();
@@ -1498,7 +1488,6 @@ impl PaperView {
         spans: &[(Position, Position, HighlightStyle)],
         pointer: &Pointer,
         hit: &Hit,
-        frame: &Frame,
     ) -> Paint {
         let block = ix.checked_sub(1).filter(|b| *b < texts.len());
         let mut marks = Vec::new();
@@ -1515,7 +1504,6 @@ impl PaperView {
             marks,
             pointer: pointer.clone(),
             hit: hit.clone(),
-            frame: frame.clone(),
         }
     }
 
@@ -1539,16 +1527,6 @@ impl PaperView {
             offset_in_item: px(0.),
         });
         cx.notify();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn marks(&self) -> usize {
-        self.annotations.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn selected_mark(&self) -> Option<u64> {
-        self.selected
     }
 
     /// The list item at the top of the view.
@@ -1621,8 +1599,6 @@ impl Render for PaperView {
         let images = self.images.clone();
         let formulas = self.formulas.clone();
         let zoom = self.zoom;
-        self.cites
-            .follow_panels(self.notes_open, self.contents_open);
         let spans = Arc::new(self.spans(Theme::for_window(window)));
         // Blocks where a noted mark starts get a dot in the margin.
         let noted: Arc<std::collections::HashSet<usize>> = Arc::new(
@@ -1632,16 +1608,15 @@ impl Render for PaperView {
                 .filter_map(|a| self.position(&a.from).map(|p| p.0))
                 .collect(),
         );
-        let (texts, pointer, hit, frame) = (
+        let (texts, pointer, hit) = (
             self.texts.clone(),
             self.pointer.clone(),
             self.cites.hit.clone(),
-            self.cites.frame.clone(),
         );
         let paper = list(self.list.clone(), move |ix, window, cx| {
             let theme = Theme::for_window(window);
             let metrics = Metrics::for_window(window, zoom);
-            let paint = Self::paint_for(ix, &texts, &spans, &pointer, &hit, &frame);
+            let paint = Self::paint_for(ix, &texts, &spans, &pointer, &hit);
             div()
                 .w_full()
                 .flex()
@@ -1692,12 +1667,9 @@ impl Render for PaperView {
                         div()
                             .id("paper-area")
                             .when(self.cites.pointing(), |area| area.cursor_pointer())
-                            // Not `InputModalityAware`: a key press must not end the preview.
-                            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
-                            .on_hover(cx.listener(|view, over: &bool, window, cx| {
+                            .on_hover(cx.listener(|view, over: &bool, _, cx| {
                                 if !*over {
-                                    let dragging = view.drag_button.is_some();
-                                    view.cites.left_paper(dragging, window, cx);
+                                    view.cites.reset(cx);
                                 }
                             }))
                             .on_scroll(cx.listener(|view, _, _, cx| {
@@ -1759,13 +1731,11 @@ impl Render for PaperView {
                             .when(self.shortcuts_open, |area| {
                                 area.child(shortcut_sheet(theme))
                             })
-                            .child(Cites::window_events(cx))
-                            .children(self.cites.preview(theme, window, cx))
+                            .children(self.cites.preview(theme))
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .child(paper)
-                            .child(self.cites.watch(cx)),
+                            .child(paper),
                     ),
             )
             .when(self.notes_open, |row| {
@@ -1839,7 +1809,6 @@ pub struct Paint {
     marks: Vec<(Range<usize>, HighlightStyle)>,
     pointer: Pointer,
     hit: Hit,
-    frame: Frame,
 }
 
 /// A text, with the block's marks drawn over it. Selectable text reports the char under the
@@ -1901,19 +1870,19 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
         let markers: Vec<_> = rich
             .cites
             .iter()
-            .map(|m| (m.bytes.clone(), m.cite, m.open_end, m.part))
+            .map(|m| (m.bytes.clone(), m.cite, m.open_end))
             .collect();
         let layout = layout.clone();
         let found = move |position: Point<Pixels>| {
             // Words are boxes rounded up to whole pixels, so inside a marker the space after a
             // word's glyphs still counts, as long as the marker goes on in the next word.
             let inside = layout.bounds().contains(&position);
-            let found = markers.iter().find_map(|(bytes, cite, open_end, part)| {
+            let found = markers.iter().find_map(|(bytes, cite, open_end)| {
                 let over = match layout.index_for_position(position) {
                     Ok(ix) => bytes.contains(&ix),
                     Err(ix) => *open_end && inside && ix >= bytes.start,
                 };
-                over.then_some((*cite, *part))
+                over.then_some(*cite)
             });
             // The line box under the pointer, for the preview to hang from.
             let (area, height) = (layout.bounds(), layout.line_height());
@@ -1922,14 +1891,7 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
                 gpui::point(area.left(), area.top() + height * row),
                 gpui::size(area.size.width, height),
             );
-            found.map(|(cite, part)| Seen {
-                target: Target {
-                    cite,
-                    part,
-                    text: area,
-                },
-                line,
-            })
+            found.map(|cite| Seen { cite, line })
         };
         // On a move, and on a press, which reports its own exact hit in the same event.
         let (hit, found) = (paint.hit.clone(), Rc::new(found));
@@ -1943,13 +1905,9 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
                 release_hit.set(on_release(event.position))
             });
     }
-    let keys = rich.cites.iter().map(|m| (m.cite, m.part)).collect();
     wrapper
         .relative()
         .child(styled)
-        .when(!rich.cites.is_empty(), |w| {
-            w.child(track(layout.clone(), keys, paint.frame.clone()))
-        })
         .children(
             rich.cites
                 .iter()
@@ -2946,43 +2904,6 @@ mod tests {
             assert_eq!(v.annotations[0].note.as_deref(), Some("the key idea"));
             assert!(v.editing.is_none());
         });
-    }
-
-    #[gpui::test]
-    fn escape_closes_a_citation_preview_first_and_only_then_cancels_the_note(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use crate::citations::tests::{line_start, open, open_preview, rest_on, wait};
-        let (view, cx) = open(cx);
-        cx.update(|window, cx| {
-            bind_keys(cx);
-            crate::text_field::bind_keys(cx);
-            view.update(cx, |v, cx| {
-                v.selection = Some(((1, 0), (1, 3)));
-                v.add_note(&AddNote, window, cx);
-                assert!(v.editing.is_some() && v.is_typing(window, cx));
-            })
-        });
-        let field = view.read_with(cx, |v, _| v.note_field.as_ref().unwrap().0.clone());
-        cx.update(|_, cx| field.update(cx, |f, cx| f.set_text("half a note".to_string(), cx)));
-        cx.run_until_parked();
-        let start = line_start(cx, "text-0-0");
-        rest_on(cx, &view, start, 0);
-        wait(cx, 400);
-        assert_eq!(open_preview(cx, &view), Some(0));
-        // The keyboard is in the note field. Esc closes the preview and nothing else.
-        cx.simulate_keystrokes("escape");
-        assert_eq!(open_preview(cx, &view), None);
-        view.read_with(cx, |v, _| {
-            assert!(v.editing.is_some(), "the note is still open")
-        });
-        assert_eq!(
-            cx.update(|_, cx| field.read(cx).text().to_string()),
-            "half a note"
-        );
-        // With no preview open, Esc cancels the note as before.
-        cx.simulate_keystrokes("escape");
-        view.read_with(cx, |v, _| assert!(v.editing.is_none()));
     }
 
     #[test]

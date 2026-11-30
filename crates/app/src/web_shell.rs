@@ -9,8 +9,6 @@ use wasm_bindgen::prelude::*;
 pub enum Command {
     Open(String),
     Back,
-    /// Esc, heard by the page while its link field has the keyboard: close an open citation card.
-    CloseCard,
 }
 
 thread_local! {
@@ -41,12 +39,6 @@ pub fn open_paper(link: String) {
 #[wasm_bindgen]
 pub fn go_back() {
     send(Command::Back);
-}
-
-/// Called by the page on Esc (see `web/escape.js` for which keys count).
-#[wasm_bindgen]
-pub fn close_card() {
-    send(Command::CloseCard);
 }
 
 #[derive(Debug, Clone, Copy)]

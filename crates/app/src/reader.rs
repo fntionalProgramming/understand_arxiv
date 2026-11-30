@@ -320,18 +320,6 @@ impl Reader {
         }
     }
 
-    /// Closes an open citation card, by the same path as Esc in the app. True if there was one.
-    #[cfg_attr(
-        all(not(test), not(target_family = "wasm")),
-        expect(dead_code, reason = "the web page's Esc")
-    )]
-    fn close_preview(&mut self, cx: &mut Context<Self>) -> bool {
-        match &self.view {
-            View::Paper { view, .. } => view.update(cx, |view, cx| view.close_preview(cx)),
-            _ => false,
-        }
-    }
-
     /// Carries out what the page's HTML bar asks for (browser build).
     #[cfg(target_family = "wasm")]
     fn listen_to_page(window: &Window, cx: &mut Context<Self>) -> Task<()> {
@@ -342,9 +330,6 @@ impl Reader {
                 let applied = this.update_in(cx, |this, window, cx| match command {
                     Command::Open(link) => this.open_input(link, window, cx),
                     Command::Back => this.back(&Back, window, cx),
-                    Command::CloseCard => {
-                        this.close_preview(cx);
-                    }
                 });
                 if applied.is_err() {
                     return; // The window is gone.
@@ -688,7 +673,6 @@ impl Render for Reader {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::back))
             .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
-                this.leave_paper(cx);
                 this.panel_open = !this.panel_open;
                 cx.notify();
             }))
@@ -827,7 +811,7 @@ mod tests {
         Entity<PaperView>,
         &mut gpui::VisualTestContext,
     ) {
-        use crate::{citations, clicks::flow};
+        use crate::citations::{self, tests as flow};
         let client = Arc::new(Client::new().unwrap());
         let (reader, cx) = cx.add_window_view(|window, cx| Reader::new(client, store, window, cx));
         let paper = flow::linked();
@@ -860,7 +844,7 @@ mod tests {
         let (reader, view, cx) = waiting_to_open(cx, store);
         // Its figure and formula tasks may hold the paper a while: keep it alive on purpose.
         cx.update(|window, cx| reader.update(cx, |reader, cx| reader.back(&Back, window, cx)));
-        assert!(crate::clicks::flow::opens(cx).is_empty());
+        assert!(citations::tests::opens(cx).is_empty());
         drop(view);
     }
 
@@ -893,7 +877,7 @@ mod tests {
                 reader.open_input("2402.99999v1".into(), window, cx)
             })
         });
-        assert!(crate::clicks::flow::opens(cx).is_empty());
+        assert!(citations::tests::opens(cx).is_empty());
         drop(view);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -908,52 +892,8 @@ mod tests {
             reader.view = View::Empty;
             cx.notify();
         });
-        assert!(crate::clicks::flow::opens(cx).is_empty());
+        assert!(citations::tests::opens(cx).is_empty());
         assert!(weak.upgrade().is_none(), "the timer holds the paper weakly");
-    }
-
-    #[gpui::test]
-    fn the_bottom_panel_cancels_a_waiting_open(cx: &mut TestAppContext) {
-        let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));
-        let (reader, _view, cx) = waiting_to_open(cx, store);
-        let focus = reader.read_with(cx, |reader, _| reader.focus.clone());
-        cx.update(|window, cx| window.focus(&focus, cx));
-        cx.dispatch_action(TogglePanel);
-        assert!(reader.read_with(cx, |reader, _| reader.panel_open));
-        assert!(crate::clicks::flow::opens(cx).is_empty());
-    }
-
-    #[gpui::test]
-    fn the_page_can_close_an_open_citation_card(cx: &mut TestAppContext) {
-        use crate::citations::{self, tests};
-        let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));
-        let client = Arc::new(Client::new().unwrap());
-        let (reader, cx) = cx.add_window_view(|window, cx| Reader::new(client, store, window, cx));
-        let paper = tests::paper();
-        let cites = citations::resolve(&paper.doc);
-        let items = Arc::new(paper_view::prepare_with(&paper, &cites));
-        let view = reader.update(cx, |reader, cx| {
-            let view = cx.new(|cx| {
-                PaperView::new(items, paper_view::Images::new(), cx)
-                    .with_texts(paper_view::block_texts(&paper))
-                    .with_links(cites.list)
-            });
-            reader.view = View::Paper {
-                title: "A paper".into(),
-                view: view.clone(),
-            };
-            cx.notify();
-            view
-        });
-        cx.run_until_parked();
-        // Nothing open: nothing to close, and nothing else happens.
-        assert!(!reader.update(cx, |reader, cx| reader.close_preview(cx)));
-        let start = tests::line_start(cx, "text-0-0");
-        tests::rest_on(cx, &view, start, 0);
-        tests::wait(cx, 400);
-        assert_eq!(tests::open_preview(cx, &view), Some(0));
-        assert!(reader.update(cx, |reader, cx| reader.close_preview(cx)));
-        assert_eq!(tests::open_preview(cx, &view), None);
     }
 
     #[gpui::test]
