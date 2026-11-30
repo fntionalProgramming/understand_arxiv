@@ -141,9 +141,9 @@ Agents and branches (all start from `try/math`):
   - The gpui test window: clicking entry 3 puts its heading at the top (`top_item() == 63`); hiding removes the entries and keeps the scroll position.
   - In `Reader`, cmd-backslash hides the panel, the "Show contents" button brings it back, and the choice stays in `Reader`.
 - Verified on screen (offscreen Metal render, native, **dark appearance only**). Technique, for other agents who can't see the screen either: `gpui::VisualTestAppContext::new(gpui_platform::current_platform(false))`, then `open_offscreen_window`, then `capture_screenshot(window)` to an `RgbaImage`, then `.save(png)`. It needs the `test-support` feature on **both** `gpui` and `gpui_platform` in `[dependencies]`, and it must run on the main thread (a temporary `main()` branch, not a `#[test]`). My harness was temporary and is **not** on the branch. PNGs:
-  - `/private/tmp/claude-501/-Users-minhnguyen-Desktop-understand-arxiv/e658d2b1-0bc1-496a-9a74-d934eca4e45c/scratchpad/toc/top.png` (Transformer, top)
-  - `.../scratchpad/toc/mid.png` (Transformer, inside section 4, with "4 Why Self-Attention" marked)
-  - `.../scratchpad/toc/llama.png` (Llama 2, long list)
+  - `toc/top.png` (in that session's temporary folder, not kept) (Transformer, top)
+  - `toc/mid.png` (Transformer, inside section 4, with "4 Why Self-Attention" marked)
+  - `toc/llama.png` (Llama 2, long list)
   - Seen in them: nesting, numbers, long titles wrapping, the marked section, and the column still 680 px next to the 220 px panel. These were scrolled with `go_to`; clicks are covered by the tests.
 - NOT verified: light mode, the hidden state on screen, anything in a browser (only wasm clippy ran), and whether Safari or Chrome take cmd-backslash before gpui does.
 - Known limits (in `decisions.md` TOC2):
