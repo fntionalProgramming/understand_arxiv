@@ -866,7 +866,7 @@ impl PaperView {
     /// Closes an open citation card; true if there was one. Esc in the app and the web page's
     /// Esc both come here.
     pub fn close_preview(&mut self, cx: &mut Context<Self>) -> bool {
-        self.cites.close(cx)
+        self.cites.escape(cx)
     }
 
     /// What the paper's citation markers lead to, from [`crate::citations::resolve`].

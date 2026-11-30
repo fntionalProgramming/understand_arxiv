@@ -252,7 +252,8 @@ struct Card {
 /// | pointer leaves the paper, no button | none | none | kept, unless over the card | stop | start if C and not over the card |
 /// | pointer leaves the paper in a drag | none | kept | kept, unless over the card | stop | start if C and not over the card |
 /// | pointer leaves the window | none | none | closed | stop | stop |
-/// | Esc | as a press | | | | key stops only if C was open |
+/// | Esc, C open | as a press | | | | key stops |
+/// | Esc, no C | nothing changes, the key goes on | | | | |
 /// | scroll, jump, zoom, panel change | none | none | closed | stop | stop |
 /// | H, C or D drawn elsewhere or not drawn | none | none | closed | stop | stop |
 /// | wait ends for m | m | | opened (even with no room: nothing is drawn) | | stop |
@@ -615,6 +616,11 @@ impl Cites {
         let act = self.rules.close();
         self.apply_stopping(act, cx);
         was
+    }
+
+    /// Esc: closes the card if there is one, and says so. With none, nothing changes at all.
+    pub fn escape(&mut self, cx: &mut Context<PaperView>) -> bool {
+        self.rules.card.is_some() && self.close(cx)
     }
 
     /// [`Self::close`], and forget the hover as well: the text under the pointer has changed or
@@ -2237,5 +2243,21 @@ pub(crate) mod tests {
         cx.simulate_mouse_move(on, None, none);
         wait(cx, 2000);
         assert_eq!(open_preview(cx, &view), None);
+    }
+
+    #[gpui::test]
+    fn escape_with_no_card_open_changes_nothing(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        cx.update(|window, cx| {
+            crate::paper_view::bind_keys(cx);
+            window.focus(&view.focus_handle(cx), cx);
+        });
+        let start = line_start(cx, "text-0-0");
+        rest_on(cx, &view, start, 0);
+        wait(cx, 100);
+        cx.simulate_keystrokes("escape");
+        // The wait for the card goes on, and the marker isn't dismissed.
+        wait(cx, 300);
+        assert_eq!(open_preview(cx, &view), Some(0));
     }
 }
