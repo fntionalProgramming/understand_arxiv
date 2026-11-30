@@ -6,6 +6,7 @@ master_spec.txt
 
 # Fetched papers (local cache)
 /cache/
+/crates/app/cache/
 
 # Rust
 /target/
