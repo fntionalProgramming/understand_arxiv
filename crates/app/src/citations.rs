@@ -191,8 +191,8 @@ pub struct Cites {
     pointer: Point<Pixels>,
     /// Waits out [`DELAY`]; dropping it cancels the wait.
     wait: Option<Task<()>>,
-    /// A left press (first click) is down on this citation.
-    down: Option<usize>,
+    /// A left press (first click) is down on this citation, at this point.
+    down: Option<(usize, Point<Pixels>)>,
     /// Waits out the double-click time after a click, then opens the source. Dropping it cancels
     /// the open; it holds the view only weakly.
     open: Option<Task<()>>,
@@ -237,6 +237,14 @@ impl Cites {
         window: &mut Window,
         cx: &mut Context<PaperView>,
     ) {
+        // Text that can't be selected (a table cell) has no selection to tell a drag from a
+        // click, so moving a few pixels with the button held ends the click.
+        if let Some((_, from)) = self.down.filter(|_| dragging) {
+            let (dx, dy) = ((pointer.x - from.x).abs(), (pointer.y - from.y).abs());
+            if dx.max(dy) > px(4.) {
+                self.down = None;
+            }
+        }
         let seen = self.take_hit().filter(|_| !dragging);
         if let Some(seen) = seen {
             (self.line, self.pointer) = (seen.line, pointer);
@@ -302,13 +310,14 @@ impl Cites {
         &mut self,
         button: MouseButton,
         count: usize,
+        pointer: Point<Pixels>,
         cx: &mut Context<PaperView>,
     ) -> Option<usize> {
         (self.open, self.down) = (None, None);
         let on = self.take_hit().map(|seen| seen.cite);
         self.close(cx);
         match (button, count, on) {
-            (MouseButton::Left, 1, Some(cite)) => self.down = Some(cite),
+            (MouseButton::Left, 1, Some(cite)) => self.down = Some((cite, pointer)),
             (MouseButton::Left, 2, Some(cite)) => return Some(self.list.get(cite)?.target + 1),
             _ => {}
         }
@@ -328,6 +337,7 @@ impl Cites {
         let Some(cite) = self
             .down
             .take()
+            .map(|(cite, _)| cite)
             .filter(|&cite| button == MouseButton::Left && !selected && on == Some(cite))
         else {
             return;
@@ -1072,5 +1082,23 @@ pub(crate) mod tests {
         assert_eq!(open_preview(cx, &view), None);
         release(cx, on, 1);
         assert!(view.read_with(cx, |v, _| v.selected_text().is_some()));
+    }
+
+    #[gpui::test]
+    fn a_drag_inside_a_table_cell_citation_opens_nothing(cx: &mut TestAppContext) {
+        // Table text can't be selected, so only the distance tells a drag from a click.
+        let (view, cx) = open_paper(cx, linked(), |list| list[4].source = Some(B1.into()));
+        let at = first_hit(cx, &view, "cited-4", 4);
+        press(cx, at, 1);
+        let end = at + point(px(12.), px(0.));
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        release(cx, end, 1);
+        assert!(opens(cx).is_empty());
+        // A pixel of movement is still a click.
+        press(cx, at, 1);
+        let near = at + point(px(1.), px(0.));
+        cx.simulate_mouse_move(near, MouseButton::Left, Modifiers::none());
+        release(cx, near, 1);
+        assert_eq!(opens(cx), [B1]);
     }
 }

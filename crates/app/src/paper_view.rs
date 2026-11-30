@@ -1169,7 +1169,9 @@ impl PaperView {
     /// The text position under a mouse press, if the press is on selectable text.
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        let jump = self.cites.pressed(event.button, event.click_count, cx);
+        let jump = self
+            .cites
+            .pressed(event.button, event.click_count, event.position, cx);
         self.drag_button = Some(event.button);
         let at = self.pointer.take();
         if let Some(item) = jump {
