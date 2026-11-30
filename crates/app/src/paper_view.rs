@@ -1185,7 +1185,8 @@ impl PaperView {
 
     fn drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let over = self.pointer.take();
-        self.cites.moved(event.position, window, cx);
+        self.cites
+            .moved(event.position, self.drag_button.is_some(), window, cx);
         // The button was let go somewhere this view didn't hear it: the drag is over.
         if self.drag_button.is_some() && event.pressed_button.is_none() {
             let button = self.drag_button.unwrap_or(MouseButton::Left);

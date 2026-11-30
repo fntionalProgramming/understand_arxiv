@@ -196,15 +196,25 @@ impl Cites {
         self.hover.is_some()
     }
 
-    /// The pointer moved over the paper: reads what the texts under it reported.
+    /// The pointer moved over the paper: reads what the texts under it reported. While a button
+    /// is held for a drag, citations are not hovered: a preview would block the drag.
     pub fn moved(
         &mut self,
         pointer: Point<Pixels>,
+        dragging: bool,
         window: &mut Window,
         cx: &mut Context<PaperView>,
     ) {
         self.pointer = pointer;
-        let hover = self.hit.take().filter(|i| *i < self.list.len());
+        let hit = self.hit.take();
+        if dragging {
+            self.wait = None;
+            if self.hover.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        let hover = hit.filter(|i| *i < self.list.len());
         if hover == self.hover {
             return;
         }
@@ -1005,5 +1015,59 @@ pub(crate) mod tests {
     fn the_link_node_of_a_marker_across_a_wrap_starts_on_its_first_part(cx: &mut TestAppContext) {
         let marker = "alpha beta gamma delta epsilon zeta eta theta";
         nodes_sit_on_their_markers(cx, 11..19, marker);
+    }
+
+    #[gpui::test]
+    fn a_drag_paused_on_a_citation_opens_no_preview_and_keeps_selecting(cx: &mut TestAppContext) {
+        let mut blocks = vec![para(
+            "a",
+            vec![
+                text("Start here "),
+                cite("bib.b1", "22"),
+                text(" and more text"),
+            ],
+        )];
+        for i in 0..4 {
+            blocks.push(para(
+                &format!("b{i}"),
+                vec![text(&"following text ".repeat(4))],
+            ));
+        }
+        blocks.push(reference(
+            "bib.b1",
+            "[22]",
+            &"A long reference text. ".repeat(12),
+        ));
+        let (view, cx) = open_doc(cx, blocks);
+        let start = line_start(cx, "text-0-0");
+        let none = Modifiers::none();
+        cx.simulate_mouse_down(start, MouseButton::Left, none);
+        let mut at = start;
+        // Drag along the line until the pointer is over the citation, then pause.
+        while view.read_with(cx, |v, _| v.cites.hover).is_none() && at.x < start.x + px(300.) {
+            at.x += px(2.);
+            cx.simulate_mouse_move(at, MouseButton::Left, none);
+        }
+        wait(cx, 1000);
+        assert_eq!(open_preview(cx, &view), None, "no preview during a drag");
+        assert!(cx.debug_bounds("citation-preview").is_none());
+        // Keep dragging down: nothing is in the way.
+        let below = cx.debug_bounds("text-2-0").unwrap();
+        let to = point(at.x + px(10.), below.top() + px(6.));
+        cx.simulate_mouse_move(to, MouseButton::Left, none);
+        cx.simulate_mouse_up(to, MouseButton::Left, none);
+        wait(cx, 1000);
+        let selected = view.read_with(cx, |v, _| v.selected_text()).unwrap();
+        assert!(
+            selected.starts_with("Start here 22 and more text\n\n"),
+            "{selected}"
+        );
+        assert!(
+            selected.contains(&"following text ".repeat(4)),
+            "{selected}"
+        );
+        // Into the third paragraph: the drag was not stopped on the citation.
+        assert_eq!(selected.split("\n\n").count(), 3, "{selected}");
+        assert_eq!(open_preview(cx, &view), None, "none after the release");
     }
 }
