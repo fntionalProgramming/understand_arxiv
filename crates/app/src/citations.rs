@@ -5,8 +5,8 @@ use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, time::Duration};
 
 use document::{BlockKind, Document, LinkKind, resolve_links};
 use gpui::{
-    Anchor, AnyElement, Context, MouseButton, Pixels, Point, SharedString, Task, Window, anchored,
-    deferred, div, prelude::*, px,
+    Anchor, AnyElement, Context, HoverListenerMode, MouseButton, Pixels, Point, SharedString, Task,
+    Window, anchored, deferred, div, prelude::*, px,
 };
 
 use crate::{paper_view::PaperView, theme::Theme};
@@ -104,7 +104,14 @@ pub struct Cites {
     wait: Option<Task<()>>,
     /// The citation whose preview is open, and where the pointer was when it opened.
     open: Option<(usize, Point<Pixels>)>,
+    /// Counts down [`GRACE`] after the pointer leaves the citation, the paper or the preview.
+    grace: Option<Task<()>>,
+    /// The pointer is on the preview, which makes the paper itself unhovered.
+    over_preview: bool,
 }
+
+/// How long the preview stays after the pointer leaves, so it can be reached across the gap.
+const GRACE: Duration = Duration::from_millis(300);
 
 /// How long the pointer rests on a citation before its preview opens.
 const DELAY: Duration = Duration::from_millis(400);
@@ -132,26 +139,80 @@ impl Cites {
             return;
         }
         self.hover = hover;
+        let open = self.open.map(|(open, _)| open);
+        if hover.is_some() && hover == open {
+            self.grace = None;
+        } else if open.is_some() {
+            // Crossing another citation doesn't end the countdown early, or restart it.
+            self.start_grace(window, cx);
+        }
         // A new citation restarts the wait; moving within one, or a redraw, doesn't.
-        self.wait = hover
-            .filter(|i| self.open.map(|(open, _)| open) != Some(*i))
-            .map(|cite| {
-                cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor().timer(DELAY).await;
-                    this.update(cx, |view, cx| view.cites.show(cite, cx)).ok();
-                })
-            });
+        self.wait = hover.filter(|i| open != Some(*i)).map(|cite| {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(DELAY).await;
+                this.update(cx, |view, cx| view.cites.show(cite, cx)).ok();
+            })
+        });
         cx.notify();
     }
 
     fn show(&mut self, cite: usize, cx: &mut Context<PaperView>) {
         self.wait = None;
+        self.grace = None;
         self.open = Some((cite, self.pointer));
         cx.notify();
     }
 
+    fn start_grace(&mut self, window: &mut Window, cx: &mut Context<PaperView>) {
+        if self.grace.is_none() {
+            self.grace = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(GRACE).await;
+                this.update(cx, |view, cx| view.cites.dismiss(cx)).ok();
+            }));
+        }
+    }
+
+    /// Closes the preview, leaving any wait for another citation alone.
+    fn dismiss(&mut self, cx: &mut Context<PaperView>) -> bool {
+        self.grace = None;
+        self.over_preview = false;
+        let was_open = self.open.take().is_some();
+        if was_open {
+            cx.notify();
+        }
+        was_open
+    }
+
+    /// Closes the preview at once (Esc, a press outside it, scrolling, the pointer leaving the
+    /// window) and drops the wait for a citation. True if it was open.
+    pub fn close(&mut self, cx: &mut Context<PaperView>) -> bool {
+        self.wait = None;
+        self.dismiss(cx)
+    }
+
+    /// The pointer left the paper. Onto the preview, which also unhovers the paper, it doesn't
+    /// count: the preview says so itself, in whichever order the two hear it.
+    pub fn left_paper(&mut self, window: &mut Window, cx: &mut Context<PaperView>) {
+        self.wait = None;
+        if self.hover.take().is_some() {
+            cx.notify();
+        }
+        if self.open.is_some() && !self.over_preview {
+            self.start_grace(window, cx);
+        }
+    }
+
+    fn over_preview(&mut self, over: bool, window: &mut Window, cx: &mut Context<PaperView>) {
+        self.over_preview = over;
+        if over {
+            self.grace = None;
+        } else if self.open.is_some() {
+            self.start_grace(window, cx);
+        }
+    }
+
     /// The preview of the citation the pointer rested on, near where it rested.
-    pub fn preview(&self, theme: Theme) -> Option<AnyElement> {
+    pub fn preview(&self, theme: Theme, cx: &mut Context<PaperView>) -> Option<AnyElement> {
         let (cite, at) = self.open?;
         let citation = self.list.get(cite)?;
         let label = (!citation.label.is_empty())
@@ -171,6 +232,14 @@ impl Cites {
             // Nothing under it reacts to the pointer, and a press on it isn't a press on the paper.
             .block_mouse_except_scroll()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // A key press clears ordinary hover, which would end the preview under a still pointer.
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+            .on_hover(cx.listener(|view, over: &bool, window, cx| {
+                view.cites.over_preview(*over, window, cx)
+            }))
+            .on_mouse_exit(cx.listener(|view, _, _, cx| {
+                view.cites.close(cx);
+            }))
             .children(label)
             .child(div().line_clamp(8).child(citation.text.clone()));
         // Below the pointer, so the citation itself stays readable.
@@ -189,11 +258,14 @@ impl Cites {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{sync::Arc, time::Duration};
 
     use document::{Block, BlockKind, Cell, Grid, Span};
-    use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px};
+    use gpui::{
+        Bounds, Entity, Focusable, Modifiers, MouseButton, Pixels, TestAppContext,
+        VisualTestContext, point, px,
+    };
 
     use super::*;
     use crate::paper_view::{Body, Images, Item, PaperView, Piece, block_texts, prepare};
@@ -229,7 +301,7 @@ mod tests {
     /// Every place a citation can sit: plain text with non-ASCII letters (two resolved markers, the
     /// last at the line's end, and one without a reference), a flow with math and a marker over three words, and a table
     /// with a caption and two grids.
-    fn paper() -> store::Paper {
+    pub(crate) fn paper() -> store::Paper {
         let mut paper = crate::contents::tests::paper(0);
         paper.doc = Document {
             blocks: vec![
@@ -357,7 +429,7 @@ mod tests {
         assert_eq!(marked, [false, false, true]);
     }
 
-    fn open(cx: &mut TestAppContext) -> (Entity<PaperView>, &mut VisualTestContext) {
+    pub(crate) fn open(cx: &mut TestAppContext) -> (Entity<PaperView>, &mut VisualTestContext) {
         let paper = paper();
         let cites = resolve(&paper.doc);
         let items = Arc::new(crate::paper_view::prepare_with(&paper, &cites));
@@ -461,26 +533,34 @@ mod tests {
         assert!(!hand(cx));
     }
 
-    /// Rests the pointer on citation `cite`, found by moving along the first line of `area`.
-    fn rest_on(
+    /// Moves right from `from` until the pointer is on citation `cite`; returns where.
+    pub(crate) fn rest_on(
         cx: &mut VisualTestContext,
         view: &Entity<PaperView>,
-        area: Bounds<Pixels>,
+        from: gpui::Point<Pixels>,
         cite: usize,
     ) -> gpui::Point<Pixels> {
-        let y = area.top() + px(6.);
-        let mut x = area.left() + px(1.);
-        loop {
-            cx.simulate_mouse_move(point(x, y), None, Modifiers::none());
+        let mut at = from;
+        for _ in 0..400 {
+            cx.simulate_mouse_move(at, None, Modifiers::none());
             if view.read_with(cx, |v, _| v.cites.hover) == Some(cite) {
-                return point(x, y);
+                return at;
             }
-            x += px(2.);
-            assert!(x < area.right(), "citation {cite} is on the line");
+            at.x += px(2.);
         }
+        panic!("citation {cite} is not on the line");
     }
 
-    fn wait(cx: &mut VisualTestContext, ms: u64) {
+    /// The start of the first line of the text with this debug selector.
+    pub(crate) fn line_start(
+        cx: &mut VisualTestContext,
+        selector: &'static str,
+    ) -> gpui::Point<Pixels> {
+        let area = cx.debug_bounds(selector).expect("the text is drawn");
+        point(area.left() + px(1.), area.top() + px(6.))
+    }
+
+    pub(crate) fn wait(cx: &mut VisualTestContext, ms: u64) {
         cx.executor().advance_clock(Duration::from_millis(ms));
         cx.run_until_parked();
     }
@@ -492,8 +572,8 @@ mod tests {
     #[gpui::test]
     fn the_preview_opens_after_400_ms_and_not_before(cx: &mut TestAppContext) {
         let (view, cx) = open(cx);
-        let area = cx.debug_bounds("text-0-0").unwrap();
-        rest_on(cx, &view, area, 0);
+        let start = line_start(cx, "text-0-0");
+        rest_on(cx, &view, start, 0);
         wait(cx, 399);
         assert_eq!(open_preview(cx, &view), None);
         assert!(cx.debug_bounds("citation-preview").is_none());
@@ -510,8 +590,8 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let (view, cx) = open(cx);
-        let area = cx.debug_bounds("text-0-0").unwrap();
-        let first = rest_on(cx, &view, area, 0);
+        let start = line_start(cx, "text-0-0");
+        let first = rest_on(cx, &view, start, 0);
         wait(cx, 300);
         // A redraw, and a move inside the same citation, leave the wait alone.
         view.update(cx, |_, cx| cx.notify());
@@ -523,12 +603,144 @@ mod tests {
             v.cites.open = None;
             cx.notify();
         });
-        rest_on(cx, &view, area, 1);
+        rest_on(cx, &view, start, 1);
         wait(cx, 300);
-        rest_on(cx, &view, area, 0);
+        rest_on(cx, &view, start, 0);
         wait(cx, 300);
         assert_eq!(open_preview(cx, &view), None);
         wait(cx, 100);
         assert_eq!(open_preview(cx, &view), Some(0));
+    }
+
+    /// Opens the preview of the first citation of the first paragraph; returns the line's start.
+    fn open_first(cx: &mut VisualTestContext, view: &Entity<PaperView>) -> gpui::Point<Pixels> {
+        let start = line_start(cx, "text-0-0");
+        cx.simulate_mouse_move(start, None, Modifiers::none());
+        rest_on(cx, view, start, 0);
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, view), Some(0));
+        start
+    }
+
+    /// Like [`open_first`], but returns where the pointer rests on the citation.
+    fn open_on(cx: &mut VisualTestContext, view: &Entity<PaperView>) -> gpui::Point<Pixels> {
+        let start = line_start(cx, "text-0-0");
+        let on = rest_on(cx, view, start, 0);
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, view), Some(0));
+        on
+    }
+
+    #[gpui::test]
+    fn leaving_the_citation_starts_a_grace_time_that_ends_in_a_close(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let start = open_first(cx, &view);
+        cx.simulate_mouse_move(point(px(2.), start.y), None, Modifiers::none());
+        wait(cx, 299);
+        assert_eq!(open_preview(cx, &view), Some(0));
+        wait(cx, 1);
+        assert_eq!(open_preview(cx, &view), None);
+    }
+
+    #[gpui::test]
+    fn the_pointer_can_cross_to_the_preview_and_a_press_in_it_keeps_it(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let start = open_first(cx, &view);
+        let card = cx.debug_bounds("citation-preview").unwrap();
+        // Out of the citation and onto the card: the paper is unhovered, the preview stays.
+        cx.simulate_mouse_move(point(px(2.), start.y), None, Modifiers::none());
+        wait(cx, 100);
+        cx.simulate_mouse_move(card.center(), None, Modifiers::none());
+        wait(cx, 1000);
+        assert_eq!(open_preview(cx, &view), Some(0));
+        // A key press clears ordinary hover; the preview must not end under a still pointer.
+        cx.simulate_keystrokes("x");
+        wait(cx, 1000);
+        assert_eq!(open_preview(cx, &view), Some(0));
+        cx.simulate_click(card.center(), Modifiers::none());
+        wait(cx, 1000);
+        assert_eq!(open_preview(cx, &view), Some(0));
+        // Leaving the card starts the countdown again.
+        cx.simulate_mouse_move(point(px(2.), start.y), None, Modifiers::none());
+        wait(cx, 299);
+        assert_eq!(open_preview(cx, &view), Some(0));
+        wait(cx, 1);
+        assert_eq!(open_preview(cx, &view), None);
+    }
+
+    #[gpui::test]
+    fn crossing_another_citation_neither_ends_the_grace_early_nor_stops_its_own_wait(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = open(cx);
+        // Leave the first citation for the plain text after it.
+        let mut gap = open_on(cx, &view);
+        while view.read_with(cx, |v, _| v.cites.hover) == Some(0) {
+            gap.x += px(2.);
+            cx.simulate_mouse_move(gap, None, Modifiers::none());
+        }
+        wait(cx, 100);
+        rest_on(cx, &view, gap, 1);
+        wait(cx, 199);
+        assert_eq!(open_preview(cx, &view), Some(0));
+        wait(cx, 1);
+        assert_eq!(
+            open_preview(cx, &view),
+            None,
+            "the grace time ended on time"
+        );
+        // The second citation's own 400 ms started when the pointer got there, 200 ms ago.
+        wait(cx, 199);
+        assert_eq!(open_preview(cx, &view), None);
+        wait(cx, 1);
+        assert_eq!(open_preview(cx, &view), Some(1));
+    }
+
+    #[gpui::test]
+    fn escape_scrolling_a_press_outside_and_leaving_the_window_close_it_at_once(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = open(cx);
+        cx.update(|window, cx| {
+            crate::paper_view::bind_keys(cx);
+            window.focus(&view.focus_handle(cx), cx);
+        });
+        let start = open_first(cx, &view);
+        let reopen = |cx: &mut VisualTestContext| {
+            cx.simulate_mouse_move(point(px(2.), start.y), None, Modifiers::none());
+            wait(cx, 300);
+            open_first(cx, &view);
+        };
+        cx.simulate_keystrokes("escape");
+        assert_eq!(open_preview(cx, &view), None);
+        reopen(cx);
+        cx.simulate_event(gpui::ScrollEvent {
+            position: start,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-20.))),
+            ..Default::default()
+        });
+        assert_eq!(open_preview(cx, &view), None);
+        reopen(cx);
+        cx.simulate_mouse_down(point(px(2.), start.y), MouseButton::Left, Modifiers::none());
+        assert_eq!(open_preview(cx, &view), None);
+        reopen(cx);
+        cx.simulate_event(gpui::MouseExitEvent {
+            position: start,
+            ..Default::default()
+        });
+        assert_eq!(open_preview(cx, &view), None);
+    }
+
+    #[gpui::test]
+    fn selecting_text_over_a_citation_works_as_before(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let start = line_start(cx, "text-0-0");
+        let on = rest_on(cx, &view, start, 0);
+        let end = point(start.x + px(400.), start.y);
+        cx.simulate_mouse_down(on, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        let selected = view.read_with(cx, |v, _| v.selected_text()).unwrap();
+        assert!(selected.starts_with("22 and 7 3"), "{selected}");
     }
 }

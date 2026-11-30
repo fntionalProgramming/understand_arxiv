@@ -749,6 +749,48 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_waiting_preview_dies_with_its_paper(cx: &mut TestAppContext) {
+        use crate::citations::{self, tests};
+        let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));
+        let client = Arc::new(Client::new().unwrap());
+        let (reader, cx) = cx.add_window_view(|window, cx| Reader::new(client, store, window, cx));
+        let paper = tests::paper();
+        let cites = citations::resolve(&paper.doc);
+        let items = Arc::new(paper_view::prepare_with(&paper, &cites));
+        let view = cx.update(|_, cx| {
+            reader.update(cx, |reader, cx| {
+                let view = cx.new(|cx| {
+                    PaperView::new(items, paper_view::Images::new(), cx)
+                        .with_texts(paper_view::block_texts(&paper))
+                        .with_links(cites.list)
+                });
+                reader.view = View::Paper {
+                    title: "A paper".into(),
+                    view: view.clone(),
+                };
+                cx.notify();
+                view
+            })
+        });
+        cx.run_until_parked();
+        // The pointer rests on a citation; 400 ms haven't passed when another paper opens.
+        let start = tests::line_start(cx, "text-0-0");
+        tests::rest_on(cx, &view, start, 0);
+        tests::wait(cx, 399);
+        let weak = view.downgrade();
+        drop(view);
+        reader.update(cx, |reader, cx| {
+            reader.view = View::Empty;
+            cx.notify();
+        });
+        tests::wait(cx, 1000);
+        assert!(
+            weak.upgrade().is_none(),
+            "the old paper and its timer are gone"
+        );
+    }
+
+    #[gpui::test]
     fn the_key_and_the_button_toggle_the_contents(cx: &mut TestAppContext) {
         cx.update(|cx| cx.bind_keys([gpui::KeyBinding::new("cmd-\\", ToggleContents, None)]));
         let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));

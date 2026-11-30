@@ -8,10 +8,10 @@ use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 use document::{Anchor, Annotation, BlockKind, Color, Mark, Position, Span};
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontStyle, FontWeight,
-    HighlightStyle, Image, ImageFormat, ImageSource, KeyBinding, ListAlignment, ListOffset,
-    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
-    SharedString, StyledImage, StyledText, Subscription, UnderlineStyle, Window, actions, div, img,
-    list, prelude::*, px, relative,
+    HighlightStyle, HoverListenerMode, Image, ImageFormat, ImageSource, KeyBinding, ListAlignment,
+    ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    Pixels, Point, SharedString, StyledImage, StyledText, Subscription, UnderlineStyle, Window,
+    actions, div, img, list, prelude::*, px, relative,
 };
 use store::Paper;
 
@@ -1163,6 +1163,7 @@ impl PaperView {
     /// The text position under a mouse press, if the press is on selectable text.
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        self.cites.close(cx);
         self.drag_button = Some(event.button);
         let at = self.pointer.take();
         self.selection = match (at, event.click_count) {
@@ -1260,6 +1261,10 @@ impl PaperView {
     /// Esc closes the shortcut sheet or turns a tool off first, then clears the selection and
     /// the selected mark.
     fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
+        // Esc closes a preview first, as it would close any popover.
+        if self.cites.close(cx) {
+            return;
+        }
         if !std::mem::take(&mut self.shortcuts_open) && self.tool.take().is_none() {
             self.selection = None;
             self.selected = None;
@@ -1528,6 +1533,7 @@ impl PaperView {
     }
 
     pub fn scroll(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
+        self.cites.close(cx);
         let line = px(48.);
         match scroll {
             Scroll::Line(lines) => self.list.scroll_by(line * lines),
@@ -1640,7 +1646,21 @@ impl Render for PaperView {
                     .child(self.toolbar(theme, cx))
                     .child(
                         div()
+                            .id("paper-area")
                             .when(self.cites.pointing(), |area| area.cursor_pointer())
+                            // Not `InputModalityAware`: a key press must not end the preview.
+                            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+                            .on_hover(cx.listener(|view, over: &bool, window, cx| {
+                                if !*over {
+                                    view.cites.left_paper(window, cx);
+                                }
+                            }))
+                            .on_mouse_exit(cx.listener(|view, _, _, cx| {
+                                view.cites.close(cx);
+                            }))
+                            .on_scroll(cx.listener(|view, _, _, cx| {
+                                view.cites.close(cx);
+                            }))
                             .key_context("PaperView")
                             .track_focus(&self.focus)
                             .on_action(cx.listener(Self::copy_selection))
@@ -1697,7 +1717,7 @@ impl Render for PaperView {
                             .when(self.shortcuts_open, |area| {
                                 area.child(shortcut_sheet(theme))
                             })
-                            .children(self.cites.preview(theme))
+                            .children(self.cites.preview(theme, cx))
                             .flex_1()
                             .min_h_0()
                             .w_full()
