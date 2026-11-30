@@ -16,6 +16,7 @@ use gpui::{
 use store::Paper;
 
 use crate::{
+    citations::{Citation, Citations, Cites, Hit, Marker, Spot},
     contents::{self, Section},
     text_field::{FieldEvent, TextField},
     theme::Theme,
@@ -31,12 +32,47 @@ const MONO_FONT: &str = "Lilex";
 /// Text with its inline styling, ready for a `StyledText`.
 pub struct Rich {
     text: SharedString,
-    styles: Vec<(Range<usize>, HighlightStyle)>,
+    pub(crate) styles: Vec<(Range<usize>, HighlightStyle)>,
     /// Ranges shown in the monospace font (math, as raw LaTeX in Phase 1).
     mono: Vec<Range<usize>>,
     /// Where this text starts in its block's plain text (chars), so a point in it maps to an
     /// anchor; `None` for text that can't be selected (table cells).
     start: Option<usize>,
+    /// The citation markers in this text.
+    pub(crate) cites: Vec<Marker>,
+}
+
+impl Rich {
+    /// Finds the citation markers inside this text, which starts at char `at` of the text the
+    /// spots are counted in. A marker with no reference in the paper loses its underline.
+    fn attach(&mut self, at: usize, spots: &[Spot]) {
+        let len = self.text.chars().count();
+        let byte = |chars: usize| {
+            self.text
+                .char_indices()
+                .nth(chars)
+                .map_or(self.text.len(), |(b, _)| b)
+        };
+        let mut found = Vec::new();
+        for spot in spots {
+            let (from, to) = (spot.range.start.max(at), spot.range.end.min(at + len));
+            if from < to {
+                found.push((byte(from - at)..byte(to - at), spot));
+            }
+        }
+        for (bytes, spot) in found {
+            match spot.cite {
+                Some(cite) => self.cites.push(Marker { bytes, cite }),
+                None => {
+                    for (range, style) in &mut self.styles {
+                        if range.start < bytes.end && bytes.start < range.end {
+                            style.underline = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// One image of a figure, known by its arXiv URL (also its cache key).
@@ -182,6 +218,22 @@ pub enum Piece {
     },
 }
 
+/// [`body`] with the citation markers found in it.
+fn linked(spans: &[Span], ty: Type, spots: &[Spot]) -> Body {
+    let mut body = body(spans, ty);
+    match &mut body {
+        Body::Text(rich) => rich.attach(0, spots),
+        Body::Flow { pieces, .. } => {
+            for piece in pieces {
+                if let Piece::Word(rich) = piece {
+                    rich.attach(rich.start.unwrap_or(0), spots);
+                }
+            }
+        }
+    }
+    body
+}
+
 fn body(spans: &[Span], ty: Type) -> Body {
     if !has_math(spans) {
         return Body::Text(rich(spans));
@@ -230,6 +282,7 @@ fn collect_pieces(spans: &[Span], style: HighlightStyle, at: &mut usize, out: &m
                 styles,
                 mono: Vec::new(),
                 start: Some(*at),
+                cites: Vec::new(),
             }));
             *at += word.chars().count();
         }
@@ -280,11 +333,11 @@ pub struct TableGrid {
     /// Unique per table on the page, for the grid's sideways scroll state.
     key: SharedString,
     columns: u16,
-    cells: Vec<TableCell>,
+    pub(crate) cells: Vec<TableCell>,
 }
 
 pub struct TableCell {
-    body: Body,
+    pub(crate) body: Body,
     row: u16,
     col: u16,
     colspan: u16,
@@ -330,15 +383,21 @@ fn place(rows: &[Vec<document::Cell>]) -> (u16, Vec<(u16, u16)>) {
     (columns as u16, slots)
 }
 
-fn table_grid(key: String, grid: &document::Grid) -> TableGrid {
+/// `spots` gives the citation markers of the cell at an index in this grid.
+fn table_grid<'a>(
+    key: String,
+    grid: &document::Grid,
+    spots: impl Fn(usize) -> &'a [Spot],
+) -> TableGrid {
     let (columns, slots) = place(&grid.rows);
     let cells = grid
         .rows
         .iter()
         .flatten()
         .zip(slots)
-        .map(|(cell, (row, col))| TableCell {
-            body: unselectable(body(&cell.spans, SMALL)),
+        .enumerate()
+        .map(|(i, (cell, (row, col)))| TableCell {
+            body: unselectable(linked(&cell.spans, SMALL, spots(i))),
             row,
             col,
             colspan: cell.colspan,
@@ -390,13 +449,19 @@ pub enum Item {
     },
 }
 
-/// One display item per block, plus the title. Call it off the UI thread.
+#[cfg(test)]
 pub fn prepare(paper: &Paper) -> Vec<Item> {
+    prepare_with(paper, &crate::citations::resolve(&paper.doc))
+}
+
+/// One display item per block, plus the title. Call it off the UI thread.
+pub fn prepare_with(paper: &Paper, cites: &Citations) -> Vec<Item> {
     let mut items = vec![Item::Title {
         title: paper.meta.title.clone().into(),
         authors: paper.meta.authors.join(", ").into(),
     }];
-    items.extend(paper.doc.blocks.iter().map(|block| {
+    items.extend(paper.doc.blocks.iter().enumerate().map(|(b, block)| {
+        let spots = cites.spots(b, None);
         match &block.kind {
             BlockKind::Heading {
                 level,
@@ -408,10 +473,10 @@ pub fn prepare(paper: &Paper) -> Vec<Item> {
                 Item::Heading {
                     level: *level,
                     number: number.clone().map(Into::into),
-                    body: body(spans, heading_type(*level)),
+                    body: linked(spans, heading_type(*level), spots),
                 }
             }
-            BlockKind::Paragraph(spans) => Item::Paragraph(body(spans, BODY)),
+            BlockKind::Paragraph(spans) => Item::Paragraph(linked(spans, BODY, spots)),
             BlockKind::ListItem {
                 depth,
                 marker,
@@ -419,7 +484,7 @@ pub fn prepare(paper: &Paper) -> Vec<Item> {
             } => Item::Bullet {
                 depth: *depth,
                 marker: marker.clone().into(),
-                body: body(spans, BODY),
+                body: linked(spans, BODY, spots),
             },
             BlockKind::Figure { images, caption } => Item::Figure {
                 images: images
@@ -430,27 +495,38 @@ pub fn prepare(paper: &Paper) -> Vec<Item> {
                         height: image.height,
                     })
                     .collect(),
-                caption: body(caption, SMALL),
+                caption: linked(caption, SMALL, spots),
             },
-            BlockKind::Table { caption, grids } => Item::Table {
-                caption: body(caption, SMALL),
-                grids: grids
+            BlockKind::Table { caption, grids } => {
+                // A cell's link index counts across all of the table's grids.
+                let mut first = 0;
+                let grids = grids
                     .iter()
                     .enumerate()
-                    .map(|(i, g)| table_grid(format!("{}#{i}", block.id), g))
-                    .collect(),
-            },
+                    .map(|(i, g)| {
+                        let before = first;
+                        first += g.rows.iter().map(Vec::len).sum::<usize>();
+                        table_grid(format!("{}#{i}", block.id), g, |c| {
+                            cites.spots(b, Some(before + c))
+                        })
+                    })
+                    .collect();
+                Item::Table {
+                    caption: linked(caption, SMALL, spots),
+                    grids,
+                }
+            }
             BlockKind::DisplayMath { latex, number } => Item::Math {
                 latex: latex.clone().into(),
                 number: number.clone().map(Into::into),
             },
             BlockKind::Footnote { mark, spans } => Item::Note {
                 label: mark.clone().into(),
-                body: body(spans, SMALL),
+                body: linked(spans, SMALL, spots),
             },
             BlockKind::Reference { label, spans } => Item::Note {
                 label: label.clone().into(),
-                body: body(spans, SMALL),
+                body: linked(spans, SMALL, spots),
             },
         }
     }));
@@ -463,6 +539,7 @@ fn rich(spans: &[Span]) -> Rich {
         styles: Vec::new(),
         mono: Vec::new(),
         start: Some(0),
+        cites: Vec::new(),
     };
     let mut text = String::new();
     flatten(spans, HighlightStyle::default(), &mut text, &mut out);
@@ -739,6 +816,7 @@ pub struct PaperView {
     list: ListState,
     contents: Vec<Section>,
     contents_open: bool,
+    pub(crate) cites: Cites,
 }
 
 impl PaperView {
@@ -770,7 +848,14 @@ impl PaperView {
             list,
             contents: Vec::new(),
             contents_open: false,
+            cites: Cites::default(),
         }
+    }
+
+    /// What the paper's citation markers lead to, from [`crate::citations::resolve`].
+    pub fn with_links(mut self, list: Vec<Citation>) -> Self {
+        self.cites.set_list(list);
+        self
     }
 
     /// Each block's id and plain text, in reading order.
@@ -1094,6 +1179,7 @@ impl PaperView {
 
     fn drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let over = self.pointer.take();
+        self.cites.moved(cx);
         // The button was let go somewhere this view didn't hear it: the drag is over.
         if self.drag_button.is_some() && event.pressed_button.is_none() {
             let button = self.drag_button.unwrap_or(MouseButton::Left);
@@ -1381,6 +1467,7 @@ impl PaperView {
         texts: &[String],
         spans: &[(Position, Position, HighlightStyle)],
         pointer: &Pointer,
+        hit: &Hit,
     ) -> Paint {
         let block = ix.checked_sub(1).filter(|b| *b < texts.len());
         let mut marks = Vec::new();
@@ -1396,6 +1483,7 @@ impl PaperView {
             block,
             marks,
             pointer: pointer.clone(),
+            hit: hit.clone(),
         }
     }
 
@@ -1495,11 +1583,15 @@ impl Render for PaperView {
                 .filter_map(|a| self.position(&a.from).map(|p| p.0))
                 .collect(),
         );
-        let (texts, pointer) = (self.texts.clone(), self.pointer.clone());
+        let (texts, pointer, hit) = (
+            self.texts.clone(),
+            self.pointer.clone(),
+            self.cites.hit.clone(),
+        );
         let paper = list(self.list.clone(), move |ix, window, cx| {
             let theme = Theme::for_window(window);
             let metrics = Metrics::for_window(window, zoom);
-            let paint = Self::paint_for(ix, &texts, &spans, &pointer);
+            let paint = Self::paint_for(ix, &texts, &spans, &pointer, &hit);
             div()
                 .w_full()
                 .flex()
@@ -1548,6 +1640,7 @@ impl Render for PaperView {
                     .child(self.toolbar(theme, cx))
                     .child(
                         div()
+                            .when(self.cites.pointing(), |area| area.cursor_pointer())
                             .key_context("PaperView")
                             .track_focus(&self.focus)
                             .on_action(cx.listener(Self::copy_selection))
@@ -1680,17 +1773,19 @@ pub struct Paint {
     block: Option<usize>,
     marks: Vec<(Range<usize>, HighlightStyle)>,
     pointer: Pointer,
+    hit: Hit,
 }
 
 /// A text, with the block's marks drawn over it. Selectable text reports the char under the
-/// pointer, so the view can select by dragging.
+/// pointer, so the view can select by dragging; text with citations reports the citation under it.
 fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
-    let (Some(start), Some(block)) = (rich.start, paint.block) else {
+    let selectable = rich.start.zip(paint.block);
+    if selectable.is_none() && rich.cites.is_empty() {
         return StyledText::new(rich.text.clone())
             .with_highlights(rich.styles.iter().cloned())
             .with_font_family_overrides(rich.mono.iter().map(|r| (r.clone(), MONO_FONT.into())))
             .into_any_element();
-    };
+    }
     let text = rich.text.clone();
     let len = text.chars().count();
     let byte = |chars: usize| {
@@ -1698,34 +1793,65 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
             .nth(chars)
             .map_or(text.len(), |(b, _)| b)
     };
-    let local: Vec<_> = paint
-        .marks
-        .iter()
-        .filter_map(|(range, style)| {
-            let (from, to) = (range.start.max(start), range.end.min(start + len));
-            (from < to).then(|| (byte(from - start)..byte(to - start), *style))
-        })
-        .collect();
+    let local: Vec<_> = match selectable {
+        Some((start, _)) => paint
+            .marks
+            .iter()
+            .filter_map(|(range, style)| {
+                let (from, to) = (range.start.max(start), range.end.min(start + len));
+                (from < to).then(|| (byte(from - start)..byte(to - start), *style))
+            })
+            .collect(),
+        None => Vec::new(),
+    };
     let styled = StyledText::new(text.clone())
         .with_highlights(overlay(&rich.styles, &local))
         .with_font_family_overrides(rich.mono.iter().map(|r| (r.clone(), MONO_FONT.into())));
+    let layout = styled.layout().clone();
+    let mut wrapper = div();
     // The text under the pointer reports which char it's over on every move and press; the
     // paper reads it in its own handlers, which run after these (children first).
-    let layout = styled.layout().clone();
-    let report = move |pointer: &Pointer, position: Point<Pixels>| {
-        // Past a line's end counts as its nearest char, as in any text.
-        let ix = layout.index_for_position(position).unwrap_or_else(|ix| ix);
-        let chars = text.get(..ix).map_or(len, |t| t.chars().count());
-        pointer.set(Some((block, start + chars)));
-    };
-    let (on_move, on_press) = (paint.pointer.clone(), paint.pointer.clone());
-    let report_move = report.clone();
-    div()
-        .debug_selector(|| format!("text-{block}-{start}"))
-        .on_mouse_move(move |event, _, _| report_move(&on_move, event.position))
-        .on_any_mouse_down(move |event, _, _| report(&on_press, event.position))
-        .child(styled)
-        .into_any_element()
+    if let Some((start, block)) = selectable {
+        let layout = layout.clone();
+        let report = move |pointer: &Pointer, position: Point<Pixels>| {
+            // Past a line's end counts as its nearest char, as in any text.
+            let ix = layout.index_for_position(position).unwrap_or_else(|ix| ix);
+            let chars = text.get(..ix).map_or(len, |t| t.chars().count());
+            pointer.set(Some((block, start + chars)));
+        };
+        let (on_move, on_press) = (paint.pointer.clone(), paint.pointer.clone());
+        let report_move = report.clone();
+        wrapper = wrapper
+            .debug_selector(|| format!("text-{block}-{start}"))
+            .on_mouse_move(move |event, _, _| report_move(&on_move, event.position))
+            .on_any_mouse_down(move |event, _, _| report(&on_press, event.position));
+    } else if let Some(marker) = rich.cites.first() {
+        // Table cells aren't selectable; tests find them by their first citation.
+        let cite = marker.cite;
+        wrapper = wrapper.debug_selector(|| format!("cited-{cite}"));
+    }
+    if !rich.cites.is_empty() {
+        // A citation counts only over its glyphs: `Err` is the empty space past a line's end.
+        let markers: Vec<_> = rich
+            .cites
+            .iter()
+            .map(|m| (m.bytes.clone(), m.cite))
+            .collect();
+        let hit = paint.hit.clone();
+        wrapper = wrapper.on_mouse_move(move |event, _, _| {
+            let found = layout
+                .index_for_position(event.position)
+                .ok()
+                .and_then(|ix| {
+                    markers
+                        .iter()
+                        .find(|(bytes, _)| bytes.contains(&ix))
+                        .map(|(_, cite)| *cite)
+                });
+            hit.set(found);
+        });
+    }
+    wrapper.child(styled).into_any_element()
 }
 
 /// Merges extra styled ranges (marks) into a text's own styles. gpui wants sorted,
@@ -2266,6 +2392,7 @@ mod tests {
                             },
                         ]],
                     },
+                    |_| &[],
                 )],
             },
             Item::Math {

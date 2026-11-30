@@ -12,7 +12,7 @@ use gpui::{
 use store::Store;
 
 use crate::{
-    contents, formulas,
+    citations, contents, formulas,
     history::History,
     load,
     paper_view::{self, PaperView, Scroll},
@@ -202,8 +202,12 @@ impl Reader {
             let net_client = client.clone();
             let result = tokio_bridge::spawn(async move {
                 let (paper, origin) = load::open(&net_client, &net_store, &input).await?;
-                let items = Arc::new(paper_view::prepare(&paper));
                 let sections = contents::sections(&paper.doc);
+                let cites = citations::resolve(&paper.doc);
+                for href in &cites.unresolved {
+                    eprintln!("link to {href} leads nowhere in {}", paper.meta.id);
+                }
+                let items = Arc::new(paper_view::prepare_with(&paper, &cites));
                 // Figures already in the cache show at once; the rest download afterwards.
                 let mut images = paper_view::Images::new();
                 let mut missing = Vec::new();
@@ -223,12 +227,14 @@ impl Reader {
                         None => missing.push(src),
                     }
                 }
-                Ok::<_, load::LoadError>((paper, origin, items, images, missing, sections))
+                Ok::<_, load::LoadError>((
+                    paper, origin, items, images, missing, sections, cites.list,
+                ))
             })
             .await;
             this.update_in(cx, |this, window, cx| {
                 this.view = match result {
-                    Ok((paper, origin, items, images, missing, sections)) => {
+                    Ok((paper, origin, items, images, missing, sections, links)) => {
                         eprintln!(
                             "opened {} ({origin:?}) in {:?}",
                             paper.meta.id,
@@ -242,6 +248,7 @@ impl Reader {
                             PaperView::new(items, images, cx)
                                 .with_contents(sections, open)
                                 .with_texts(texts)
+                                .with_links(links)
                         });
                         // The paper takes the keyboard, so its keys (⌘/, ⇧⌘N, …) work before
                         // any click. In the browser the page's HTML owns focus.
