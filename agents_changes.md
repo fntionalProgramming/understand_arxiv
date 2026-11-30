@@ -281,3 +281,13 @@ Agents and branches (all start from `try/math`):
   none of it is committed.
 - **Recommendation:** ready for the user to try natively. Merge into `main` after the user's look
   and a browser check (D8). Decide D17 (LaTeX in contents titles) at that look.
+
+## links · try/phase-1 · resolve links
+
+- Added `crates/document/src/links.rs` (exported from `lib.rs`): `resolve_links`, `source_url`, `Link`, `LinkKind`, `Unresolved`. Pure, no new crate, parser and Markdown format untouched.
+- Offsets are chars. The walk mirrors `push_text` (including `Emph`/`Strong`); `Url` spans are skipped. Table cells are numbered across grids, row by row; caption links have `cell: None` and come before cell links.
+- Duplicate ids: first block wins. Unresolved `href` is `#` plus the span's target.
+- `source_url`: first http(s) `Url` span (scheme case-insensitive, no whitespace or control chars), else an arXiv ID after `arXiv:` or `abs/`, else a DOI (`10.NNNN/`, preceded by a non-alphanumeric). The DOI pattern is itself the marker, so `doi:` and `doi.org/` need no separate handling.
+- Fixture counts were checked against the HTML by hand. Footnote marks are links here but have no anchor in the HTML (1706: 2, 2307: 10 extra). Figures the parser drops (SVG pictures, algorithms) take their caption links with them, so those targets stay unresolved (2006: 13, 2307: 22) and one anchor to Ax1.T4 is lost. 2307's HTML also has 30 contents-list anchors and 1 author-note anchor that are not body text.
+- Files: `crates/document/src/links.rs`, `crates/document/src/lib.rs`, `crates/document/tests/links.rs`.
+- Verified: fmt, clippy (native and wasm32 for app), `cargo test`. Not verified: any use from `crates/app`.
