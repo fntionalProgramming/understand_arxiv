@@ -1,15 +1,23 @@
 //! Citation markers as links: which text is a citation and what it points to.
 //! [`resolve`] runs off the UI thread when the paper opens; drawing only reads its result.
 
-use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc};
+use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, time::Duration};
 
-use document::{Document, LinkKind, resolve_links};
-use gpui::Context;
+use document::{BlockKind, Document, LinkKind, resolve_links};
+use gpui::{
+    Anchor, AnyElement, Context, MouseButton, Pixels, Point, SharedString, Task, Window, anchored,
+    deferred, div, prelude::*, px,
+};
 
-use crate::paper_view::PaperView;
+use crate::{paper_view::PaperView, theme::Theme};
 
 /// The reference a citation marker points to.
-pub struct Citation;
+pub struct Citation {
+    /// The reference's label as the paper prints it, e.g. `[22]`; empty if the target isn't a
+    /// reference.
+    pub label: SharedString,
+    pub text: SharedString,
+}
 
 /// Where a citation marker sits in a text, in chars of the block's plain text (or of a table
 /// cell's own text).
@@ -40,9 +48,13 @@ pub fn resolve(doc: &Document) -> Citations {
     let (links, unresolved) = resolve_links(doc);
     let mut out = Citations::default();
     for link in links.iter().filter(|l| l.kind == LinkKind::Citation) {
-        if doc.blocks.get(link.target).is_none() {
+        let Some(target) = doc.blocks.get(link.target) else {
             continue;
-        }
+        };
+        let label = match &target.kind {
+            BlockKind::Reference { label, .. } => label.clone(),
+            _ => String::new(),
+        };
         out.spots
             .entry((link.block, link.cell))
             .or_default()
@@ -50,7 +62,10 @@ pub fn resolve(doc: &Document) -> Citations {
                 range: link.range.clone(),
                 cite: Some(out.list.len()),
             });
-        out.list.push(Citation);
+        out.list.push(Citation {
+            label: label.into(),
+            text: target.plain_text().into(),
+        });
     }
     for loose in unresolved {
         out.unresolved.push(loose.href);
@@ -84,7 +99,15 @@ pub struct Cites {
     pub hit: Hit,
     /// The resolved citation under the pointer.
     hover: Option<usize>,
+    pointer: Point<Pixels>,
+    /// Waits out [`DELAY`] over `hover`; dropping it cancels the wait.
+    wait: Option<Task<()>>,
+    /// The citation whose preview is open, and where the pointer was when it opened.
+    open: Option<(usize, Point<Pixels>)>,
 }
+
+/// How long the pointer rests on a citation before its preview opens.
+const DELAY: Duration = Duration::from_millis(400);
 
 impl Cites {
     pub fn set_list(&mut self, list: Vec<Citation>) {
@@ -97,18 +120,77 @@ impl Cites {
     }
 
     /// The pointer moved over the paper: reads what the texts under it reported.
-    pub fn moved(&mut self, cx: &mut Context<PaperView>) {
+    pub fn moved(
+        &mut self,
+        pointer: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<PaperView>,
+    ) {
+        self.pointer = pointer;
         let hover = self.hit.take().filter(|i| *i < self.list.len());
-        if hover != self.hover {
-            self.hover = hover;
-            cx.notify();
+        if hover == self.hover {
+            return;
         }
+        self.hover = hover;
+        // A new citation restarts the wait; moving within one, or a redraw, doesn't.
+        self.wait = hover
+            .filter(|i| self.open.map(|(open, _)| open) != Some(*i))
+            .map(|cite| {
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(DELAY).await;
+                    this.update(cx, |view, cx| view.cites.show(cite, cx)).ok();
+                })
+            });
+        cx.notify();
+    }
+
+    fn show(&mut self, cite: usize, cx: &mut Context<PaperView>) {
+        self.wait = None;
+        self.open = Some((cite, self.pointer));
+        cx.notify();
+    }
+
+    /// The preview of the citation the pointer rested on, near where it rested.
+    pub fn preview(&self, theme: Theme) -> Option<AnyElement> {
+        let (cite, at) = self.open?;
+        let citation = self.list.get(cite)?;
+        let label = (!citation.label.is_empty())
+            .then(|| div().text_color(theme.muted).child(citation.label.clone()));
+        let card = div()
+            .id("citation-preview")
+            .debug_selector(|| "citation-preview".into())
+            .max_w(px(360.))
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.divider)
+            .bg(theme.surface)
+            .shadow_md()
+            .text_sm()
+            .text_color(theme.text)
+            // Nothing under it reacts to the pointer, and a press on it isn't a press on the paper.
+            .block_mouse_except_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(label)
+            .child(div().line_clamp(8).child(citation.text.clone()));
+        // Below the pointer, so the citation itself stays readable.
+        Some(
+            deferred(
+                anchored()
+                    .position(at + gpui::point(px(-8.), px(16.)))
+                    .anchor(Anchor::TopLeft)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(card),
+            )
+            .priority(1)
+            .into_any_element(),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use document::{Block, BlockKind, Cell, Grid, Span};
     use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px};
@@ -198,6 +280,27 @@ mod tests {
             ],
         };
         paper
+    }
+
+    #[test]
+    fn resolved_markers_get_an_index_and_loose_ones_stay_plain() {
+        let cites = resolve(&paper().doc);
+        assert_eq!(cites.list.len(), 6);
+        assert_eq!(cites.list[0].label, "[22]");
+        assert_eq!(cites.list[0].text, "Vaswani. Attention.");
+        assert_eq!(cites.list[1].label, "[Smith]");
+        let spots: Vec<_> = cites
+            .spots(0, None)
+            .iter()
+            .map(|s| (s.range.clone(), s.cite))
+            .collect();
+        // Chars, not bytes: the text before the first marker has non-ASCII letters. Markers with
+        // a reference come first.
+        assert_eq!(spots, [(8..10, Some(0)), (17..18, Some(1)), (15..16, None)]);
+        assert_eq!(cites.unresolved, ["#bib.gone"]);
+        // The second grid's second cell is the third cell of the table.
+        assert_eq!(cites.spots(2, Some(2))[0].range, 5..10);
+        assert!(cites.spots(4, None).is_empty());
     }
 
     #[test]
@@ -356,5 +459,76 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(view.read_with(cx, |v, _| v.cites.hover), None);
         assert!(!hand(cx));
+    }
+
+    /// Rests the pointer on citation `cite`, found by moving along the first line of `area`.
+    fn rest_on(
+        cx: &mut VisualTestContext,
+        view: &Entity<PaperView>,
+        area: Bounds<Pixels>,
+        cite: usize,
+    ) -> gpui::Point<Pixels> {
+        let y = area.top() + px(6.);
+        let mut x = area.left() + px(1.);
+        loop {
+            cx.simulate_mouse_move(point(x, y), None, Modifiers::none());
+            if view.read_with(cx, |v, _| v.cites.hover) == Some(cite) {
+                return point(x, y);
+            }
+            x += px(2.);
+            assert!(x < area.right(), "citation {cite} is on the line");
+        }
+    }
+
+    fn wait(cx: &mut VisualTestContext, ms: u64) {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+    }
+
+    fn open_preview(cx: &mut VisualTestContext, view: &Entity<PaperView>) -> Option<usize> {
+        view.read_with(cx, |v, _| v.cites.open.map(|(cite, _)| cite))
+    }
+
+    #[gpui::test]
+    fn the_preview_opens_after_400_ms_and_not_before(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let area = cx.debug_bounds("text-0-0").unwrap();
+        rest_on(cx, &view, area, 0);
+        wait(cx, 399);
+        assert_eq!(open_preview(cx, &view), None);
+        assert!(cx.debug_bounds("citation-preview").is_none());
+        wait(cx, 1);
+        assert_eq!(open_preview(cx, &view), Some(0));
+        let card = cx.debug_bounds("citation-preview").expect("it is drawn");
+        assert!(card.size.width <= px(360.));
+        let window = cx.update(|window, _| window.bounds());
+        assert!(window.contains(&card.origin) && window.contains(&card.bottom_right()));
+    }
+
+    #[gpui::test]
+    fn another_citation_restarts_the_wait_but_a_redraw_and_small_moves_do_not(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = open(cx);
+        let area = cx.debug_bounds("text-0-0").unwrap();
+        let first = rest_on(cx, &view, area, 0);
+        wait(cx, 300);
+        // A redraw, and a move inside the same citation, leave the wait alone.
+        view.update(cx, |_, cx| cx.notify());
+        cx.simulate_mouse_move(first + point(px(1.), px(1.)), None, Modifiers::none());
+        wait(cx, 100);
+        assert_eq!(open_preview(cx, &view), Some(0));
+        // Resting on the second citation starts its own 400 ms.
+        view.update(cx, |v, cx| {
+            v.cites.open = None;
+            cx.notify();
+        });
+        rest_on(cx, &view, area, 1);
+        wait(cx, 300);
+        rest_on(cx, &view, area, 0);
+        wait(cx, 300);
+        assert_eq!(open_preview(cx, &view), None);
+        wait(cx, 100);
+        assert_eq!(open_preview(cx, &view), Some(0));
     }
 }
