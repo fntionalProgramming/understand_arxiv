@@ -35,3 +35,14 @@ test("Esc that ends an IME composition is left alone", () => {
 test("an event with no target still works", () => {
     assert.equal(closesCard(key({ target: null })), true);
 });
+
+test("Safari's Esc that ends a composition (keyCode 229) is left alone", () => {
+    assert.equal(closesCard(key({ keyCode: 229 })), false);
+    assert.equal(closesCard(key({ keyCode: 27 })), true);
+});
+
+test("Esc with a modifier is not the app's Esc", () => {
+    for (const modifier of ["shiftKey", "ctrlKey", "altKey", "metaKey"]) {
+        assert.equal(closesCard(key({ [modifier]: true })), false, modifier);
+    }
+});
