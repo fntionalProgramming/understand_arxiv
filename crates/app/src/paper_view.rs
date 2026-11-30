@@ -16,7 +16,7 @@ use gpui::{
 use store::Paper;
 
 use crate::{
-    citations::{Citation, Citations, Cites, Hit, Marker, Spot},
+    citations::{Citation, Citations, Cites, Hit, Marker, Spot, link_node},
     contents::{self, Section},
     text_field::{FieldEvent, TextField},
     theme::Theme,
@@ -62,7 +62,12 @@ impl Rich {
         }
         for (bytes, spot) in found {
             match spot.cite {
-                Some(cite) => self.cites.push(Marker { bytes, cite }),
+                Some(cite) => self.cites.push(Marker {
+                    bytes,
+                    cite,
+                    first: spot.range.start >= at,
+                    name: spot.name.clone(),
+                }),
                 None => {
                     for (range, style) in &mut self.styles {
                         if range.start < bytes.end && bytes.start < range.end {
@@ -1858,7 +1863,7 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
             .iter()
             .map(|m| (m.bytes.clone(), m.cite))
             .collect();
-        let hit = paint.hit.clone();
+        let (hit, layout) = (paint.hit.clone(), layout.clone());
         wrapper = wrapper.on_mouse_move(move |event, _, _| {
             let found = layout
                 .index_for_position(event.position)
@@ -1872,7 +1877,16 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
             hit.set(found);
         });
     }
-    wrapper.child(styled).into_any_element()
+    wrapper
+        .relative()
+        .child(styled)
+        .children(
+            rich.cites
+                .iter()
+                .filter(|marker| marker.first)
+                .map(|marker| link_node(layout.clone(), marker)),
+        )
+        .into_any_element()
 }
 
 /// Merges extra styled ranges (marks) into a text's own styles. gpui wants sorted,

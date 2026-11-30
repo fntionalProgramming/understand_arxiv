@@ -5,8 +5,8 @@ use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, time::Duration};
 
 use document::{BlockKind, Document, LinkKind, resolve_links};
 use gpui::{
-    Anchor, AnyElement, Context, HoverListenerMode, MouseButton, Pixels, Point, SharedString, Task,
-    Window, anchored, deferred, div, prelude::*, px,
+    Anchor, AnyElement, AvailableSpace, Context, HoverListenerMode, MouseButton, Pixels, Point,
+    Role, SharedString, Task, TextLayout, Window, anchored, canvas, deferred, div, prelude::*, px,
 };
 
 use crate::{paper_view::PaperView, theme::Theme};
@@ -26,6 +26,8 @@ pub struct Spot {
     /// Index into [`Citations::list`]; `None` when the reference isn't in the paper, so the marker
     /// is drawn as plain text.
     pub cite: Option<usize>,
+    /// What a screen reader calls the marker; empty without a reference.
+    pub name: SharedString,
 }
 
 /// The citation markers of one paper.
@@ -61,6 +63,7 @@ pub fn resolve(doc: &Document) -> Citations {
             .push(Spot {
                 range: link.range.clone(),
                 cite: Some(out.list.len()),
+                name: aria_name(&label),
             });
         out.list.push(Citation {
             label: label.into(),
@@ -76,16 +79,67 @@ pub fn resolve(doc: &Document) -> Citations {
                 .push(Spot {
                     range: loose.range,
                     cite: None,
+                    name: SharedString::default(),
                 });
         }
     }
     out
 }
 
+/// "Reference 22" for the label `[22]`, which says nothing alone to someone who can't see the page.
+fn aria_name(label: &str) -> SharedString {
+    match label.trim().trim_matches(['[', ']']).trim() {
+        "" => "Reference".into(),
+        label => format!("Reference {label}").into(),
+    }
+}
+
 /// A citation marker in one laid-out text, as bytes of that text.
 pub struct Marker {
     pub bytes: Range<usize>,
     pub cite: usize,
+    /// The marker starts in this text (a marker over several words has one first word).
+    pub first: bool,
+    pub name: SharedString,
+}
+
+/// The marker as a link for assistive technology: a real node with the marker's own bounds, which
+/// are only known once the text is laid out, so a canvas after the text places it. It has no
+/// mouse handlers, so it changes neither layout nor selection. A marker split over lines is
+/// exposed by its first part only.
+pub fn link_node(layout: TextLayout, marker: &Marker) -> AnyElement {
+    let (bytes, cite, name) = (marker.bytes.clone(), marker.cite, marker.name.clone());
+    canvas(
+        move |_, window, cx| {
+            let start = layout.position_for_index(bytes.start)?;
+            let end = layout.position_for_index(bytes.end)?;
+            let line = layout.line_height();
+            let right = if (end.y - start.y).abs() < line / 2. {
+                end.x
+            } else {
+                layout.bounds().right()
+            };
+            let size = gpui::size((right - start.x).max(px(1.)), line);
+            let mut node = div()
+                .id(("citation", cite))
+                .debug_selector(|| format!("citation-link-{cite}"))
+                .role(Role::Link)
+                .aria_label(name)
+                .w(size.width)
+                .h(size.height)
+                .into_any_element();
+            node.prepaint_as_root(start, size.map(AvailableSpace::Definite), window, cx);
+            Some(node)
+        },
+        |_, node, window, cx| {
+            if let Some(mut node) = node {
+                node.paint(window, cx);
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+    .into_any_element()
 }
 
 /// The citation under the pointer, reported by the text it's over on each mouse move and taken
@@ -742,5 +796,59 @@ pub(crate) mod tests {
         cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
         let selected = view.read_with(cx, |v, _| v.selected_text()).unwrap();
         assert!(selected.starts_with("22 and 7 3"), "{selected}");
+    }
+
+    #[test]
+    fn a_marker_is_named_by_its_reference_without_brackets() {
+        assert_eq!(aria_name("[22]"), "Reference 22");
+        assert_eq!(aria_name("[Smith]"), "Reference Smith");
+        assert_eq!(aria_name(" [ 3 ] "), "Reference 3");
+        assert_eq!(aria_name(""), "Reference");
+        let items = prepare(&paper());
+        let Item::Paragraph(Body::Flow { pieces, .. }) = &items[2] else {
+            panic!("math makes a flow");
+        };
+        let words: Vec<_> = pieces
+            .iter()
+            .filter_map(|p| match p {
+                Piece::Word(rich) => rich.cites.first(),
+                _ => None,
+            })
+            .map(|m| (m.first, m.name.to_string()))
+            .collect();
+        // Only the first of a marker's words becomes the node.
+        let smith = |first| (first, "Reference Smith".to_string());
+        assert_eq!(words, [smith(true), smith(false), smith(false)]);
+    }
+
+    #[gpui::test]
+    fn the_link_node_has_the_markers_own_bounds_and_changes_no_layout(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let area = cx.debug_bounds("text-0-0").unwrap();
+        // One line of text, as without the node.
+        assert!((area.size.height - px(15. * 1.55)).abs() < px(0.5));
+        let start = line_start(cx, "text-0-0");
+        let from = rest_on(cx, &view, start, 0);
+        let mut to = from;
+        while view.read_with(cx, |v, _| v.cites.hover) == Some(0) {
+            to.x += px(2.);
+            cx.simulate_mouse_move(to, None, Modifiers::none());
+        }
+        let node = cx.debug_bounds("citation-link-0").expect("a node for it");
+        assert!((node.left() - from.x).abs() <= px(3.), "{node:?} {from:?}");
+        assert!((node.right() - to.x).abs() <= px(3.), "{node:?} {to:?}");
+        assert!(node.size.height <= area.size.height);
+        // No node for the marker without a reference.
+        assert!(cx.debug_bounds("citation-link-9").is_none());
+    }
+
+    #[gpui::test]
+    fn a_marker_split_over_lines_is_one_node_on_its_first_part(cx: &mut TestAppContext) {
+        let (_view, cx) = open(cx);
+        let area = cx.debug_bounds("text-3-0").unwrap();
+        let node = cx.debug_bounds("citation-link-5").expect("a node for it");
+        assert_eq!(node.top(), area.top());
+        assert!(node.size.height < area.size.height, "one line of several");
+        assert!(node.right() <= area.right());
     }
 }
