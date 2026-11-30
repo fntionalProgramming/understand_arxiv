@@ -256,7 +256,9 @@ struct Card {
 /// | Esc, no C | nothing changes, the key goes on | | | | |
 /// | scroll, jump, zoom, panel change | none | none | closed | stop | stop |
 /// | H, C or D drawn elsewhere or not drawn | none | none | closed | stop | stop |
-/// | wait ends for m | m | | opened (even with no room: nothing is drawn) | | stop |
+/// | wait ends for m, with room | m | | opened | | stop |
+/// | wait ends for m, no room | m | | none (so Esc isn't spent on an invisible card) | | stop |
+/// | C has no room any more | | | closed after the frame | | stop |
 /// | grace ends | | | closed | | |
 /// | another paper opens | everything is dropped with the view, timers included | | | | |
 ///
@@ -2249,6 +2251,31 @@ pub(crate) mod tests {
         r.moved(at(), Some(marker(1)), false);
         let drag = r.moved(at(), Some(marker(1)), true);
         assert_eq!((drag.wait, r.hover.is_none()), (Timer::Stop, true));
+    }
+
+    #[test]
+    fn moving_between_the_words_of_one_citation_changes_nothing() {
+        // The citation number is what counts for the hover, the wait and the dismissal: each
+        // word of a marker in a flow is its own text (its own `part`), but one marker.
+        let word = |part| {
+            let mut seen = marker(1);
+            seen.target.part = part;
+            seen
+        };
+        let mut r = Rules::default();
+        r.moved(at(), Some(word(0)), false);
+        assert_eq!(r.moved(at(), Some(word(5)), false), Act::default());
+        assert_eq!(
+            r.hover.map(|t| t.part),
+            Some(5),
+            "but it follows the word it is on"
+        );
+        r.close();
+        assert_eq!(
+            r.moved(at(), Some(word(9)), false),
+            Act::default(),
+            "still dismissed"
+        );
     }
 
     #[test]
