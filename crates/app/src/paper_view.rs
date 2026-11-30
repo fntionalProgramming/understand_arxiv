@@ -1197,8 +1197,9 @@ impl PaperView {
 
     fn drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let over = self.pointer.take();
-        self.cites
-            .moved(event.position, self.drag_button.is_some(), window, cx);
+        // A button held that went down elsewhere (a toolbar, a panel) is a drag too.
+        let dragging = self.drag_button.is_some() || event.pressed_button.is_some();
+        self.cites.moved(event.position, dragging, window, cx);
         // The button was let go somewhere this view didn't hear it: the drag is over.
         if self.drag_button.is_some() && event.pressed_button.is_none() {
             let button = self.drag_button.unwrap_or(MouseButton::Left);
@@ -1737,7 +1738,7 @@ impl Render for PaperView {
                             .when(self.shortcuts_open, |area| {
                                 area.child(shortcut_sheet(theme))
                             })
-                            .child(Cites::window_exit(cx))
+                            .child(Cites::window_events(cx))
                             .children(self.cites.preview(theme, window, cx))
                             .flex_1()
                             .min_h_0()

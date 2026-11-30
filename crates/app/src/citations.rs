@@ -12,8 +12,8 @@ use std::{
 use document::{BlockKind, Document, LinkKind, resolve_links, source_url};
 use gpui::{
     Anchor, AnyElement, AvailableSpace, Bounds, Context, DispatchPhase, HoverListenerMode,
-    MouseButton, MouseExitEvent, Pixels, Point, Role, SharedString, Subscription, Task, TextLayout,
-    Window, anchored, canvas, deferred, div, point, prelude::*, px,
+    MouseButton, MouseDownEvent, MouseExitEvent, Pixels, Point, Role, SharedString, Subscription,
+    Task, TextLayout, Window, anchored, canvas, deferred, div, point, prelude::*, px,
 };
 
 use crate::{paper_view::PaperView, theme::Theme};
@@ -244,8 +244,8 @@ struct Card {
 /// | move, no button, onto marker m | m | kept if m, else none | kept | start for m unless C or D is m | stop if C is m, else start if C |
 /// | move, no button, onto the same marker | follows its text | | | | |
 /// | move, no button, off a marker | none | none | kept | stop | start if C |
-/// | move with a button held (a drag) | none | kept | kept | stop | |
-/// | press (any button) anywhere outside the card, a card open or not | kept | H (also with no card open), else kept | closed if open | stop | stop |
+/// | move with a button held, pressed on the paper or anywhere else (a drag) | none | kept | kept | stop | |
+/// | press (any button) anywhere in the window outside the card, a card open or not | kept | H (also with no card open), else kept | closed if open | stop | stop |
 /// | release, including the second of a double-click | nothing changes until the next move | | | | |
 /// | the second press of a double-click | as the press row | | | | |
 /// | pointer into the card | | | kept | | stop |
@@ -266,8 +266,7 @@ struct Card {
 /// Markers are compared by citation number: every drawn part of one citation (each word of a
 /// flow) is that citation, so moving between its words changes nothing.
 ///
-/// Not handled yet: Esc closing a card in another window, a right press during the wait, a drag
-/// that starts outside the paper.
+/// Not handled yet: Esc closing a card in another window.
 #[derive(Default)]
 struct Rules {
     hover: Option<Target>,
@@ -598,16 +597,23 @@ impl Cites {
     }
 
     /// Hears the pointer leave the window from anywhere in it, hovered or not, and forgets
-    /// what was under it.
-    pub fn window_exit(cx: &mut Context<PaperView>) -> AnyElement {
+    /// what was under it. Also hears every press, with any button, before anything can stop it.
+    pub fn window_events(cx: &mut Context<PaperView>) -> AnyElement {
         let view = cx.weak_entity();
         canvas(
             |_, _, _| (),
             move |_, _, window, _| {
-                let view = view.clone();
+                let exits = view.clone();
                 window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
                     if phase == DispatchPhase::Bubble {
-                        view.update(cx, |view, cx| view.cites.reset(cx)).ok();
+                        exits.update(cx, |view, cx| view.cites.reset(cx)).ok();
+                    }
+                });
+                let view = view.clone();
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        view.update(cx, |view, cx| view.cites.press_anywhere(cx))
+                            .ok();
                     }
                 });
             },
@@ -669,6 +675,14 @@ impl Cites {
         let act = self.rules.close();
         self.apply_stopping(act, cx);
         was
+    }
+
+    /// A press with any button anywhere in the window, heard first: it ends the wait for a card
+    /// and closes one open, unless the press is on the card itself.
+    fn press_anywhere(&mut self, cx: &mut Context<PaperView>) {
+        if !self.rules.over_card {
+            self.close(cx);
+        }
     }
 
     /// Esc: closes the card if there is one, and says so. With none, nothing changes at all.
@@ -2455,5 +2469,32 @@ pub(crate) mod tests {
         assert_eq!(open_preview(cx, &view), None, "cleared after the frame");
         cx.simulate_keystrokes("escape");
         assert!(view.read_with(cx, |v, _| v.selected_text()).is_none());
+    }
+
+    #[gpui::test]
+    fn a_right_press_during_the_wait_cancels_it(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let start = line_start(cx, "text-0-0");
+        let on = rest_on(cx, &view, start, 0);
+        wait(cx, 300);
+        cx.simulate_mouse_down(on, MouseButton::Right, Modifiers::none());
+        wait(cx, 500);
+        assert_eq!(open_preview(cx, &view), None);
+    }
+
+    #[gpui::test]
+    fn a_drag_that_starts_outside_the_paper_hovers_and_opens_nothing(cx: &mut TestAppContext) {
+        let none = Modifiers::none();
+        let (view, cx) = open(cx);
+        let start = line_start(cx, "text-0-0");
+        let on = rest_on(cx, &view, start, 0);
+        let away = point(px(2.), on.y);
+        cx.simulate_mouse_move(away, None, none);
+        // The button went down somewhere else (a toolbar, a panel) and is still held.
+        cx.simulate_mouse_move(on, MouseButton::Left, none);
+        assert_eq!(view.read_with(cx, |v, _| v.cites.hovered()), None);
+        assert!(!view.read_with(cx, |v, _| v.cites.pointing()));
+        wait(cx, 1000);
+        assert_eq!(open_preview(cx, &view), None);
     }
 }
