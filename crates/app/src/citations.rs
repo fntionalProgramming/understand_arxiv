@@ -16,7 +16,12 @@ use gpui::{
     Subscription, Task, TextLayout, Window, anchored, canvas, deferred, div, point, prelude::*, px,
 };
 
-use crate::{clicks::{Clicks, Press}, paper_view::PaperView, system, theme::Theme};
+use crate::{
+    clicks::{Clicks, Press},
+    paper_view::PaperView,
+    system,
+    theme::Theme,
+};
 
 /// The reference a citation marker points to.
 pub struct Citation {
