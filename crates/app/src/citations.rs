@@ -245,12 +245,13 @@ struct Card {
 /// | move, no button, onto the same marker | follows its text | | | | |
 /// | move, no button, off a marker | none | none | kept | stop | start if C |
 /// | move with a button held (a drag) | none | kept | kept | stop | |
-/// | press (any button) anywhere outside the card | kept | H, else kept | closed | stop | stop |
-/// | release, double-click | as for a move | | | | |
+/// | press (any button) anywhere outside the card, a card open or not | kept | H (also with no card open), else kept | closed if open | stop | stop |
+/// | release, including the second of a double-click | nothing changes until the next move | | | | |
+/// | the second press of a double-click | as the press row | | | | |
 /// | pointer into the card | | | kept | | stop |
 /// | pointer out of the card | | | kept | | start if C |
-/// | pointer leaves the paper, no button | none | none | kept, unless over the card | stop | start if C and not over the card |
-/// | pointer leaves the paper in a drag | none | kept | kept, unless over the card | stop | start if C and not over the card |
+/// | pointer leaves the paper, no button | none | none | kept | stop | start if C and not over the card |
+/// | pointer leaves the paper in a drag | none | kept | kept | stop | start if C and not over the card |
 /// | pointer leaves the window | none | none | closed | stop | stop |
 /// | Esc, C open | as a press | | | | key stops |
 /// | Esc, no C | nothing changes, the key goes on | | | | |
