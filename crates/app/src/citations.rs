@@ -245,11 +245,12 @@ struct Card {
 /// | move, no button, onto the same marker | follows its text | | | | |
 /// | move, no button, off a marker | none | none | kept | stop | start if C |
 /// | move with a button held (a drag) | none | kept | kept | stop | |
-/// | press (any button) anywhere outside the card | kept | H (even none) | closed | stop | stop |
+/// | press (any button) anywhere outside the card | kept | H, else kept | closed | stop | stop |
 /// | release, double-click | as for a move | | | | |
 /// | pointer into the card | | | kept | | stop |
 /// | pointer out of the card | | | kept | | start if C |
-/// | pointer leaves the paper (button or not) | none | kept | kept, unless over the card | stop | start if C and not over the card |
+/// | pointer leaves the paper, no button | none | none | kept, unless over the card | stop | start if C and not over the card |
+/// | pointer leaves the paper in a drag | none | kept | kept, unless over the card | stop | start if C and not over the card |
 /// | pointer leaves the window | none | none | closed | stop | stop |
 /// | Esc | as a press | | | | key stops only if C was open |
 /// | scroll, jump, zoom, panel change | none | none | closed | stop | stop |
@@ -326,8 +327,12 @@ impl Rules {
 
     /// The pointer left the paper. Onto the card, which also unhovers the paper, it doesn't
     /// count: the card says so itself, in whichever order the two hear it.
-    fn left_paper(&mut self, _dragging: bool) -> Act {
+    fn left_paper(&mut self, dragging: bool) -> Act {
         let was = self.hover.take().is_some();
+        // Really leaving the marker, unless a drag from the press that dismissed it carried it.
+        if !dragging {
+            self.dismissed = None;
+        }
         Act {
             wait: Timer::Stop,
             grace: if self.card.is_some() && !self.over_card {
@@ -354,7 +359,9 @@ impl Rules {
     /// A press or Esc: closes the card, and the marker under the pointer must not open it again
     /// by itself.
     fn close(&mut self) -> Act {
-        self.dismissed = self.hover;
+        // A press while the hover is empty (the second press of a double-click, after a small
+        // drag) keeps what the first one dismissed.
+        self.dismissed = self.hover.or(self.dismissed);
         let was = self.dismiss().redraw;
         Act {
             wait: Timer::Stop,
@@ -367,6 +374,7 @@ impl Rules {
     fn reset(&mut self) -> Act {
         let was = self.hover.take().is_some();
         let mut act = self.close();
+        self.dismissed = None;
         act.redraw |= was;
         act
     }
@@ -2189,5 +2197,45 @@ pub(crate) mod tests {
         assert!(r.hover.is_none() && r.card.is_none() && r.dismissed.is_none());
         // Showing for a marker that is no longer hovered does nothing.
         assert_eq!(r.show(1), Act::default());
+    }
+
+    #[gpui::test]
+    fn a_double_click_on_the_citation_does_not_reopen_its_card(cx: &mut TestAppContext) {
+        let none = Modifiers::none();
+        let (view, cx) = open(cx);
+        let on = open_on(cx, &view);
+        let near = on + point(px(1.), px(0.));
+        // First click, with a small drag that clears the hover; then the second press.
+        cx.simulate_mouse_down(on, MouseButton::Left, none);
+        cx.simulate_mouse_move(near, MouseButton::Left, none);
+        cx.simulate_mouse_up(near, MouseButton::Left, none);
+        cx.simulate_mouse_down(near, MouseButton::Left, none);
+        cx.simulate_mouse_up(near, MouseButton::Left, none);
+        cx.simulate_mouse_move(on, None, none);
+        wait(cx, 2000);
+        assert_eq!(open_preview(cx, &view), None);
+    }
+
+    #[gpui::test]
+    fn leaving_the_paper_with_no_button_makes_the_dismissed_citation_new(cx: &mut TestAppContext) {
+        let none = Modifiers::none();
+        let (view, cx) = open(cx);
+        let on = open_on(cx, &view);
+        cx.simulate_mouse_down(on, MouseButton::Left, none);
+        cx.simulate_mouse_up(on, MouseButton::Left, none);
+        // Straight to the toolbar, which no paper move sees, for a while; then straight back.
+        let button = cx.debug_bounds("tool-highlight").unwrap().center();
+        cx.simulate_mouse_move(button, None, none);
+        wait(cx, 3000);
+        cx.simulate_mouse_move(on, None, none);
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), Some(0));
+        // Leaving in a drag doesn't count: the press was on the marker and the drag is the click's.
+        cx.simulate_mouse_down(on, MouseButton::Left, none);
+        cx.simulate_mouse_move(button, MouseButton::Left, none);
+        cx.simulate_mouse_up(button, MouseButton::Left, none);
+        cx.simulate_mouse_move(on, None, none);
+        wait(cx, 2000);
+        assert_eq!(open_preview(cx, &view), None);
     }
 }
