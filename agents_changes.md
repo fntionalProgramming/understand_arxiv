@@ -291,3 +291,9 @@ Agents and branches (all start from `try/math`):
 - Fixture counts were checked against the HTML by hand. Footnote marks are links here but have no anchor in the HTML (1706: 2, 2307: 10 extra). Figures the parser drops (SVG pictures, algorithms) take their caption links with them, so those targets stay unresolved (2006: 13, 2307: 22) and one anchor to Ax1.T4 is lost. 2307's HTML also has 30 contents-list anchors, 1 author-note anchor and 1 anchor in a dropped figure caption. All four fixtures reconcile exactly.
 - Files: `crates/document/src/links.rs`, `crates/document/src/lib.rs`, `crates/document/tests/links.rs`.
 - Verified: fmt, clippy (native and wasm32 for app), `cargo test`. Not verified: any use from `crates/app`.
+
+### links · fix round 1 (correction)
+
+- Earlier note said the `10.NNNN/` pattern alone is the DOI marker. Wrong: a DOI now needs `doi:` or `doi.org/` (any case, optional space after `doi:`), and every marker (also `arXiv:`, `abs/`) must start the text or follow a non-alphanumeric char.
+- New-style arXiv IDs need a month 01-12. A DOI needs text after its slash once trailing punctuation is gone, else the next match is tried. Trailing quotes now include `“ ‘ » « `` `.
+- Fixture source counts (22, 15, 74, 6) are unchanged.
