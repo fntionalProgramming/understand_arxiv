@@ -189,6 +189,11 @@ pub struct Cites {
     _escape: Option<Subscription>,
 }
 
+/// The card's line height, its padding and border in px, and the most lines of text it shows.
+const LINE: f32 = 20.;
+const CARD_PADDING: f32 = 26.;
+const MAX_LINES: f32 = 8.;
+
 /// How long the preview stays after the pointer leaves, so it can be reached across the gap.
 const GRACE: Duration = Duration::from_millis(300);
 
@@ -370,11 +375,32 @@ impl Cites {
     }
 
     /// The preview of the citation the pointer rested on, near where it rested.
-    pub fn preview(&self, theme: Theme, cx: &mut Context<PaperView>) -> Option<AnyElement> {
+    pub fn preview(
+        &self,
+        theme: Theme,
+        window: &Window,
+        cx: &mut Context<PaperView>,
+    ) -> Option<AnyElement> {
         let (cite, spot) = self.open?;
         let citation = self.list.get(cite)?;
-        let label = (!citation.label.is_empty())
-            .then(|| div().text_color(theme.muted).child(citation.label.clone()));
+        // The card must fit on the roomier side of the line, with 12 px for the gap to it and the
+        // margin to the window's edge, or none opens. Its text shows whole lines only.
+        let height = window.viewport_size().height;
+        let room = spot.top().max(height - spot.bottom()) - px(12.);
+        let label_height = if citation.label.is_empty() { 0. } else { LINE };
+        let lines = ((room.as_f32() - CARD_PADDING - label_height) / LINE)
+            .floor()
+            .min(MAX_LINES);
+        if lines < 1. {
+            return None;
+        }
+        let label = (!citation.label.is_empty()).then(|| {
+            div()
+                .debug_selector(|| "citation-label".into())
+                .truncate()
+                .text_color(theme.muted)
+                .child(citation.label.clone())
+        });
         let card = div()
             .id("citation-preview")
             .debug_selector(|| "citation-preview".into())
@@ -385,7 +411,10 @@ impl Cites {
             .border_color(theme.divider)
             .bg(theme.surface)
             .shadow_md()
-            .text_sm()
+            .text_size(px(14.))
+            .line_height(px(LINE))
+            .max_h(room)
+            .overflow_hidden()
             .text_color(theme.text)
             // Nothing under it reacts to the pointer, and a press on it isn't a press on the paper.
             .block_mouse_except_scroll()
@@ -400,7 +429,12 @@ impl Cites {
                 view.cites.close(cx);
             }))
             .children(label)
-            .child(div().line_clamp(8).child(citation.text.clone()));
+            .child(
+                div()
+                    .debug_selector(|| "citation-text".into())
+                    .line_clamp(lines as usize)
+                    .child(citation.text.clone()),
+            );
         // Below the line, or above it where there is no room, and inside the window.
         Some(
             deferred(
@@ -1437,5 +1471,103 @@ pub(crate) mod tests {
             // The citation is one run; the last word's own slack and the empty end are not it.
             assert_eq!(runs(&seen), [None, Some(2), None], "zoom +{zoom}");
         }
+    }
+
+    /// Rests on the citations nearest the top, the middle and the bottom of a window of height
+    /// `height` and checks each card: never over the pointer, never outside the window, and
+    /// absent when there is no room. Returns how many cards were shown.
+    fn cards_fit(cx: &mut TestAppContext, label: &str, height: f32) -> usize {
+        let mut blocks: Vec<Block> = (0..30)
+            .map(|i| {
+                para(
+                    &format!("b{i}"),
+                    vec![text("Text "), cite("bib.b1", "Smith et al"), text(" tail")],
+                )
+            })
+            .collect();
+        blocks.push(reference(
+            "bib.b1",
+            label,
+            &"A long reference text. ".repeat(20),
+        ));
+        let (view, cx) = open_doc(cx, blocks);
+        cx.simulate_resize(gpui::size(px(800.), px(height)));
+        cx.run_until_parked();
+        let visible: Vec<usize> = (0..30)
+            .filter(|k| {
+                let selector: &'static str = Box::leak(format!("text-{k}-0").into_boxed_str());
+                cx.debug_bounds(selector)
+                    .is_some_and(|b| b.top() >= px(40.) && b.bottom() <= px(height))
+            })
+            .collect();
+        let picks = match visible.as_slice() {
+            [] => vec![],
+            all => vec![all[0], all[all.len() / 2], all[all.len() - 1]],
+        };
+        let mut shown = 0;
+        for k in picks {
+            let selector: &'static str = Box::leak(format!("text-{k}-0").into_boxed_str());
+            cx.simulate_mouse_move(point(px(1.), px(1.)), None, Modifiers::none());
+            wait(cx, 400);
+            let start = line_start(cx, selector);
+            let on = rest_on(cx, &view, start, k);
+            wait(cx, 400);
+            let Some(card) = cx.debug_bounds("citation-preview") else {
+                continue;
+            };
+            shown += 1;
+            let window = Bounds::new(point(px(0.), px(0.)), gpui::size(px(800.), px(height)));
+            assert!(
+                !card.contains(&on),
+                "h={height} k={k}: {card:?} covers {on:?}"
+            );
+            assert!(
+                card.top() >= window.top() && card.bottom() <= window.bottom(),
+                "h={height} k={k}: {card:?} leaves the window"
+            );
+        }
+        shown
+    }
+
+    #[gpui::test]
+    fn a_card_never_covers_its_citation_or_leaves_the_window_at_any_height(
+        cx: &mut TestAppContext,
+    ) {
+        let long = "Touvron, Martin, Stone, Albert, Almahairi, Babaei, Bashlykov, Batra (2023)";
+        for label in ["[22]", long, &"Very long label ".repeat(60)] {
+            for height in [120., 250., 300., 400., 450., 500., 760., 1080.] {
+                cards_fit(cx, label, height);
+            }
+        }
+        // A window with room for a whole card shows one; one with room for nothing, none.
+        assert!(cards_fit(cx, "[22]", 760.) > 0);
+        assert_eq!(cards_fit(cx, "[22]", 120.), 0);
+    }
+
+    #[gpui::test]
+    fn a_long_label_is_one_line_and_only_whole_lines_of_text_show(cx: &mut TestAppContext) {
+        let label = "Very long label ".repeat(60);
+        let mut blocks = vec![para(
+            "a",
+            vec![text("Text "), cite("bib.b1", "Smith"), text(" tail")],
+        )];
+        blocks.push(reference(
+            "bib.b1",
+            &label,
+            &"A long reference text. ".repeat(40),
+        ));
+        let (view, cx) = open_doc(cx, blocks);
+        cx.simulate_resize(gpui::size(px(800.), px(300.)));
+        cx.run_until_parked();
+        let start = line_start(cx, "text-0-0");
+        rest_on(cx, &view, start, 0);
+        wait(cx, 400);
+        let card = cx.debug_bounds("citation-preview").expect("there is room");
+        let label = cx.debug_bounds("citation-label").unwrap();
+        assert!(label.size.height <= px(21.), "{label:?}");
+        let text = cx.debug_bounds("citation-text").unwrap();
+        // Whole 20 px lines only.
+        assert_eq!(text.size.height.as_f32() % 20., 0., "{text:?}");
+        assert!(card.size.height <= px(300.) - px(12.), "{card:?}");
     }
 }

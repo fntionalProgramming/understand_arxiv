@@ -1725,7 +1725,7 @@ impl Render for PaperView {
                                 area.child(shortcut_sheet(theme))
                             })
                             .child(Cites::window_exit(cx))
-                            .children(self.cites.preview(theme, cx))
+                            .children(self.cites.preview(theme, window, cx))
                             .flex_1()
                             .min_h_0()
                             .w_full()
