@@ -1,7 +1,13 @@
 //! Citation markers as links: which text is a citation and what it points to.
 //! [`resolve`] runs off the UI thread when the paper opens; drawing only reads its result.
 
-use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ops::Range,
+    rc::Rc,
+    time::Duration,
+};
 
 use document::{BlockKind, Document, LinkKind, resolve_links, source_url};
 use gpui::{
@@ -105,6 +111,8 @@ pub struct Marker {
     pub cite: usize,
     /// The marker starts in this text (a marker over several words has one first word).
     pub first: bool,
+    /// The char offset its text starts at: with the citation it names this drawn marker.
+    pub part: usize,
     /// The marker goes on in the next word, so this word's whole box is part of it.
     pub open_end: bool,
     pub name: SharedString,
@@ -160,16 +168,52 @@ pub fn link_node(layout: TextLayout, marker: &Marker) -> AnyElement {
     .into_any_element()
 }
 
-/// The citation under the pointer and the line box of its text there, reported by the text it's
-/// over on each mouse move and taken by the paper's handler for that same event (so it's empty
-/// over margins).
-pub type Hit = Rc<Cell<Option<(usize, Bounds<Pixels>)>>>;
+/// One drawn marker: which citation, and which text of it (the char offset the text starts at, as
+/// a marker over several words is drawn in several texts), with where that text was drawn.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Target {
+    pub cite: usize,
+    pub part: usize,
+    pub text: Bounds<Pixels>,
+}
+
+/// The marker under the pointer and the line box there, reported by the text it's over on each
+/// mouse move and taken by the paper's handler for that same event (so it's empty over margins).
+#[derive(Clone, Copy)]
+pub struct Seen {
+    pub target: Target,
+    pub line: Bounds<Pixels>,
+}
+
+pub type Hit = Rc<Cell<Option<Seen>>>;
+
+/// Where each marker was drawn in the frame being drawn: `(citation, part)` to its text's bounds.
+pub type Frame = Rc<RefCell<HashMap<(usize, usize), Bounds<Pixels>>>>;
+
+/// Records, as its text is laid out, where the markers in it are drawn.
+pub fn track(layout: TextLayout, keys: Vec<(usize, usize)>, frame: Frame) -> AnyElement {
+    canvas(
+        move |_, _, _| {
+            let text = layout.bounds();
+            frame
+                .borrow_mut()
+                .extend(keys.iter().map(|key| (*key, text)));
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .into_any_element()
+}
 
 /// What the paper knows about citations while it's open.
 #[derive(Default)]
 pub struct Cites {
     list: Vec<Citation>,
     pub hit: Hit,
+    pub frame: Frame,
+    /// The marker under the pointer, as drawn when it got there, and the marker of the open card.
+    hover_at: Option<Target>,
+    open_at: Option<Target>,
     /// The resolved citation under the pointer.
     hover: Option<usize>,
     pointer: Point<Pixels>,
@@ -239,6 +283,31 @@ impl Cites {
         }
     }
 
+    /// Last in the paper's tree, so it paints after the texts: if a marker the pointer or the card
+    /// depends on wasn't drawn where it was, or at all, forget the hover and close the card. The
+    /// change is made after the frame, and only when there is something to forget, so a frame
+    /// never asks for another.
+    pub fn watch(&self, cx: &mut Context<PaperView>) -> AnyElement {
+        let watched: Vec<Target> = self.hover_at.into_iter().chain(self.open_at).collect();
+        let (frame, view) = (self.frame.clone(), cx.weak_entity());
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, cx| {
+                let drawn = std::mem::take(&mut *frame.borrow_mut());
+                let moved = watched
+                    .iter()
+                    .any(|t| drawn.get(&(t.cite, t.part)) != Some(&t.text));
+                if moved {
+                    window.defer(cx, move |_, cx| {
+                        view.update(cx, |view, cx| view.cites.reset(cx)).ok();
+                    });
+                }
+            },
+        )
+        .absolute()
+        .into_any_element()
+    }
+
     /// Hears the pointer leave the window from anywhere in it, hovered or not, and forgets
     /// what was under it.
     pub fn window_exit(cx: &mut Context<PaperView>) -> AnyElement {
@@ -273,13 +342,14 @@ impl Cites {
         cx: &mut Context<PaperView>,
     ) {
         self.pointer = pointer;
-        let hit = self.hit.take();
-        if let Some((_, line)) = hit {
-            self.line = line;
+        let seen = self.hit.take();
+        if let Some(seen) = seen {
+            self.line = seen.line;
         }
-        let hit = hit.map(|(cite, _)| cite);
+        let hit = seen.map(|seen| seen.target.cite);
         if dragging {
             self.wait = None;
+            self.hover_at = None;
             if self.hover.take().is_some() {
                 cx.notify();
             }
@@ -289,6 +359,8 @@ impl Cites {
         if hover != self.dismissed {
             self.dismissed = None;
         }
+        // The marker is followed by the text it's drawn in, which can change under the pointer.
+        self.hover_at = seen.map(|seen| seen.target).filter(|_| hover.is_some());
         if hover == self.hover {
             return;
         }
@@ -322,6 +394,7 @@ impl Cites {
             gpui::size(px(16.), line.size.height),
         );
         self.open = Some((cite, spot));
+        self.open_at = self.hover_at;
         cx.notify();
     }
 
@@ -338,6 +411,7 @@ impl Cites {
     fn dismiss(&mut self, cx: &mut Context<PaperView>) -> bool {
         self.grace = None;
         self.over_preview = false;
+        self.open_at = None;
         let was_open = self.open.take().is_some();
         if was_open {
             cx.notify();
@@ -357,6 +431,7 @@ impl Cites {
     /// [`Self::close`], and forget the hover as well: the text under the pointer has changed or
     /// the pointer is gone. The next real move works out the hover again.
     pub fn reset(&mut self, cx: &mut Context<PaperView>) {
+        self.hover_at = None;
         if self.hover.take().is_some() {
             cx.notify();
         }
@@ -1631,5 +1706,173 @@ pub(crate) mod tests {
         rest_on(cx, &view, start, 0);
         wait(cx, 400);
         assert_eq!(open_preview(cx, &view), Some(0));
+    }
+
+    /// A paper of `blocks` whose display formulas can be sent to the view by hand.
+    fn open_with_formulas(
+        cx: &mut TestAppContext,
+        blocks: Vec<Block>,
+    ) -> (
+        Entity<PaperView>,
+        Vec<crate::paper_view::FormulaRef>,
+        &mut VisualTestContext,
+    ) {
+        let mut paper = paper();
+        paper.doc = Document { blocks };
+        let cites = resolve(&paper.doc);
+        let items = Arc::new(crate::paper_view::prepare_with(&paper, &cites));
+        let wanted = crate::paper_view::formulas(&items);
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            PaperView::new(items, Images::new(), cx)
+                .with_texts(block_texts(&paper))
+                .with_links(cites.list)
+        });
+        cx.run_until_parked();
+        (view, wanted, cx)
+    }
+
+    /// A tall picture for a display formula, which makes the text after it move down.
+    fn arrive(
+        cx: &mut VisualTestContext,
+        view: &Entity<PaperView>,
+        wanted: &[crate::paper_view::FormulaRef],
+    ) {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="120"></svg>"#;
+        let formula = wanted.iter().find(|f| f.display).unwrap();
+        let picture = crate::paper_view::Formula {
+            image: Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Svg,
+                svg.to_vec(),
+            )),
+            width: 60.,
+            height: 120.,
+            baseline: 60.,
+            size: formula.size,
+        };
+        view.update(cx, |v, cx| v.formula_ready(formula.key(), picture, cx));
+        cx.run_until_parked();
+    }
+
+    fn equation() -> Block {
+        Block {
+            id: "e".into(),
+            kind: BlockKind::DisplayMath {
+                latex: "E".into(),
+                number: None,
+            },
+        }
+    }
+
+    fn cited(id: &str) -> Block {
+        para(
+            id,
+            vec![text("See "), cite("bib.b1", "Smith et al"), text(" tail")],
+        )
+    }
+
+    #[gpui::test]
+    fn text_that_moves_under_the_pointer_cancels_the_wait_and_closes_the_card(
+        cx: &mut TestAppContext,
+    ) {
+        let blocks = || vec![equation(), cited("a"), reference("bib.b1", "[22]", "body")];
+        // During the wait.
+        let (view, wanted, cx) = open_with_formulas(cx, blocks());
+        let start = line_start(cx, "text-1-0");
+        rest_on(cx, &view, start, 0);
+        arrive(cx, &view, &wanted);
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), None, "during the wait");
+        assert!(
+            !view.read_with(cx, |v, _| v.cites.pointing()),
+            "the hand is gone"
+        );
+        // With the card open.
+        let (view, wanted, cx) = open_with_formulas(cx, blocks());
+        let start = line_start(cx, "text-1-0");
+        rest_on(cx, &view, start, 0);
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), Some(0));
+        arrive(cx, &view, &wanted);
+        assert_eq!(open_preview(cx, &view), None, "with the card open");
+    }
+
+    #[gpui::test]
+    fn text_that_does_not_move_keeps_the_wait_and_the_card(cx: &mut TestAppContext) {
+        // A formula below the citation, or after another copy of it, moves nothing under the
+        // pointer.
+        let blocks = vec![
+            cited("a"),
+            equation(),
+            cited("b"),
+            reference("bib.b1", "[22]", "body"),
+        ];
+        let (view, wanted, cx) = open_with_formulas(cx, blocks);
+        let start = line_start(cx, "text-0-0");
+        rest_on(cx, &view, start, 0);
+        arrive(cx, &view, &wanted);
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), Some(0), "the wait went on");
+        // An unrelated redraw doesn't close the card either.
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(open_preview(cx, &view), Some(0));
+    }
+
+    #[gpui::test]
+    fn a_resize_that_moves_the_text_cancels_the_wait_and_closes_the_card(cx: &mut TestAppContext) {
+        for with_card in [false, true] {
+            let blocks = vec![
+                para(
+                    "a",
+                    vec![
+                        text(&"word ".repeat(30)),
+                        cite("bib.b1", "Smith"),
+                        text(" tail"),
+                    ],
+                ),
+                reference("bib.b1", "[22]", "body"),
+            ];
+            let (view, cx) = open_doc(cx, blocks);
+            cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+            cx.run_until_parked();
+            first_hit(cx, &view, "text-0-0", 0);
+            if with_card {
+                wait(cx, 400);
+                assert_eq!(open_preview(cx, &view), Some(0));
+            }
+            // The column is centred, so a wider window moves the text sideways.
+            cx.simulate_resize(gpui::size(px(1300.), px(700.)));
+            cx.run_until_parked();
+            wait(cx, 400);
+            assert_eq!(open_preview(cx, &view), None, "card {with_card}");
+            assert!(
+                !view.read_with(cx, |v, _| v.cites.pointing()),
+                "card {with_card}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn a_marker_hovered_on_its_second_line_is_watched_too(cx: &mut TestAppContext) {
+        let marker =
+            "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
+        let blocks = vec![
+            equation(),
+            para("a", vec![text(&"word ".repeat(12)), cite("bib.b1", marker)]),
+            reference("bib.b1", "[22]", "body"),
+        ];
+        let (view, wanted, cx) = open_with_formulas(cx, blocks);
+        let area = cx.debug_bounds("text-1-0").unwrap();
+        // A point on the marker's last line, which is not its first.
+        let mut at = point(area.left() + px(1.), area.bottom() - px(8.));
+        while view.read_with(cx, |v, _| v.cites.hover) != Some(0) {
+            at.x += px(2.);
+            cx.simulate_mouse_move(at, None, Modifiers::none());
+            assert!(at.x < area.right());
+        }
+        assert!(at.y > area.top() + px(23.), "on a later line");
+        arrive(cx, &view, &wanted);
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), None);
     }
 }

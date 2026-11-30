@@ -16,7 +16,9 @@ use gpui::{
 use store::Paper;
 
 use crate::{
-    citations::{Citation, Citations, Cites, Hit, Marker, Spot, link_node},
+    citations::{
+        Citation, Citations, Cites, Frame, Hit, Marker, Seen, Spot, Target, link_node, track,
+    },
     contents::{self, Section},
     text_field::{FieldEvent, TextField},
     theme::Theme,
@@ -66,6 +68,7 @@ impl Rich {
                     bytes,
                     cite,
                     first: spot.range.start >= at,
+                    part: at,
                     open_end: spot.range.end > at + len,
                     name: spot.name.clone(),
                 }),
@@ -1478,6 +1481,7 @@ impl PaperView {
         spans: &[(Position, Position, HighlightStyle)],
         pointer: &Pointer,
         hit: &Hit,
+        frame: &Frame,
     ) -> Paint {
         let block = ix.checked_sub(1).filter(|b| *b < texts.len());
         let mut marks = Vec::new();
@@ -1494,6 +1498,7 @@ impl PaperView {
             marks,
             pointer: pointer.clone(),
             hit: hit.clone(),
+            frame: frame.clone(),
         }
     }
 
@@ -1599,15 +1604,16 @@ impl Render for PaperView {
                 .filter_map(|a| self.position(&a.from).map(|p| p.0))
                 .collect(),
         );
-        let (texts, pointer, hit) = (
+        let (texts, pointer, hit, frame) = (
             self.texts.clone(),
             self.pointer.clone(),
             self.cites.hit.clone(),
+            self.cites.frame.clone(),
         );
         let paper = list(self.list.clone(), move |ix, window, cx| {
             let theme = Theme::for_window(window);
             let metrics = Metrics::for_window(window, zoom);
-            let paint = Self::paint_for(ix, &texts, &spans, &pointer, &hit);
+            let paint = Self::paint_for(ix, &texts, &spans, &pointer, &hit, &frame);
             div()
                 .w_full()
                 .flex()
@@ -1729,7 +1735,8 @@ impl Render for PaperView {
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .child(paper),
+                            .child(paper)
+                            .child(self.cites.watch(cx)),
                     ),
             )
             .when(self.notes_open, |row| {
@@ -1803,6 +1810,7 @@ pub struct Paint {
     marks: Vec<(Range<usize>, HighlightStyle)>,
     pointer: Pointer,
     hit: Hit,
+    frame: Frame,
 }
 
 /// A text, with the block's marks drawn over it. Selectable text reports the char under the
@@ -1864,19 +1872,19 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
         let markers: Vec<_> = rich
             .cites
             .iter()
-            .map(|m| (m.bytes.clone(), m.cite, m.open_end))
+            .map(|m| (m.bytes.clone(), m.cite, m.open_end, m.part))
             .collect();
         let (hit, layout) = (paint.hit.clone(), layout.clone());
         wrapper = wrapper.on_mouse_move(move |event, _, _| {
             // Words are boxes rounded up to whole pixels, so inside a marker the space after a
             // word's glyphs still counts, as long as the marker goes on in the next word.
             let inside = layout.bounds().contains(&event.position);
-            let found = markers.iter().find_map(|(bytes, cite, open_end)| {
+            let found = markers.iter().find_map(|(bytes, cite, open_end, part)| {
                 let over = match layout.index_for_position(event.position) {
                     Ok(ix) => bytes.contains(&ix),
                     Err(ix) => *open_end && inside && ix >= bytes.start,
                 };
-                over.then_some(*cite)
+                over.then_some((*cite, *part))
             });
             // The line box under the pointer, for the preview to hang from.
             let (area, height) = (layout.bounds(), layout.line_height());
@@ -1885,12 +1893,23 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
                 gpui::point(area.left(), area.top() + height * row),
                 gpui::size(area.size.width, height),
             );
-            hit.set(found.map(|cite| (cite, line)));
+            hit.set(found.map(|(cite, part)| Seen {
+                target: Target {
+                    cite,
+                    part,
+                    text: area,
+                },
+                line,
+            }));
         });
     }
+    let keys = rich.cites.iter().map(|m| (m.cite, m.part)).collect();
     wrapper
         .relative()
         .child(styled)
+        .when(!rich.cites.is_empty(), |w| {
+            w.child(track(layout.clone(), keys, paint.frame.clone()))
+        })
         .children(
             rich.cites
                 .iter()
