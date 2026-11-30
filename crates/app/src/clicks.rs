@@ -283,7 +283,9 @@ pub(crate) mod flow {
     };
 
     use crate::{
-        citations::tests::{line_start, open_paper, open_preview, paper, rest_on, wait},
+        citations::tests::{
+            first_hit, line_start, open, open_paper, open_preview, paper, rest_on, wait,
+        },
         paper_view::PaperView,
         system::tests::{INTERVAL, OPENED},
     };
@@ -577,5 +579,151 @@ pub(crate) mod flow {
             release(cx, end, MouseButton::Left, 1);
         });
         assert_eq!(n, 0);
+    }
+
+    #[gpui::test]
+    fn a_press_on_one_citation_and_a_release_on_another_opens_nothing(cx: &mut TestAppContext) {
+        let (view, cx, on) = first_citation(cx);
+        let other = rest_on(cx, &view, on + point(px(30.), px(0.)), 1);
+        cx.simulate_mouse_move(on, None, Modifiers::none());
+        press(cx, on, MouseButton::Left, 1);
+        cx.simulate_mouse_move(other, MouseButton::Left, Modifiers::none());
+        release(cx, other, MouseButton::Left, 1);
+        assert!(opens(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_release_off_a_citation_in_a_table_cell_opens_nothing(cx: &mut TestAppContext) {
+        let (view, cx) = open_paper(cx, linked(), |_| {});
+        let at = first_hit(cx, &view, "cited-4", 4);
+        let off = point(px(2.), at.y);
+        press(cx, at, MouseButton::Left, 1);
+        release(cx, off, MouseButton::Left, 1);
+        assert!(opens(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_pixel_of_movement_is_a_click_unless_it_selects_text(cx: &mut TestAppContext) {
+        let (view, cx, on) = first_citation(cx);
+        let mut last = on;
+        while view.read_with(cx, |v, _| v.cites.hovered()) == Some(0) {
+            last.x += px(1.);
+            cx.simulate_mouse_move(last, None, Modifiers::none());
+        }
+        // The middle of the marker, where the two characters meet.
+        let mid = point((on.x + last.x) / 2., on.y);
+        let (mut clicks, mut drags) = (0, 0);
+        for dx in -4..=4 {
+            let to = mid + point(px(dx as f32), px(0.));
+            press(cx, mid, MouseButton::Left, 1);
+            cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+            let selected = view.read_with(cx, |v, _| v.selected_text().is_some());
+            release(cx, to, MouseButton::Left, 1);
+            let n = opens(cx).len();
+            assert_eq!(
+                n,
+                usize::from(!selected),
+                "moved {dx} px, selected {selected}"
+            );
+            if selected {
+                drags += 1;
+            } else {
+                clicks += 1;
+            }
+        }
+        assert!(
+            clicks > 0 && drags > 0,
+            "the sweep saw both ({clicks}, {drags})"
+        );
+    }
+
+    #[gpui::test]
+    fn citations_in_a_table_cell_a_caption_and_a_math_flow_open(cx: &mut TestAppContext) {
+        let (view, cx) = open_paper(cx, linked(), |_| {});
+        let cell = first_hit(cx, &view, "cited-4", 4);
+        click(cx, cell);
+        assert_eq!(opens(cx), [B2], "table cell");
+        let flow = rest_in(cx, &view, "text-1-0", 2);
+        click(cx, flow);
+        assert_eq!(opens(cx), [B2], "flow with math");
+        let caption = rest_in(cx, &view, "text-2-0", 3);
+        click(cx, caption);
+        assert_eq!(opens(cx), [B1], "caption");
+    }
+
+    #[gpui::test]
+    fn a_reference_without_a_source_opens_nothing(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let on = rest_in(cx, &view, "text-0-0", 0);
+        click(cx, on);
+        assert!(opens(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn only_web_links_open_whatever_the_paper_says(cx: &mut TestAppContext) {
+        for bad in [
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "file:///etc/passwd",
+            "",
+        ] {
+            let (view, cx) = open_paper(cx, linked(), |list| list[0].source = Some(bad.into()));
+            let on = rest_in(cx, &view, "text-0-0", 0);
+            click(cx, on);
+            assert!(opens(cx).is_empty(), "{bad:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_marked_citation_selects_the_mark_and_opens(cx: &mut TestAppContext) {
+        let (view, cx, on) = first_citation(cx);
+        let mut last = on;
+        while view.read_with(cx, |v, _| v.cites.hovered()) == Some(0) {
+            last.x += px(1.);
+            cx.simulate_mouse_move(last, None, Modifiers::none());
+        }
+        // A middle-button drag over the marker highlights it.
+        press(cx, on, MouseButton::Middle, 1);
+        cx.simulate_mouse_move(last, MouseButton::Middle, Modifiers::none());
+        release(cx, last, MouseButton::Middle, 1);
+        assert_eq!(view.read_with(cx, |v, _| v.marks()), 1);
+        assert!(opens(cx).is_empty(), "a drag");
+        let mid = point((on.x + last.x) / 2., on.y);
+        cx.simulate_mouse_move(mid, None, Modifiers::none());
+        click(cx, mid);
+        assert!(view.read_with(cx, |v, _| v.selected_mark().is_some()));
+        assert_eq!(opens(cx), [B1]);
+    }
+
+    #[gpui::test]
+    fn a_tool_that_is_on_marks_dragged_text_only(cx: &mut TestAppContext) {
+        let (view, cx, on) = first_citation(cx);
+        cx.update(|_, cx| crate::paper_view::bind_keys(cx));
+        cx.simulate_keystrokes("alt-1");
+        click(cx, on);
+        assert_eq!(opens(cx), [B1], "a click still opens");
+        assert_eq!(view.read_with(cx, |v, _| v.marks()), 0, "and marks nothing");
+    }
+
+    #[gpui::test]
+    fn a_double_click_on_a_citation_without_a_reference_selects_its_word(cx: &mut TestAppContext) {
+        let (view, cx) = open_paper(cx, linked(), |_| {});
+        let area = cx.debug_bounds("text-0-0").unwrap();
+        let y = area.top() + px(6.);
+        let mut found = false;
+        // The seven has no reference, so it is no hit: scan for it between the two citations.
+        let mut x = area.left() + px(60.);
+        while x < area.left() + px(160.) && !found {
+            let at = point(x, y);
+            cx.simulate_mouse_move(at, None, Modifiers::none());
+            if view.read_with(cx, |v, _| v.cites.hovered()).is_none() {
+                press(cx, at, MouseButton::Left, 2);
+                release(cx, at, MouseButton::Left, 2);
+                found = view.read_with(cx, |v, _| v.selected_text()).as_deref() == Some("7");
+            }
+            x += px(2.);
+        }
+        assert!(found, "double-click selects the word");
+        assert!(opens(cx).is_empty());
     }
 }

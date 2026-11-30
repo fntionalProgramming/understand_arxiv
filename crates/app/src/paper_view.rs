@@ -1534,6 +1534,16 @@ impl PaperView {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn marks(&self) -> usize {
+        self.annotations.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selected_mark(&self) -> Option<u64> {
+        self.selected
+    }
+
     /// The list item at the top of the view.
     pub fn top_item(&self) -> usize {
         self.list.logical_scroll_top().item_ix
