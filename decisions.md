@@ -27,10 +27,11 @@ cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
 | `try/annotate` (on `try/tables`) | Select, copy, highlight, underline, notes panel, ⌘/ sheet (A1–A6) | gpui window tests for every gesture and key, including real mouse events over laid-out text; offscreen dark-mode screenshots. **Not tried by hand yet** |
 | `try/round3` | All of the above, merged | All checks pass. Offscreen Metal screenshots (dark and light) of the Transformer and DDPM. **Not opened in a browser; clicks and keys checked only in tests** |
 
-## 2026-11-30: citation links and preview (`try/phase-1`, hover only)
+## 2026-11-30: citation links, preview and clicks (`try/phase-1`)
 
-Phase 1, task 2. Citation markers that lead to a reference in the paper are links on screen. The
-click, the jump and opening a reference's link come in later tasks.
+Phase 1, tasks 2 and 3. Citation markers that lead to a reference in the paper are links on
+screen: a hand, a text preview, a click that opens the reference's link and a double-click that
+jumps to it. Keyboard use and animated jumps come in later tasks.
 
 ### L1. A hit counts only over the glyphs, and each event reports its own hit
 - **Chose:** each text with citations hit-tests its own layout on every mouse move, press and
@@ -64,6 +65,8 @@ click, the jump and opening a reference's link come in later tasks.
 ### L4. The preview isn't a dialog and has no catalog key
 - **Chose:** no catalog key was invented: `dialog.*` is for modals and side panels, `chart.tooltip`
   for charts. A hover preview needs a key in the suite's catalog before it is named there.
+- **Alternatives:** use `dialog.*` (modal, takes focus) or `chart.tooltip` (wrong context).
+- **Undo:** once the catalog has a key, name the preview with it; nothing in code depends on this.
 
 ### L5. Accessibility: one real link node per marker, named by its reference
 - **Chose:** after each text with a citation, an absolute canvas places a `Role::Link` node (no
@@ -86,7 +89,7 @@ click, the jump and opening a reference's link come in later tasks.
   paper opening (or going back to the start screen) cancels it. The second press of a
   double-click on a citation goes to its reference with `go_to(target + 1)` (`target` is the
   resolved link's block, never a label lookup) and selects no word; the third press is a normal
-  triple-click. A drag is "any text got selected", as text selection already decides; middle
+  triple-click. A drag is "any text got selected", as text selection already decides, or, in table cells (which can't be selected), a move of more than 4 px with the button held; a right press only ends a preview and a pending open; middle
   presses never open or jump. On an unresolved citation clicks select as before.
 - **Alternatives:** open at once (a double-click would open then jump); a click that opens while the
   pointer still moves (selection already says what a drag is).

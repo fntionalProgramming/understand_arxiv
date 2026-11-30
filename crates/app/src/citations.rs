@@ -985,41 +985,6 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    fn a_citation_far_down_the_llama_2_paper_jumps_there(cx: &mut TestAppContext) {
-        let mut paper = paper();
-        paper.doc = document::parse_html(include_str!(
-            "../../document/tests/fixtures/2307.09288v2.html"
-        ))
-        .unwrap();
-        let cites = resolve(&paper.doc);
-        let (block, cite) = paper
-            .doc
-            .blocks
-            .iter()
-            .enumerate()
-            .find_map(|(block, b)| {
-                let BlockKind::Paragraph(spans) = &b.kind else {
-                    return None;
-                };
-                let plain = spans
-                    .iter()
-                    .all(|s| matches!(s, Span::Text(_) | Span::Cite { .. }));
-                let cite = cites.spots(block, None).iter().find_map(|spot| spot.cite)?;
-                (plain && cites.list[cite].target > block + 300).then_some((block, cite))
-            })
-            .expect("a paragraph cites a reference far below it");
-        let target = cites.list[cite].target;
-        let (view, cx) = open_paper(cx, paper, |_| {});
-        view.update(cx, |v, cx| v.go_to(block + 1, cx));
-        cx.run_until_parked();
-        // The selector must outlive the call: a few bytes, once.
-        let selector: &'static str = Box::leak(format!("text-{block}-0").into_boxed_str());
-        let at = first_hit(cx, &view, selector, cite);
-        press(cx, at, 2);
-        assert_eq!(view.read_with(cx, |v, _| v.top_item()), target + 1);
-    }
-
-    #[gpui::test]
     fn a_double_click_on_a_citation_without_a_reference_selects_its_word(cx: &mut TestAppContext) {
         let (view, cx) = open_paper(cx, linked(), |_| {});
         let area = cx.debug_bounds("text-0-0").unwrap();

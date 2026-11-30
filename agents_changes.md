@@ -340,3 +340,4 @@ Agents and branches (all start from `try/math`):
 - Crates: none added; `objc2-app-kit` (already in the tree, same version) is now a direct dependency of `app` on non-wasm, and `web-sys` gets the `Window` feature.
 - Files: `crates/app/src/citations.rs`, `system.rs`, `paper_view.rs`, `reader.rs`, `web_shell.rs`, `main.rs`, `crates/app/index.html`, `crates/app/web/shell.js`, `decisions.md`.
 - Not verified: Chrome or Safari (the tab may be blocked as a popup), VoiceOver, anything on screen.
+- Fix round 1: a drag in a table-cell citation (more than 4 px) no longer opens its source, a right press ends the preview and a pending open, and the Llama 2 and timer-lifetime tests were removed; decisions.md L4 and L7 updated.

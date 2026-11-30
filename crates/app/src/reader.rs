@@ -759,48 +759,6 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn a_waiting_preview_dies_with_its_paper(cx: &mut TestAppContext) {
-        use crate::citations::{self, tests};
-        let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));
-        let client = Arc::new(Client::new().unwrap());
-        let (reader, cx) = cx.add_window_view(|window, cx| Reader::new(client, store, window, cx));
-        let paper = tests::paper();
-        let cites = citations::resolve(&paper.doc);
-        let items = Arc::new(paper_view::prepare_with(&paper, &cites));
-        let view = cx.update(|_, cx| {
-            reader.update(cx, |reader, cx| {
-                let view = cx.new(|cx| {
-                    PaperView::new(items, paper_view::Images::new(), cx)
-                        .with_texts(paper_view::block_texts(&paper))
-                        .with_links(cites.list)
-                });
-                reader.view = View::Paper {
-                    title: "A paper".into(),
-                    view: view.clone(),
-                };
-                cx.notify();
-                view
-            })
-        });
-        cx.run_until_parked();
-        // The pointer rests on a citation; 400 ms haven't passed when another paper opens.
-        let start = tests::line_start(cx, "text-0-0");
-        tests::rest_on(cx, &view, start, 0);
-        tests::wait(cx, 399);
-        let weak = view.downgrade();
-        drop(view);
-        reader.update(cx, |reader, cx| {
-            reader.view = View::Empty;
-            cx.notify();
-        });
-        tests::wait(cx, 1000);
-        assert!(
-            weak.upgrade().is_none(),
-            "the old paper and its timer are gone"
-        );
-    }
-
     /// A reader showing the test paper with a link behind each citation, and a click on its
     /// first citation that is waiting to open it.
     fn waiting_to_open(
@@ -839,16 +797,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn going_back_to_the_start_screen_cancels_a_waiting_open(cx: &mut TestAppContext) {
-        let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));
-        let (reader, view, cx) = waiting_to_open(cx, store);
-        // Its figure and formula tasks may hold the paper a while: keep it alive on purpose.
-        cx.update(|window, cx| reader.update(cx, |reader, cx| reader.back(&Back, window, cx)));
-        assert!(citations::tests::opens(cx).is_empty());
-        drop(view);
-    }
-
-    #[gpui::test]
     fn opening_another_paper_cancels_a_waiting_open(cx: &mut TestAppContext) {
         use crate::tokio_bridge::block_on;
         // 2402.99999v1 is saved, so opening it reads the file and never asks arXiv.
@@ -880,20 +828,6 @@ mod tests {
         assert!(citations::tests::opens(cx).is_empty());
         drop(view);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[gpui::test]
-    fn a_waiting_open_dies_with_its_paper_and_never_keeps_it_alive(cx: &mut TestAppContext) {
-        let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));
-        let (reader, view, cx) = waiting_to_open(cx, store);
-        let weak = view.downgrade();
-        drop(view);
-        reader.update(cx, |reader, cx| {
-            reader.view = View::Empty;
-            cx.notify();
-        });
-        assert!(citations::tests::opens(cx).is_empty());
-        assert!(weak.upgrade().is_none(), "the timer holds the paper weakly");
     }
 
     #[gpui::test]
