@@ -297,3 +297,8 @@ Agents and branches (all start from `try/math`):
 - Earlier note said the `10.NNNN/` pattern alone is the DOI marker. Wrong: a DOI now needs `doi:` or `doi.org/` (any case, optional space after `doi:`), and every marker (also `arXiv:`, `abs/`) must start the text or follow a non-alphanumeric char.
 - New-style arXiv IDs need a month 01-12. A DOI needs text after its slash once trailing punctuation is gone, else the next match is tried. Trailing quotes now include `“ ‘ » « `` `.
 - Fixture source counts (22, 15, 74, 6) are unchanged.
+
+### links · fix round 2 (correction)
+
+- A marker now counts only after a non-alphanumeric char judged as a Unicode char, so `éarXiv:` and `ßarXiv:` give no link while `–arXiv:` still does. Earlier round-1 text said "non-alphanumeric char" without that distinction.
+- Only `doi:` may be followed by a space; `doi.org/ 10.…` gives no link.
