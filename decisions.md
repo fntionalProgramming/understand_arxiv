@@ -34,11 +34,15 @@ click, the jump and opening a reference's link come in later tasks.
 
 ### L1. A hit counts only over the glyphs, and reports a citation, not a position
 - **Chose:** each text with citations hit-tests its own layout on every mouse move and reports the
-  citation index under the pointer in a `Hit` cell beside `Pointer`. Only `Ok` from
-  `index_for_position` counts; `Err` (empty space past a line's end, including a wrapped line's
-  end) is no hit. The paper takes the cell on every move, so a margin never shows an old hit.
-  Selection keeps its nearest-character snapping. Table cells report a citation but stay
-  unselectable. A marker over several words is one index, so one link.
+  citation index under the pointer, with the line box it's on, in a `Hit` cell beside `Pointer`.
+  Only `Ok` from `index_for_position` counts; `Err` (empty space past a line's end, including a
+  wrapped line's end) is no hit. The paper takes the cell on every move, so a margin never shows
+  an old hit. Selection keeps its nearest-character snapping. Table cells report a citation but
+  stay unselectable. A marker over several words is one index, so one link. In a flow every word
+  is its own box, rounded up to whole pixels, so inside a marker the whole box of each word
+  except the last counts, which closes the gaps of about half a pixel between words; the last
+  word's own slack and the empty end of a line do not. Nothing is hovered while a mouse button
+  is held for a drag.
 - **Alternatives:** reuse `Pointer` and look the position up afterwards (cells have no position;
   the nearest-character snapping would make the empty space after a line a hit); gpui's
   `InteractiveText` (A4 says why not).
@@ -51,31 +55,50 @@ click, the jump and opening a reference's link come in later tasks.
 - **Undo:** remove the `when(pointing)` line in `PaperView::render`.
 
 ### L3. The preview waits 400 ms, and 300 ms of grace lets the pointer reach it
-- **Chose:** 400 ms on one citation opens the preview below the pointer (timed with gpui's
-  background executor, so tests move the clock). Moving to another citation restarts the wait; a
-  redraw or a move inside the same citation doesn't. Leaving the citation, the paper or the
-  preview starts a **300 ms** grace time; entering the preview cancels it; crossing another
-  citation neither ends it early nor restarts it. Esc, scrolling, a press outside the preview and
-  the pointer leaving the window close it at once. A press inside it is stopped at the preview and
-  never closes it. The preview is kept inside the window with an 8 px margin and is at most 360 px
-  wide.
-- **Alternatives:** 200 ms grace (too short to cross the 16 px gap at a normal speed); 500 ms (the
+- **Chose:** 400 ms on one citation opens the preview (timed with gpui's background executor, so
+  tests move the clock). It hangs from the line the pointer is on: below it, above it where
+  there is no room, and inside the window with an 8 px margin, so it never covers the glyphs
+  under the pointer. It is at most 360 px wide and eight lines of text. Moving to another
+  citation restarts the wait; a redraw or a move inside the same citation doesn't. Leaving the
+  citation, the paper or the preview starts a **300 ms** grace time; entering the preview cancels
+  it; crossing another citation neither ends it early nor restarts it.
+- **What closes it at once (no grace time):** Esc, wherever the keyboard focus is; a press with
+  any button anywhere outside the preview (the paper, the margins, the toolbar and the panels);
+  the pointer leaving the window, however it got there; scrolling by wheel, keys or the
+  automatic scroll; a jump to another place (`go_to`); zooming; and opening or closing the
+  contents or notes panel. A press inside the preview never closes it.
+- **Hover after closing:** Esc and a press keep the hover, so the preview doesn't open again
+  while the pointer stays on the same citation; scrolling, a jump, zoom, the panels and leaving
+  the window forget it (and the wait), and the next real move works it out again.
+- **Esc ruling:** while a preview is open, Esc closes it, wherever the focus is, and does nothing
+  else that time (an open note keeps its text; a second Esc cancels it as before). With no
+  preview open, Esc works exactly as before. It is a keystroke interceptor, not a paper key
+  binding, because the focus can be in the note field or nowhere.
+- **Alternatives:** 200 ms grace (too short to cross the gap at a normal speed); 500 ms (the
   preview lingers over text the reader has moved on from); closing as soon as the paper is
-  unhovered (entering the preview unhovers the paper, so the preview could never be reached).
+  unhovered (entering the preview unhovers the paper, so it could never be reached); a binding on
+  the paper's key context (it never sees Esc in the note field or without focus); `on_mouse_exit`
+  (needs the element to be hovered, which it isn't after a key press or from the toolbar).
 - **Why a flag:** the paper's and the preview's hover events can arrive in either order; the
   preview sets `over_preview` and the paper's "left" handler checks it, so the order doesn't
   matter. Both use `InputModalityIndependent`, since a key press would otherwise clear hover
   under a still pointer.
-- **Undo:** change `DELAY` and `GRACE` in `citations.rs`.
+- **Undo:** change `DELAY` and `GRACE` in `citations.rs`; remove `watch_escape` for Esc.
+- **Limit:** in a window shorter than about 480 px neither side has room for a card of eight
+  lines (about 230 px), so it snaps to an edge and can cover the citation.
 
 ### L4. The preview isn't a dialog and has no catalog key
 - **Chose:** a small card with the reference's label and text (eight lines at most). It does not
   take focus, so the keyboard stays on the paper. It blocks the mouse for what's under it but
   still lets the wheel through (which then closes it).
+- **Alternatives:** a modal or side panel (`dialog.*`: it interrupts, takes focus and needs a
+  click to close, too heavy for a glance at a reference); gpui's `tooltip` (no delay control, and
+  the pointer can't enter it to read a long reference); expanding the reference inline (moves the
+  text the reader is reading).
 - **Catalog:** `ui-ux-dialog` and `ui-ux-passive` have no key for a hover preview (`dialog.*` are
   modal or side panels; `chart.tooltip` is for charts). No key was invented; the preview needs one
   in the suite's catalog before it can be named there.
-- **Undo:** none needed.
+- **Undo:** delete `Cites::preview` and its call in `PaperView::render`.
 
 ### L5. Accessibility: one real link node per marker, named by its reference
 - **Chose:** after each text with a citation, an absolute canvas places a `Role::Link` node (own
@@ -83,7 +106,9 @@ click, the jump and opening a reference's link come in later tasks.
   named "Reference 22" for the label `[22]` (the label without brackets; a non-numeric label
   gives "Reference Smith"; a missing one "Reference"). For a marker split over lines or words
   there is one node, over its **first part** (the first line of a wrapped text, the first word
-  of a flow). Markers without a reference have no node.
+  of a flow). A marker that starts a wrapped line is placed at the left edge of that line, not
+  at the end of the line before. Markers without a reference have no node. Each citation also
+  carries its `source` (`document::source_url`), found in the background, for task 3 to open.
 - **Alternatives:** synthetic children (no bounds or actions of their own); one node per line
   part (duplicate names for one link); a full-size overlay per flow word (the glyph bounds are
   available for flows too, so the same canvas serves both).
@@ -99,6 +124,10 @@ click, the jump and opening a reference's link come in later tasks.
   the same on wasm (it builds and lints; it hasn't been run in a browser).
 - **Unresolved markers** draw as plain text and are logged once per open (all unresolved hrefs,
   citations or not). Other links look as before.
+- **Alternatives:** none worth the work. Making citations reachable by keyboard now would build
+  task 4; logging only unresolved citations is deferred.
+- **Undo:** the first two end with tasks 4 and a web accessibility adapter in gpui_web; for the
+  third, drop the `eprintln!` loop in `Reader::open`.
 
 ## 2026-11-29: projects, zoom, canvas and Claude Code (planned)
 
