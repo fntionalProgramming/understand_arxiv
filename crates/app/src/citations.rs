@@ -775,6 +775,17 @@ pub(crate) mod tests {
         });
         assert_eq!(open_preview(cx, &view), None);
         reopen(cx);
+        reopen(cx);
+        // The wheel works over the card too, and closes it.
+        let card = cx.debug_bounds("citation-preview").unwrap();
+        cx.simulate_mouse_move(card.center(), None, Modifiers::none());
+        cx.simulate_event(gpui::ScrollEvent {
+            position: card.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-20.))),
+            ..Default::default()
+        });
+        assert_eq!(open_preview(cx, &view), None);
+        reopen(cx);
         cx.simulate_mouse_down(point(px(2.), start.y), MouseButton::Left, Modifiers::none());
         assert_eq!(open_preview(cx, &view), None);
         reopen(cx);
