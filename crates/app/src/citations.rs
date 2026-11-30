@@ -3,7 +3,7 @@
 
 use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, time::Duration};
 
-use document::{BlockKind, Document, LinkKind, resolve_links};
+use document::{BlockKind, Document, LinkKind, resolve_links, source_url};
 use gpui::{
     Anchor, AnyElement, AvailableSpace, Context, HoverListenerMode, MouseButton, Pixels, Point,
     Role, SharedString, Task, TextLayout, Window, anchored, canvas, deferred, div, prelude::*, px,
@@ -17,6 +17,9 @@ pub struct Citation {
     /// reference.
     pub label: SharedString,
     pub text: SharedString,
+    /// Where the reference can be read (`document::source_url`); task 3 opens it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "Task 3 opens it"))]
+    pub source: Option<SharedString>,
 }
 
 /// Where a citation marker sits in a text, in chars of the block's plain text (or of a table
@@ -68,6 +71,7 @@ pub fn resolve(doc: &Document) -> Citations {
         out.list.push(Citation {
             label: label.into(),
             text: target.plain_text().into(),
+            source: source_url(target).map(Into::into),
         });
     }
     for loose in unresolved {
@@ -427,6 +431,31 @@ pub(crate) mod tests {
         // The second grid's second cell is the third cell of the table.
         assert_eq!(cites.spots(2, Some(2))[0].range, 5..10);
         assert!(cites.spots(4, None).is_empty());
+    }
+
+    #[test]
+    fn a_citation_knows_where_its_reference_can_be_read() {
+        let mut doc = paper().doc;
+        doc.blocks[4] = Block {
+            id: "bib.b1".into(),
+            kind: BlockKind::Reference {
+                label: "[22]".into(),
+                spans: vec![
+                    text("Vaswani. "),
+                    Span::Url {
+                        href: "https://example.org/paper".into(),
+                        text: "link".into(),
+                    },
+                ],
+            },
+        };
+        let cites = resolve(&doc);
+        assert_eq!(
+            cites.list[0].source.as_deref(),
+            Some("https://example.org/paper")
+        );
+        // "Smith. Things." has no link, ID or DOI.
+        assert_eq!(cites.list[1].source, None);
     }
 
     #[test]
