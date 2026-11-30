@@ -16,7 +16,7 @@ use gpui::{
     Subscription, Task, TextLayout, Window, anchored, canvas, deferred, div, point, prelude::*, px,
 };
 
-use crate::{clicks::Clicks, paper_view::PaperView, system, theme::Theme};
+use crate::{clicks::{Clicks, Press}, paper_view::PaperView, system, theme::Theme};
 
 /// The reference a citation marker points to.
 pub struct Citation {
@@ -26,6 +26,9 @@ pub struct Citation {
     pub text: SharedString,
     /// Where the reference can be read (`document::source_url`); a click opens it.
     pub source: Option<SharedString>,
+    /// The index of the reference block in the document: a double-click jumps there. Taken from
+    /// the resolved link, never looked up by label (two references can print the same label).
+    pub target: usize,
 }
 
 /// Where a citation marker sits in a text, in chars of the block's plain text (or of a table
@@ -78,6 +81,7 @@ pub fn resolve(doc: &Document) -> Citations {
             label: label.into(),
             text: target.plain_text().into(),
             source: source_url(target).map(Into::into),
+            target: link.target,
         });
     }
     for loose in unresolved {
@@ -682,12 +686,23 @@ impl Cites {
     }
 
     /// A press on the paper: closes the card, and the citation it landed on, hovered or not, is
-    /// remembered so its card doesn't open by itself. It may also start a click.
-    pub fn pressed(&mut self, button: MouseButton, count: usize, cx: &mut Context<PaperView>) {
+    /// remembered so its card doesn't open by itself. It may also start a click. The second press
+    /// of a double-click on a citation says which list item to jump to: its reference.
+    pub fn pressed(
+        &mut self,
+        button: MouseButton,
+        count: usize,
+        cx: &mut Context<PaperView>,
+    ) -> Option<usize> {
         let pressed = self.take_hit().map(|seen| seen.target);
-        self.clicks.press(button, count, pressed.map(|t| t.cite));
+        let press = self.clicks.press(button, count, pressed.map(|t| t.cite));
         let act = self.rules.close_for(pressed);
         self.apply_stopping(act, cx);
+        match press {
+            // List item = block index + 1: the title is the first item.
+            Press::Jump(cite) => self.list.get(cite).map(|c| c.target + 1),
+            Press::Plain => None,
+        }
     }
 
     /// The release that ends a press on the paper. After a click on a citation the double-click

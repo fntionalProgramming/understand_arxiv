@@ -1180,9 +1180,16 @@ impl PaperView {
     /// The text position under a mouse press, if the press is on selectable text.
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        self.cites.pressed(event.button, event.click_count, cx);
+        let jump = self.cites.pressed(event.button, event.click_count, cx);
         self.drag_button = Some(event.button);
         let at = self.pointer.take();
+        if let Some(item) = jump {
+            // The second press of a double-click on a citation goes to its reference instead of
+            // selecting the word, and nothing is left to drag.
+            self.selection = None;
+            self.drag_from = None;
+            return self.go_to(item, cx);
+        }
         self.selection = match (at, event.click_count) {
             (Some(at), 2) => self.word_at(at),
             (Some((block, _)), 3..) => self

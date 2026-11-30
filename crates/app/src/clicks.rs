@@ -315,6 +315,11 @@ pub(crate) mod flow {
                 spans: vec![Span::Text("Last".into())],
             },
         });
+        // Text after the references, so a jump to one can put it at the top.
+        paper.doc.blocks.extend((0..80).map(|i| Block {
+            id: format!("F{i}"),
+            kind: BlockKind::Paragraph(vec![Span::Text("Filler text. ".repeat(20))]),
+        }));
         paper
     }
 
@@ -724,6 +729,111 @@ pub(crate) mod flow {
             x += px(2.);
         }
         assert!(found, "double-click selects the word");
+        assert!(opens(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_double_click_jumps_to_the_reference_and_selects_and_opens_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx, on) = first_citation(cx);
+        press(cx, on, MouseButton::Left, 1);
+        release(cx, on, MouseButton::Left, 1);
+        assert_eq!(view.read_with(cx, |v, _| v.top_item()), 0);
+        press(cx, on, MouseButton::Left, 2);
+        // Citation 0 leads to the first reference, block 4: list item 5.
+        assert_eq!(view.read_with(cx, |v, _| v.top_item()), 5);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected_text()),
+            None,
+            "no word"
+        );
+        release(cx, on, MouseButton::Left, 2);
+        assert!(opens(cx).is_empty());
+        assert_eq!(view.read_with(cx, |v, _| v.top_item()), 5);
+    }
+
+    #[gpui::test]
+    fn a_third_press_acts_on_what_is_under_the_pointer_by_then(cx: &mut TestAppContext) {
+        let (view, cx, on) = first_citation(cx);
+        for count in [1, 2, 3] {
+            press(cx, on, MouseButton::Left, count);
+            release(cx, on, MouseButton::Left, count);
+        }
+        // No second jump, no open; the third press selected a block of the text now there.
+        assert_eq!(view.read_with(cx, |v, _| v.top_item()), 5);
+        assert!(view.read_with(cx, |v, _| v.selected_text().is_some()));
+        assert!(opens(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn the_jump_goes_to_the_citations_own_reference_when_two_print_the_same_label(
+        cx: &mut TestAppContext,
+    ) {
+        let mut paper = linked();
+        let reference = |id: &str| Block {
+            id: id.into(),
+            kind: BlockKind::Reference {
+                label: "[1]".into(),
+                spans: vec![Span::Text("Same label.".into())],
+            },
+        };
+        // Block 0 cites the second of two references that both print "[1]".
+        paper.doc.blocks.splice(
+            0..6,
+            [
+                Block {
+                    id: "P".into(),
+                    kind: BlockKind::Paragraph(vec![Span::Cite {
+                        target: "bib.two".into(),
+                        text: "1".into(),
+                    }]),
+                },
+                reference("bib.one"),
+                reference("bib.two"),
+            ],
+        );
+        let (view, cx) = open_paper(cx, paper, |_| {});
+        let on = rest_in(cx, &view, "text-0-0", 0);
+        press(cx, on, MouseButton::Left, 2);
+        // The second reference is block 2: item 3, not the first one's item 2.
+        assert_eq!(view.read_with(cx, |v, _| v.top_item()), 3);
+    }
+
+    #[gpui::test]
+    fn a_citation_far_down_the_llama_2_paper_jumps_there(cx: &mut TestAppContext) {
+        let mut paper = paper();
+        paper.doc = document::parse_html(include_str!(
+            "../../document/tests/fixtures/2307.09288v2.html"
+        ))
+        .unwrap();
+        let cites = crate::citations::resolve(&paper.doc);
+        let (block, cite) = paper
+            .doc
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(block, b)| {
+                let BlockKind::Paragraph(spans) = &b.kind else {
+                    return None;
+                };
+                let plain = spans
+                    .iter()
+                    .all(|s| matches!(s, Span::Text(_) | Span::Cite { .. }));
+                let cite = cites.spots(block, None).iter().find_map(|spot| spot.cite)?;
+                (plain && cites.list[cite].target > block + 300).then_some((block, cite))
+            })
+            .expect("a paragraph cites a reference far below it");
+        let target = cites.list[cite].target;
+        let (view, cx) = open_paper(cx, paper, |_| {});
+        view.update(cx, |v, cx| v.go_to(block + 1, cx));
+        cx.run_until_parked();
+        // The selector must live for the rest of the test run: a few bytes, once.
+        let selector: &'static str = Box::leak(format!("text-{block}-0").into_boxed_str());
+        let at = first_hit(cx, &view, selector, cite);
+        press(cx, at, MouseButton::Left, 2);
+        release(cx, at, MouseButton::Left, 2);
+        assert_eq!(view.read_with(cx, |v, _| v.top_item()), target + 1);
         assert!(opens(cx).is_empty());
     }
 }
