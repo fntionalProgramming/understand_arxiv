@@ -27,6 +27,79 @@ cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
 | `try/annotate` (on `try/tables`) | Select, copy, highlight, underline, notes panel, ⌘/ sheet (A1–A6) | gpui window tests for every gesture and key, including real mouse events over laid-out text; offscreen dark-mode screenshots. **Not tried by hand yet** |
 | `try/round3` | All of the above, merged | All checks pass. Offscreen Metal screenshots (dark and light) of the Transformer and DDPM. **Not opened in a browser; clicks and keys checked only in tests** |
 
+## 2026-11-30: citation links and preview (`try/phase-1`, hover only)
+
+Phase 1, task 2. Citation markers that lead to a reference in the paper are links on screen. The
+click, the jump and opening a reference's link come in later tasks.
+
+### L1. A hit counts only over the glyphs, and reports a citation, not a position
+- **Chose:** each text with citations hit-tests its own layout on every mouse move and reports the
+  citation index under the pointer in a `Hit` cell beside `Pointer`. Only `Ok` from
+  `index_for_position` counts; `Err` (empty space past a line's end, including a wrapped line's
+  end) is no hit. The paper takes the cell on every move, so a margin never shows an old hit.
+  Selection keeps its nearest-character snapping. Table cells report a citation but stay
+  unselectable. A marker over several words is one index, so one link.
+- **Alternatives:** reuse `Pointer` and look the position up afterwards (cells have no position;
+  the nearest-character snapping would make the empty space after a line a hit); gpui's
+  `InteractiveText` (A4 says why not).
+- **Undo:** stop calling `Cites::moved` in `PaperView::drag`.
+
+### L2. The hand cursor follows state, one frame late
+- **Chose:** the paper area gets `cursor_pointer` while the pointer is over a resolved citation.
+  The state changes on a mouse move and redraws only when it changes.
+- **Alternatives:** a hitbox over each marker (would sit over the text and could block selection).
+- **Undo:** remove the `when(pointing)` line in `PaperView::render`.
+
+### L3. The preview waits 400 ms, and 300 ms of grace lets the pointer reach it
+- **Chose:** 400 ms on one citation opens the preview below the pointer (timed with gpui's
+  background executor, so tests move the clock). Moving to another citation restarts the wait; a
+  redraw or a move inside the same citation doesn't. Leaving the citation, the paper or the
+  preview starts a **300 ms** grace time; entering the preview cancels it; crossing another
+  citation neither ends it early nor restarts it. Esc, scrolling, a press outside the preview and
+  the pointer leaving the window close it at once. A press inside it is stopped at the preview and
+  never closes it. The preview is kept inside the window with an 8 px margin and is at most 360 px
+  wide.
+- **Alternatives:** 200 ms grace (too short to cross the 16 px gap at a normal speed); 500 ms (the
+  preview lingers over text the reader has moved on from); closing as soon as the paper is
+  unhovered (entering the preview unhovers the paper, so the preview could never be reached).
+- **Why a flag:** the paper's and the preview's hover events can arrive in either order; the
+  preview sets `over_preview` and the paper's "left" handler checks it, so the order doesn't
+  matter. Both use `InputModalityIndependent`, since a key press would otherwise clear hover
+  under a still pointer.
+- **Undo:** change `DELAY` and `GRACE` in `citations.rs`.
+
+### L4. The preview isn't a dialog and has no catalog key
+- **Chose:** a small card with the reference's label and text (eight lines at most). It does not
+  take focus, so the keyboard stays on the paper. It blocks the mouse for what's under it but
+  still lets the wheel through (which then closes it).
+- **Catalog:** `ui-ux-dialog` and `ui-ux-passive` have no key for a hover preview (`dialog.*` are
+  modal or side panels; `chart.tooltip` is for charts). No key was invented; the preview needs one
+  in the suite's catalog before it can be named there.
+- **Undo:** none needed.
+
+### L5. Accessibility: one real link node per marker, named by its reference
+- **Chose:** after each text with a citation, an absolute canvas places a `Role::Link` node (own
+  id, no mouse handlers, so it changes neither layout nor selection) over the marker's glyphs,
+  named "Reference 22" for the label `[22]` (the label without brackets; a non-numeric label
+  gives "Reference Smith"; a missing one "Reference"). For a marker split over lines or words
+  there is one node, over its **first part** (the first line of a wrapped text, the first word
+  of a flow). Markers without a reference have no node.
+- **Alternatives:** synthetic children (no bounds or actions of their own); one node per line
+  part (duplicate names for one link); a full-size overlay per flow word (the glyph bounds are
+  available for flows too, so the same canvas serves both).
+- **Not verified:** test windows use a no-op accessibility hook, so only the names and the
+  bounds of the node are tested. Nobody has checked it with VoiceOver.
+- **Undo:** remove the `link_node` children in `styled`.
+
+### L6. Gaps, written down
+- **The keyboard can't reach citations until task 4.** A preview opens on hover only; there is no
+  Tab stop, key or accessibility action yet. Until then the links are for the pointer.
+- **No accessibility on the web (P1).** gpui_web has no accessibility adapter, so the link nodes
+  exist in the tree but nothing reads them in a browser. Hover, the cursor and the preview work
+  the same on wasm (it builds and lints; it hasn't been run in a browser).
+- **Unresolved markers** draw as plain text and are logged once per open (all unresolved hrefs,
+  citations or not). Other links look as before.
+
 ## 2026-11-29: projects, zoom, canvas and Claude Code (planned)
 
 Made before building, after checking the pinned gpui, the test papers and the Claude Code docs.
