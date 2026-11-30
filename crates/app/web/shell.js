@@ -2,6 +2,8 @@
 // buttons that talk to the app through the two calls it exports (open_paper, go_back). The app
 // reports back through window.arxivStatus. See crates/app/src/web_shell.rs.
 
+import { closesCard } from "./escape.js";
+
 const byId = (id) => document.getElementById(id);
 const form = byId("open");
 const link = byId("link");
@@ -39,6 +41,13 @@ form.addEventListener("submit", (event) => {
 });
 
 back.addEventListener("click", () => app?.go_back());
+
+// Esc with the link field focused never reaches the app (it hears only its own hidden textarea),
+// so ask it to close an open citation card. It does nothing when none is open, and the field
+// keeps its own Esc behaviour: this listener only watches, on the bubbling phase.
+document.addEventListener("keydown", (event) => {
+    if (closesCard(event)) app?.close_card();
+});
 
 window.arxivStatus = (state, message, paperTitle) => {
     document.body.dataset.state = state;

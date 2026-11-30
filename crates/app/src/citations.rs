@@ -263,7 +263,7 @@ impl Cites {
             let key = &event.keystroke;
             if key.key == "escape" && !key.modifiers.modified() {
                 let closed = view
-                    .update(cx, |view, cx| view.cites.close(cx))
+                    .update(cx, |view, cx| view.close_preview(cx))
                     .unwrap_or(false);
                 if closed {
                     cx.stop_propagation();
