@@ -1531,6 +1531,7 @@ impl PaperView {
         let zoom = step.map_or(1.0, |step| (self.zoom + step).clamp(0.6, 2.0));
         if zoom != self.zoom {
             self.zoom = zoom;
+            self.cites.reset(cx);
             // Every block's height changes with the text size.
             self.list.remeasure();
             cx.notify();
@@ -1538,7 +1539,7 @@ impl PaperView {
     }
 
     pub fn scroll(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
-        self.cites.close(cx);
+        self.cites.reset(cx);
         let line = px(48.);
         match scroll {
             Scroll::Line(lines) => self.list.scroll_by(line * lines),
@@ -1557,6 +1558,7 @@ impl PaperView {
 
     /// Scrolls by `distance`; true once the end of the paper is in view.
     pub fn scroll_step(&mut self, distance: gpui::Pixels, cx: &mut Context<Self>) -> bool {
+        self.cites.reset(cx);
         self.list.scroll_by(distance);
         cx.notify();
         self.list.is_scrolled_to_end() == Some(true)
@@ -1585,6 +1587,8 @@ impl Render for PaperView {
         let images = self.images.clone();
         let formulas = self.formulas.clone();
         let zoom = self.zoom;
+        self.cites
+            .follow_panels(self.notes_open, self.contents_open);
         let spans = Arc::new(self.spans(Theme::for_window(window)));
         // Blocks where a noted mark starts get a dot in the margin.
         let noted: Arc<std::collections::HashSet<usize>> = Arc::new(
@@ -1661,7 +1665,7 @@ impl Render for PaperView {
                                 }
                             }))
                             .on_scroll(cx.listener(|view, _, _, cx| {
-                                view.cites.close(cx);
+                                view.cites.reset(cx);
                             }))
                             .key_context("PaperView")
                             .track_focus(&self.focus)

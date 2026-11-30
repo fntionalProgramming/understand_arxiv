@@ -181,6 +181,8 @@ pub struct Cites {
     grace: Option<Task<()>>,
     /// The pointer is on the preview, which makes the paper itself unhovered.
     over_preview: bool,
+    /// Whether the notes and contents panels were open when last drawn.
+    panels: (bool, bool),
     /// Esc closes an open preview wherever the focus is, before anything else sees the key.
     _escape: Option<Subscription>,
 }
@@ -211,6 +213,19 @@ impl Cites {
                 }
             }
         }));
+    }
+
+    /// Called as the paper is drawn: opening or closing a side panel moves the text, so what was
+    /// under the pointer is no longer known. Quiet, as it runs while drawing.
+    pub fn follow_panels(&mut self, notes: bool, contents: bool) {
+        if self.panels != (notes, contents) {
+            self.panels = (notes, contents);
+            self.hover = None;
+            self.wait = None;
+            self.grace = None;
+            self.open = None;
+            self.over_preview = false;
+        }
     }
 
     /// Hears the pointer leave the window from anywhere in it, hovered or not, and forgets
@@ -1272,5 +1287,131 @@ pub(crate) mod tests {
             cx.update(|window, cx| window.blur(cx));
             cx.simulate_keystrokes("escape");
         }));
+    }
+
+    /// A paragraph that is one long citation, then enough plain ones to scroll through.
+    fn long_citation_doc() -> Vec<Block> {
+        let mut blocks = vec![para("a", vec![cite("bib.b1", &"word ".repeat(140))])];
+        blocks.extend((0..80).map(|i| para(&format!("b{i}"), vec![text("plain")])));
+        blocks.push(reference("bib.b1", "[22]", "body"));
+        blocks
+    }
+
+    fn scroll_wheel(cx: &mut VisualTestContext, at: gpui::Point<Pixels>, dy: f32) {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(dy))),
+            ..Default::default()
+        });
+    }
+
+    #[gpui::test]
+    fn a_small_scroll_over_a_citation_lets_it_open_again_on_the_next_move(cx: &mut TestAppContext) {
+        let (view, cx) = open_doc(cx, long_citation_doc());
+        let start = line_start(cx, "text-0-0") + point(px(0.), px(30.));
+        let on = rest_on(cx, &view, start, 0);
+        scroll_wheel(cx, on, -2.);
+        cx.simulate_mouse_move(on + point(px(1.), px(0.)), None, Modifiers::none());
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), Some(0));
+    }
+
+    #[gpui::test]
+    fn scrolling_a_citation_away_takes_the_hand_with_it(cx: &mut TestAppContext) {
+        let (view, cx) = open_doc(cx, long_citation_doc());
+        let start = line_start(cx, "text-0-0");
+        let on = rest_on(cx, &view, start, 0);
+        scroll_wheel(cx, on, -3000.);
+        cx.run_until_parked();
+        wait(cx, 1000);
+        assert!(!view.read_with(cx, |v, _| v.cites.pointing()));
+        assert_eq!(open_preview(cx, &view), None);
+        // The same from the keys, and from the automatic scroll.
+        view.update(cx, |v, cx| v.scroll(crate::paper_view::Scroll::Top, cx));
+        cx.run_until_parked();
+        let start = line_start(cx, "text-0-0");
+        rest_on(cx, &view, start, 0);
+        view.update(cx, |v, cx| {
+            v.scroll(crate::paper_view::Scroll::Line(1.), cx)
+        });
+        assert!(!view.read_with(cx, |v, _| v.cites.pointing()));
+        view.update(cx, |v, cx| v.scroll(crate::paper_view::Scroll::Top, cx));
+        cx.run_until_parked();
+        rest_on(cx, &view, start, 0);
+        view.update(cx, |v, cx| v.scroll_step(px(10.), cx));
+        assert!(!view.read_with(cx, |v, _| v.cites.pointing()));
+    }
+
+    #[gpui::test]
+    fn zooming_cancels_a_wait_for_text_that_has_moved(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        cx.update(|window, cx| {
+            crate::paper_view::bind_keys(cx);
+            window.focus(&view.focus_handle(cx), cx);
+        });
+        let start = line_start(cx, "text-0-0");
+        rest_on(cx, &view, start, 0);
+        view.update(cx, |v, cx| v.zoom(Some(0.5), cx));
+        cx.run_until_parked();
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), None, "zoom");
+        // The next real move works out the hover again.
+        let start = line_start(cx, "text-0-0");
+        rest_on(cx, &view, start, 0);
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), Some(0));
+    }
+
+    #[gpui::test]
+    fn opening_the_contents_cancels_a_wait_for_text_that_has_moved(cx: &mut TestAppContext) {
+        let mut paper = paper();
+        paper.doc.blocks.insert(
+            0,
+            Block {
+                id: "S0".into(),
+                kind: BlockKind::Heading {
+                    level: 1,
+                    number: Some("1".into()),
+                    spans: vec![text("Intro")],
+                },
+            },
+        );
+        let cites = resolve(&paper.doc);
+        let items = Arc::new(crate::paper_view::prepare_with(&paper, &cites));
+        let sections = crate::contents::sections(&paper.doc);
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            PaperView::new(items, Images::new(), cx)
+                .with_texts(block_texts(&paper))
+                .with_links(cites.list)
+                .with_contents(sections, false)
+        });
+        cx.run_until_parked();
+        let start = line_start(cx, "text-1-0");
+        rest_on(cx, &view, start, 0);
+        // The 220 px panel pushes the column right while the pointer stays where it is.
+        view.update(cx, |v, cx| v.show_contents(true, cx));
+        cx.run_until_parked();
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), None);
+    }
+
+    #[gpui::test]
+    fn after_escape_the_preview_does_not_come_back_by_itself(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        cx.update(|window, cx| {
+            crate::paper_view::bind_keys(cx);
+            window.focus(&view.focus_handle(cx), cx);
+        });
+        let on = open_on(cx, &view);
+        cx.simulate_keystrokes("escape");
+        cx.simulate_mouse_move(on + point(px(1.), px(0.)), None, Modifiers::none());
+        wait(cx, 2000);
+        assert_eq!(open_preview(cx, &view), None);
+        // Leaving the citation and coming back is a new visit.
+        cx.simulate_mouse_move(point(px(2.), on.y), None, Modifiers::none());
+        let start = line_start(cx, "text-0-0");
+        rest_on(cx, &view, start, 0);
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), Some(0));
     }
 }
