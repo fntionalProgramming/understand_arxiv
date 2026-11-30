@@ -1520,12 +1520,13 @@ impl PaperView {
 
     pub fn show_contents(&mut self, open: bool, cx: &mut Context<Self>) {
         self.contents_open = open;
+        self.cites.text_moved(cx);
         cx.notify();
     }
 
     /// Puts list item `item` at the top of the view (a contents entry was clicked).
     pub fn go_to(&mut self, item: usize, cx: &mut Context<Self>) {
-        self.cites.reset(cx);
+        self.cites.text_moved(cx);
         self.list.scroll_to(ListOffset {
             item_ix: item,
             offset_in_item: px(0.),
@@ -1547,7 +1548,7 @@ impl PaperView {
         let zoom = step.map_or(1.0, |step| (self.zoom + step).clamp(0.6, 2.0));
         if zoom != self.zoom {
             self.zoom = zoom;
-            self.cites.reset(cx);
+            self.cites.text_moved(cx);
             // Every block's height changes with the text size.
             self.list.remeasure();
             cx.notify();
@@ -1555,7 +1556,7 @@ impl PaperView {
     }
 
     pub fn scroll(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
-        self.cites.reset(cx);
+        self.cites.text_moved(cx);
         let line = px(48.);
         match scroll {
             Scroll::Line(lines) => self.list.scroll_by(line * lines),
@@ -1574,7 +1575,7 @@ impl PaperView {
 
     /// Scrolls by `distance`; true once the end of the paper is in view.
     pub fn scroll_step(&mut self, distance: gpui::Pixels, cx: &mut Context<Self>) -> bool {
-        self.cites.reset(cx);
+        self.cites.text_moved(cx);
         self.list.scroll_by(distance);
         cx.notify();
         self.list.is_scrolled_to_end() == Some(true)
@@ -1683,7 +1684,7 @@ impl Render for PaperView {
                                 }
                             }))
                             .on_scroll(cx.listener(|view, _, _, cx| {
-                                view.cites.reset(cx);
+                                view.cites.text_moved(cx);
                             }))
                             .key_context("PaperView")
                             .track_focus(&self.focus)

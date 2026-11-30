@@ -561,6 +561,7 @@ impl Cites {
             let act = self.rules.reset();
             self.wait = None;
             self.grace = None;
+            self.cancel_open();
             debug_assert!(act.wait == Timer::Stop);
         }
     }
@@ -602,7 +603,7 @@ impl Cites {
                     .any(|t| drawn.get(&(t.cite, t.part)) != Some(&t.text));
                 if moved {
                     window.defer(cx, move |_, cx| {
-                        view.update(cx, |view, cx| view.cites.reset(cx)).ok();
+                        view.update(cx, |view, cx| view.cites.text_moved(cx)).ok();
                     });
                 }
             },
@@ -725,6 +726,13 @@ impl Cites {
     fn cancel_open(&mut self) {
         self.clicks.cancel();
         self.open = None;
+    }
+
+    /// The text moved or was replaced (the wheel, keys, zoom, a jump, a panel, another paper):
+    /// what was under the pointer is unknown and no click is waiting any more.
+    pub fn text_moved(&mut self, cx: &mut Context<PaperView>) {
+        self.cancel_open();
+        self.reset(cx);
     }
 
     fn show(&mut self, cite: usize, view: gpui::Size<Pixels>, cx: &mut Context<PaperView>) {

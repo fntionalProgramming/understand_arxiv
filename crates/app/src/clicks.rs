@@ -506,6 +506,58 @@ pub(crate) mod flow {
     }
 
     #[gpui::test]
+    fn scrolling_zooming_jumping_and_panels_cancel_the_open(cx: &mut TestAppContext) {
+        use crate::paper_view::Scroll;
+        let (view, cx, on) = first_citation(cx);
+        type Act = Box<dyn Fn(&mut PaperView, &mut gpui::Context<PaperView>)>;
+        let acts: Vec<(&str, Act)> = vec![
+            ("keys", Box::new(|v, cx| v.scroll(Scroll::Line(1.), cx))),
+            (
+                "page",
+                Box::new(|v, cx| {
+                    v.scroll_step(px(10.), cx);
+                }),
+            ),
+            ("zoom", Box::new(|v, cx| v.zoom(Some(0.1), cx))),
+            ("jump", Box::new(|v, cx| v.go_to(3, cx))),
+            ("panel", Box::new(|v, cx| v.show_contents(true, cx))),
+        ];
+        for (name, act) in acts {
+            click(cx, on);
+            wait(cx, 100);
+            view.update(cx, |v, cx| act(v, cx));
+            assert!(opens(cx).is_empty(), "{name}");
+            view.update(cx, |v, cx| {
+                v.show_contents(false, cx);
+                v.zoom(None, cx);
+                v.scroll(Scroll::Top, cx);
+            });
+            cx.run_until_parked();
+        }
+        // The wheel, with real events.
+        click(cx, on);
+        wait(cx, 100);
+        cx.simulate_event(gpui::ScrollEvent {
+            position: on,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-20.))),
+            ..Default::default()
+        });
+        assert!(opens(cx).is_empty(), "the wheel");
+    }
+
+    #[gpui::test]
+    fn the_pointer_leaving_the_window_does_not_cancel_the_open(cx: &mut TestAppContext) {
+        let (_view, cx, on) = first_citation(cx);
+        click(cx, on);
+        wait(cx, 100);
+        cx.simulate_event(gpui::MouseExitEvent {
+            position: on,
+            ..Default::default()
+        });
+        assert_eq!(opens(cx), [B1]);
+    }
+
+    #[gpui::test]
     fn a_middle_click_and_a_right_click_open_nothing(cx: &mut TestAppContext) {
         for button in [MouseButton::Middle, MouseButton::Right] {
             let n = gesture(cx, |cx, on| {

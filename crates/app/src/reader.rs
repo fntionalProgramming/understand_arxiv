@@ -153,6 +153,7 @@ impl Reader {
         match self.history.back(showing_paper) {
             Some(id) => self.open_input(id.to_string(), window, cx),
             None => {
+                self.leave_paper(cx);
                 self.view = View::Empty;
                 self.field.update(cx, |field, cx| field.clear(window, cx));
                 self.field_error = None;
@@ -190,6 +191,7 @@ impl Reader {
             return cx.notify();
         }
         self.field_error = None;
+        self.leave_paper(cx);
         window.focus(&self.focus, cx);
         self.view = View::Loading(format!("Opening {input}…").into());
         self.announce();
@@ -282,6 +284,15 @@ impl Reader {
             })
             .ok();
         }));
+    }
+
+    /// The paper on screen is about to go: a click on one of its citations must not open its
+    /// source later. The paper can outlive the swap for a while (its figure and formula tasks hold
+    /// it), so this says so now instead of waiting for it to be dropped.
+    fn leave_paper(&self, cx: &mut Context<Self>) {
+        if let Some(view) = self.paper() {
+            view.update(cx, |view, cx| view.cites.text_moved(cx));
+        }
     }
 
     /// Puts the keyboard in the link field. In the browser the page's own `<input>` is the field
@@ -677,6 +688,7 @@ impl Render for Reader {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::back))
             .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
+                this.leave_paper(cx);
                 this.panel_open = !this.panel_open;
                 cx.notify();
             }))
@@ -803,6 +815,112 @@ mod tests {
             weak.upgrade().is_none(),
             "the old paper and its timer are gone"
         );
+    }
+
+    /// A reader showing the test paper with a link behind each citation, and a click on its
+    /// first citation that is waiting to open it.
+    fn waiting_to_open(
+        cx: &mut TestAppContext,
+        store: Arc<Store>,
+    ) -> (
+        Entity<Reader>,
+        Entity<PaperView>,
+        &mut gpui::VisualTestContext,
+    ) {
+        use crate::{citations, clicks::flow};
+        let client = Arc::new(Client::new().unwrap());
+        let (reader, cx) = cx.add_window_view(|window, cx| Reader::new(client, store, window, cx));
+        let paper = flow::linked();
+        let cites = citations::resolve(&paper.doc);
+        let items = Arc::new(paper_view::prepare_with(&paper, &cites));
+        let view = reader.update(cx, |reader, cx| {
+            let view = cx.new(|cx| {
+                PaperView::new(items, paper_view::Images::new(), cx)
+                    .with_texts(paper_view::block_texts(&paper))
+                    .with_links(cites.list)
+            });
+            reader.view = View::Paper {
+                title: "A paper".into(),
+                view: view.clone(),
+            };
+            cx.notify();
+            view
+        });
+        cx.run_until_parked();
+        let start = citations::tests::line_start(cx, "text-0-0");
+        let on = citations::tests::rest_on(cx, &view, start, 0);
+        flow::click(cx, on);
+        citations::tests::wait(cx, 100);
+        (reader, view, cx)
+    }
+
+    #[gpui::test]
+    fn going_back_to_the_start_screen_cancels_a_waiting_open(cx: &mut TestAppContext) {
+        let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));
+        let (reader, view, cx) = waiting_to_open(cx, store);
+        // Its figure and formula tasks may hold the paper a while: keep it alive on purpose.
+        cx.update(|window, cx| reader.update(cx, |reader, cx| reader.back(&Back, window, cx)));
+        assert!(crate::clicks::flow::opens(cx).is_empty());
+        drop(view);
+    }
+
+    #[gpui::test]
+    fn opening_another_paper_cancels_a_waiting_open(cx: &mut TestAppContext) {
+        use crate::tokio_bridge::block_on;
+        // 2402.99999v1 is saved, so opening it reads the file and never asks arXiv.
+        let dir = std::env::temp_dir().join(format!("arxiv-app-{}-reader", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(Store::at(&dir));
+        let paper = store::Paper {
+            meta: arxiv::Metadata {
+                id: arxiv::parse_id("2402.99999v1").unwrap(),
+                title: "Saved".into(),
+                authors: vec![],
+                abstract_text: String::new(),
+                categories: vec![],
+                published: String::new(),
+                updated: String::new(),
+            },
+            doc: document::Document::default(),
+        };
+        block_on(store.write(&paper)).unwrap();
+        assert!(block_on(store.has(&paper.meta.id)));
+        // The read runs on the network thread, which the test scheduler must be told about.
+        cx.executor().allow_parking();
+        let (reader, view, cx) = waiting_to_open(cx, store);
+        cx.update(|window, cx| {
+            reader.update(cx, |reader, cx| {
+                reader.open_input("2402.99999v1".into(), window, cx)
+            })
+        });
+        assert!(crate::clicks::flow::opens(cx).is_empty());
+        drop(view);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn a_waiting_open_dies_with_its_paper_and_never_keeps_it_alive(cx: &mut TestAppContext) {
+        let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));
+        let (reader, view, cx) = waiting_to_open(cx, store);
+        let weak = view.downgrade();
+        drop(view);
+        reader.update(cx, |reader, cx| {
+            reader.view = View::Empty;
+            cx.notify();
+        });
+        assert!(crate::clicks::flow::opens(cx).is_empty());
+        assert!(weak.upgrade().is_none(), "the timer holds the paper weakly");
+    }
+
+    #[gpui::test]
+    fn the_bottom_panel_cancels_a_waiting_open(cx: &mut TestAppContext) {
+        let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));
+        let (reader, _view, cx) = waiting_to_open(cx, store);
+        let focus = reader.read_with(cx, |reader, _| reader.focus.clone());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        cx.dispatch_action(TogglePanel);
+        assert!(reader.read_with(cx, |reader, _| reader.panel_open));
+        assert!(crate::clicks::flow::opens(cx).is_empty());
     }
 
     #[gpui::test]
