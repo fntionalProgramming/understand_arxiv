@@ -6,7 +6,8 @@ use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, time::Duration};
 use document::{BlockKind, Document, LinkKind, resolve_links, source_url};
 use gpui::{
     Anchor, AnyElement, AvailableSpace, Context, HoverListenerMode, MouseButton, Pixels, Point,
-    Role, SharedString, Task, TextLayout, Window, anchored, canvas, deferred, div, prelude::*, px,
+    Role, SharedString, Task, TextLayout, Window, anchored, canvas, deferred, div, point,
+    prelude::*, px,
 };
 
 use crate::{paper_view::PaperView, theme::Theme};
@@ -115,9 +116,20 @@ pub fn link_node(layout: TextLayout, marker: &Marker) -> AnyElement {
     let (bytes, cite, name) = (marker.bytes.clone(), marker.cite, marker.name.clone());
     canvas(
         move |_, window, cx| {
-            let start = layout.position_for_index(bytes.start)?;
+            let mut start = layout.position_for_index(bytes.start)?;
             let end = layout.position_for_index(bytes.end)?;
             let line = layout.line_height();
+            // At a soft wrap the index is also the end of the line before, past its last glyph;
+            // the marker really starts at the left edge of the next line.
+            let inside = point(start.x + px(1.), start.y + line / 2.);
+            if layout.index_for_position(inside).is_err() {
+                let first = layout.text()[bytes.start..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+                let next = layout.position_for_index(bytes.start + first)?;
+                start = point(layout.bounds().left(), next.y);
+            }
             let right = if (end.y - start.y).abs() < line / 2. {
                 end.x
             } else {
@@ -890,5 +902,108 @@ pub(crate) mod tests {
         assert_eq!(node.top(), area.top());
         assert!(node.size.height < area.size.height, "one line of several");
         assert!(node.right() <= area.right());
+    }
+
+    fn open_doc(
+        cx: &mut TestAppContext,
+        blocks: Vec<Block>,
+    ) -> (Entity<PaperView>, &mut VisualTestContext) {
+        let mut paper = paper();
+        paper.doc = Document { blocks };
+        let cites = resolve(&paper.doc);
+        let items = Arc::new(crate::paper_view::prepare_with(&paper, &cites));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            PaperView::new(items, Images::new(), cx)
+                .with_texts(block_texts(&paper))
+                .with_links(cites.list)
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn para(id: &str, spans: Vec<Span>) -> Block {
+        Block {
+            id: id.into(),
+            kind: BlockKind::Paragraph(spans),
+        }
+    }
+
+    /// Where the pointer first lands on citation `cite` in the text `selector`, scanning each
+    /// line from its left edge.
+    fn first_hit(
+        cx: &mut VisualTestContext,
+        view: &Entity<PaperView>,
+        selector: &'static str,
+        cite: usize,
+    ) -> gpui::Point<Pixels> {
+        let area = cx.debug_bounds(selector).expect("the text is drawn");
+        let mut y = area.top() + px(6.);
+        while y < area.bottom() {
+            let mut x = area.left() + px(0.5);
+            while x < area.right() {
+                cx.simulate_mouse_move(point(x, y), None, Modifiers::none());
+                if view.read_with(cx, |v, _| v.cites.hover) == Some(cite) {
+                    return point(x, y);
+                }
+                x += px(1.);
+            }
+            y += px(15. * 1.55);
+        }
+        panic!("citation {cite} has no glyphs in {selector}");
+    }
+
+    /// Checks that each paragraph's node sits on the first glyphs of its marker; returns how many
+    /// paragraphs have the marker start on a later line.
+    fn nodes_sit_on_their_markers(
+        cx: &mut TestAppContext,
+        words: std::ops::Range<usize>,
+        marker: &str,
+    ) -> usize {
+        let mut blocks: Vec<Block> = words
+            .map(|n| {
+                para(
+                    &format!("p{n}"),
+                    vec![
+                        text(&"word ".repeat(n)),
+                        cite("bib.b1", marker),
+                        text(" tail"),
+                    ],
+                )
+            })
+            .collect();
+        blocks.push(reference("bib.b1", "[22]", "body"));
+        let count = blocks.len() - 1;
+        let (view, cx) = open_doc(cx, blocks);
+        let mut later = 0;
+        for k in 0..count {
+            let selector: &'static str = Box::leak(format!("text-{k}-0").into_boxed_str());
+            let name: &'static str = Box::leak(format!("citation-link-{k}").into_boxed_str());
+            let top = cx.debug_bounds(selector).expect("the text is drawn").top();
+            let hit = first_hit(cx, &view, selector, k);
+            let node = cx.debug_bounds(name).expect("a node for it");
+            // The node is where the first glyphs are: on their line, starting at them.
+            assert!(
+                node.top() <= hit.y && hit.y < node.bottom(),
+                "{k}: {node:?} {hit:?}"
+            );
+            assert!(
+                (node.left() - hit.x).abs() <= px(4.),
+                "{k}: {node:?} {hit:?}"
+            );
+            later += usize::from(hit.y > top + px(23.));
+        }
+        later
+    }
+
+    #[gpui::test]
+    fn the_link_node_starts_where_the_marker_starts_even_at_a_soft_wrap(cx: &mut TestAppContext) {
+        // One line holds about 16 words, so these markers start the first or the second line.
+        assert!(nodes_sit_on_their_markers(cx, 13..20, "Smith") > 0);
+    }
+
+    #[gpui::test]
+    fn the_link_node_of_a_marker_across_a_wrap_starts_on_its_first_part(cx: &mut TestAppContext) {
+        let marker = "alpha beta gamma delta epsilon zeta eta theta";
+        nodes_sit_on_their_markers(cx, 11..19, marker);
     }
 }
