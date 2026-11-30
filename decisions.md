@@ -31,7 +31,8 @@ cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
 
 Phase 1, tasks 2 and 3. Citation markers that lead to a reference in the paper are links on
 screen: a hand, a text preview, a click that opens the reference's link and a double-click that
-jumps to it. Keyboard use and animated jumps come in later tasks.
+jumps to it. Task 5 added the smooth jump, the flash and the way back (L9 to L11). Keyboard use
+comes in a later task.
 
 ### L1. A hit counts only over the glyphs, and each event reports its own hit
 - **Chose:** each text with citations hit-tests its own layout on every mouse move, press and
@@ -87,10 +88,12 @@ jumps to it. Keyboard use and animated jumps come in later tasks.
   citation with no text selected, opens its source once the system double-click time has passed
   (a gpui `Task`, so dropping it cancels). A press, a drag, a scroll, a zoom, a jump, or another
   paper opening (or going back to the start screen) cancels it. The second press of a
-  double-click on a citation goes to its reference with `go_to(target + 1)` (`target` is the
-  resolved link's block, never a label lookup) and selects no word; the third press is a normal
-  triple-click. A drag is "any text got selected", as text selection already decides, or, in table cells (which can't be selected), a move of more than 4 px with the button held; a right press only ends a preview and a pending open; middle
-  presses never open or jump. On an unresolved citation clicks select as before.
+  double-click on a citation jumps to its reference (L9; `target` is the resolved link's block,
+  never a label lookup) and selects no word; the third press is a normal triple-click. A drag is
+  "any text got selected", as text selection already decides, or, on any citation, a move of more
+  than 4 px with the button held (table cells can't be selected). A right press only ends a preview
+  and a pending open; middle presses never open or jump. On an unresolved citation clicks select as
+  before.
 - **Alternatives:** open at once (a double-click would open then jump); a click that opens while the
   pointer still moves (selection already says what a drag is).
 - **Undo:** stop calling `Cites::pressed` and `released` in `PaperView`.
@@ -108,6 +111,40 @@ jumps to it. Keyboard use and animated jumps come in later tasks.
 - **Alternatives:** an "Open source" button in the preview (built, then removed to keep to the spec);
   gpui_web's `open_url`.
 - **Undo:** change `system::open_url`.
+
+### L9. A jump is placed again in every frame, by the list itself
+- **Chose:** each frame of the 250 ms jump sends the list to the reference's row, and a `canvas` in
+  that row asks for the place it wants with `request_autoscroll`. The list measures the rows above
+  and moves before anything is painted, so unmeasured rows don't matter and no frame shows a wrong
+  place. From below, the jump starts where the reference is, but at most half a view from its final
+  place; from above, it starts with the reference at the top of the view. Either way the text only
+  moves towards its final place.
+- **Cost:** the rows are laid out twice per frame during the jump (frame times not measured). gpui
+  doesn't drop the first pass's accessibility nodes, and a repeated one panics in debug builds, so
+  the citations' link nodes are left out of those frames and come back in the next one.
+- **Alternatives:** `ListState::measure_all` (lays out the whole paper on opening, and again on each
+  zoom or change of width); `scroll_by` after the first frame (more state, and it needs the end of
+  the paper worked out separately).
+- **Undo:** call `go_to(item)` instead of `jump(item)` in `PaperView::press`.
+
+### L10. Flash, pill and Back
+- **Chose:** the flash starts with the jump (the reference is in sight from the first frame), so it
+  ends 1.5 s after the double-click. The "Back to text" pill is shown for 10 s after a jump, while
+  there is somewhere to return to. Going back is instant and ends the flash. ⌘[, ‹ Back and the
+  browser page's Back button try the paper's saved places before the previous paper (P14). Places
+  are list offsets kept in `PaperView`, so opening another paper clears them.
+- **Alternatives:** starting the flash when the scroll ends (gone 1.75 s after the double-click);
+  scrolling smoothly on the way back (the spec asks only for a return).
+- **Undo:** remove the `back_to_text` call in `Reader::back`, or `jump_flash` and `back_pill` from
+  `PaperView`'s render.
+
+### L11. Reduced motion is read at launch and when the window becomes active
+- **Chose:** `main.rs` passes `system::reduce_motion()` to `cx.set_reduce_motion`, and the rest of
+  the app reads `cx.reduce_motion()`. On the Mac it is `NSWorkspace` (objc2-app-kit features
+  `NSWorkspace` and `NSAccessibility`), in the browser `matchMedia` (web-sys feature
+  `MediaQueryList`). Neither adds a crate.
+- **Alternatives:** listening for changes (more code; the setting is changed in another app).
+- **Undo:** remove the two `set_reduce_motion` calls in `main.rs`.
 
 ## 2026-11-29: projects, zoom, canvas and Claude Code (planned)
 

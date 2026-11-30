@@ -341,3 +341,11 @@ Agents and branches (all start from `try/math`):
 - Files: `crates/app/src/citations.rs`, `system.rs`, `paper_view.rs`, `reader.rs`, `web_shell.rs`, `main.rs`, `crates/app/index.html`, `crates/app/web/shell.js`, `decisions.md`.
 - Not verified: Chrome or Safari (the tab may be blocked as a popup), VoiceOver, anything on screen.
 - Fix round 1: a drag in a table-cell citation (more than 4 px) no longer opens its source, a right press ends the preview and a pending open, and the Llama 2 and timer-lifetime tests were removed; decisions.md L4 and L7 updated.
+
+## citations · try/phase-1 · jump, flash and return
+
+- A double-click on a citation now scrolls to its reference in 250 ms (a third of the way down, or as near as the paper's ends allow) and flashes it. ⌘[, ‹ Back, the web page's Back button and a "Back to text" pill (10 s) return to where the jump started; with nothing to return to, Back works as before. With reduced motion, the jump is instant and the highlight stays 1 s. New `crates/app/src/jump.rs`; `decisions.md` L9 to L11, and L7 corrected (the 4 px drag limit is for every citation).
+- `PaperView::text_moved` now ends a running jump as well as calling `Cites::text_moved`; call it, not the one on `Cites`, when text moves. During a jump, rows have no citation link nodes (`Paint::links`), because gpui lays them out twice (L9).
+- Crates: none added. `objc2-app-kit` gets `NSWorkspace` and `NSAccessibility`, `web-sys` gets `MediaQueryList`; `cargo tree` is the same as before on both targets.
+- Files: `crates/app/src/jump.rs`, `paper_view.rs`, `reader.rs`, `system.rs`, `main.rs`, `citations.rs` (tests), `crates/app/Cargo.toml`, `README.md`, `decisions.md`.
+- Not verified: anything on screen (Mac, Chrome or Safari), VoiceOver, the system settings for reduced motion, frame times during a jump.
