@@ -167,6 +167,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "math",
+ "objc2-app-kit 0.3.2",
  "store",
  "thiserror 2.0.21",
  "tokio",

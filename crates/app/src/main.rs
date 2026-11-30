@@ -8,6 +8,7 @@ mod load;
 mod paper_view;
 mod perf;
 mod reader;
+mod system;
 mod text_field;
 mod theme;
 mod tokio_bridge;
