@@ -223,6 +223,8 @@ pub struct Cites {
     /// again until the pointer moves off it with no button held, or the hover is reset; a drag
     /// from the press clears the hover but not this.
     dismissed: Option<usize>,
+    /// Where that marker was drawn, so it counts as new if it moves.
+    dismissed_at: Option<Target>,
     /// Waits out [`DELAY`] over `hover`; dropping it cancels the wait.
     wait: Option<Task<()>>,
     /// The citation whose preview is open, and the spot on its line the preview hangs from.
@@ -288,7 +290,10 @@ impl Cites {
     /// change is made after the frame, and only when there is something to forget, so a frame
     /// never asks for another.
     pub fn watch(&self, cx: &mut Context<PaperView>) -> AnyElement {
-        let watched: Vec<Target> = self.hover_at.into_iter().chain(self.open_at).collect();
+        let watched: Vec<Target> = [self.hover_at, self.open_at, self.dismissed_at]
+            .into_iter()
+            .flatten()
+            .collect();
         let (frame, view) = (self.frame.clone(), cx.weak_entity());
         canvas(
             |_, _, _| (),
@@ -358,6 +363,7 @@ impl Cites {
         let hover = hit.filter(|i| *i < self.list.len());
         if hover != self.dismissed {
             self.dismissed = None;
+            self.dismissed_at = None;
         }
         // The marker is followed by the text it's drawn in, which can change under the pointer.
         self.hover_at = seen.map(|seen| seen.target).filter(|_| hover.is_some());
@@ -425,6 +431,7 @@ impl Cites {
     pub fn close(&mut self, cx: &mut Context<PaperView>) -> bool {
         self.wait = None;
         self.dismissed = self.hover;
+        self.dismissed_at = self.hover_at;
         self.dismiss(cx)
     }
 
@@ -1874,5 +1881,27 @@ pub(crate) mod tests {
         arrive(cx, &view, &wanted);
         wait(cx, 400);
         assert_eq!(open_preview(cx, &view), None);
+    }
+
+    #[gpui::test]
+    fn a_dismissed_citation_that_moves_is_a_new_one(cx: &mut TestAppContext) {
+        let none = Modifiers::none();
+        let blocks = vec![equation(), cited("a"), reference("bib.b1", "[22]", "body")];
+        let (view, wanted, cx) = open_with_formulas(cx, blocks);
+        let start = line_start(cx, "text-1-0");
+        let on = rest_on(cx, &view, start, 0);
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), Some(0));
+        // Press on it (the card closes), then the text moves while the button is down.
+        cx.simulate_mouse_down(on, MouseButton::Left, none);
+        cx.simulate_mouse_move(on + point(px(1.), px(0.)), MouseButton::Left, none);
+        arrive(cx, &view, &wanted);
+        cx.simulate_mouse_up(on, MouseButton::Left, none);
+        // The pointer goes straight to where the citation is now.
+        let moved = line_start(cx, "text-1-0");
+        cx.simulate_mouse_move(point(on.x, moved.y), None, none);
+        assert_eq!(view.read_with(cx, |v, _| v.cites.hover), Some(0));
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), Some(0));
     }
 }
