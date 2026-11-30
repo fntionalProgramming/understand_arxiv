@@ -212,7 +212,7 @@ fn id_len(s: &str) -> Option<usize> {
 fn doi(text: &str) -> Option<String> {
     let doi = ["doi:", "doi.org/"].iter().find_map(|marker| {
         after_markers(text, marker).find_map(|rest| {
-            let token = rest.trim_start().split_whitespace().next()?;
+            let token = rest.split_whitespace().next()?;
             let doi = token.trim_end_matches([
                 '.', ',', ';', ':', ')', ']', '}', '"', '\'', '`', '’', '”', '‘', '“', '»', '«',
             ]);
