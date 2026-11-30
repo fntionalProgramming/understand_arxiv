@@ -105,6 +105,8 @@ pub struct Marker {
     pub cite: usize,
     /// The marker starts in this text (a marker over several words has one first word).
     pub first: bool,
+    /// The marker goes on in the next word, so this word's whole box is part of it.
+    pub open_end: bool,
     pub name: SharedString,
 }
 
@@ -1413,5 +1415,27 @@ pub(crate) mod tests {
         rest_on(cx, &view, start, 0);
         wait(cx, 400);
         assert_eq!(open_preview(cx, &view), Some(0));
+    }
+
+    #[gpui::test]
+    fn a_marker_over_several_words_has_no_gap_between_them_at_fractional_widths(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = open(cx);
+        // gpui rounds each word's box up, so a word's box is a little wider than its glyphs.
+        for zoom in [0.1, 0.2, 0.3] {
+            view.update(cx, |v, cx| v.zoom(Some(zoom), cx));
+            cx.run_until_parked();
+            let start = line_start(cx, "text-1-0");
+            let mut seen = Vec::new();
+            let mut x = start.x;
+            while x < start.x + px(500.) {
+                cx.simulate_mouse_move(point(x, start.y), None, Modifiers::none());
+                seen.push(view.read_with(cx, |v, _| v.cites.hover));
+                x += px(0.25);
+            }
+            // The citation is one run; the last word's own slack and the empty end are not it.
+            assert_eq!(runs(&seen), [None, Some(2), None], "zoom +{zoom}");
+        }
     }
 }

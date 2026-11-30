@@ -66,6 +66,7 @@ impl Rich {
                     bytes,
                     cite,
                     first: spot.range.start >= at,
+                    open_end: spot.range.end > at + len,
                     name: spot.name.clone(),
                 }),
                 None => {
@@ -1863,19 +1864,20 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
         let markers: Vec<_> = rich
             .cites
             .iter()
-            .map(|m| (m.bytes.clone(), m.cite))
+            .map(|m| (m.bytes.clone(), m.cite, m.open_end))
             .collect();
         let (hit, layout) = (paint.hit.clone(), layout.clone());
         wrapper = wrapper.on_mouse_move(move |event, _, _| {
-            let found = layout
-                .index_for_position(event.position)
-                .ok()
-                .and_then(|ix| {
-                    markers
-                        .iter()
-                        .find(|(bytes, _)| bytes.contains(&ix))
-                        .map(|(_, cite)| *cite)
-                });
+            // Words are boxes rounded up to whole pixels, so inside a marker the space after a
+            // word's glyphs still counts, as long as the marker goes on in the next word.
+            let inside = layout.bounds().contains(&event.position);
+            let found = markers.iter().find_map(|(bytes, cite, open_end)| {
+                let over = match layout.index_for_position(event.position) {
+                    Ok(ix) => bytes.contains(&ix),
+                    Err(ix) => *open_end && inside && ix >= bytes.start,
+                };
+                over.then_some(*cite)
+            });
             // The line box under the pointer, for the preview to hang from.
             let (area, height) = (layout.bounds(), layout.line_height());
             let row = ((event.position.y - area.top()) / height).floor();
