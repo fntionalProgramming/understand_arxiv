@@ -55,46 +55,75 @@ click, the jump and opening a reference's link come in later tasks.
 - **Undo:** remove the `when(pointing)` line in `PaperView::render`.
 
 ### L3. The preview waits 400 ms, and 300 ms of grace lets the pointer reach it
-- **Chose:** 400 ms on one citation opens the preview (timed with gpui's background executor, so
-  tests move the clock). It hangs from the line the pointer is on: below it, above it where
-  there is no room, and inside the window with an 8 px margin, so it never covers the glyphs
-  under the pointer. It is at most 360 px wide and eight lines of text. Moving to another
-  citation restarts the wait; a redraw or a move inside the same citation doesn't. Leaving the
-  citation, the paper or the preview starts a **300 ms** grace time; entering the preview cancels
-  it; crossing another citation neither ends it early nor restarts it.
-- **What closes it at once (no grace time):** Esc, wherever the keyboard focus is; a press with
-  any button anywhere outside the preview (the paper, the margins, the toolbar and the panels);
-  the pointer leaving the window, however it got there; scrolling by wheel, keys or the
-  automatic scroll; a jump to another place (`go_to`); zooming; and opening or closing the
-  contents or notes panel. A press inside the preview never closes it.
-- **Hover after closing:** Esc and a press keep the hover, so the preview doesn't open again
-  while the pointer stays on the same citation; scrolling, a jump, zoom, the panels and leaving
-  the window forget it (and the wait), and the next real move works it out again.
-- **Esc ruling:** while a preview is open, Esc closes it, wherever the focus is, and does nothing
-  else that time (an open note keeps its text; a second Esc cancels it as before). With no
-  preview open, Esc works exactly as before. It is a keystroke interceptor, not a paper key
-  binding, because the focus can be in the note field or nowhere.
+- **Opens:** after 400 ms with the pointer on one marker that has a reference (timed with gpui's
+  background executor, so tests move the clock). Not while a mouse button is held for a drag, and
+  not for the marker whose card a press or Esc just closed (see "After closing"). Moving to
+  another marker restarts the wait; a redraw or a move inside the same marker doesn't.
+- **Size and place:** it hangs from the line of text the pointer is on: below it, or above it
+  where there is more room, never over the glyphs under the pointer, inside the window with an
+  8 px margin. It is at most 360 px wide. Its height is at most the roomier side of the line less
+  12 px. The label is one line, ending in "…" if it is too long; the text shows whole 20 px lines,
+  at most eight. **If that room can't hold the label and one line of text (about 66 px with a
+  label, 46 without), no card opens** (in a very short window); nothing is then
+  covered or cut off.
+- **Grace time:** leaving the marker, the paper or the card starts **300 ms**; entering the card
+  cancels it; crossing another marker neither ends it early nor restarts it. Leaving by the
+  toolbar or a panel starts it as well.
+- **Closes at once, with no grace time:**
+  - Esc, wherever the keyboard focus is (a keystroke interceptor in the app, so the note field
+    and a window with no focus count). On the web the page's link field has the keyboard and the
+    app never hears its Esc, so a page-level `keydown` listener (`web/shell.js`, deciding in
+    `web/escape.js`) calls `close_card`, which takes the same path (`PaperView::close_preview`).
+    It skips events that were already handled, ones from gpui's hidden textarea, and an Esc that
+    ends an IME composition. With a card open Esc does nothing else; with none open it goes on as
+    before, except that a wait still running is dropped.
+  - A press with any button anywhere outside the card: the paper, margins, toolbar, panels.
+    A press inside the card never closes it.
+  - The pointer leaving the window, however it got there.
+  - Scrolling by wheel, keys or the automatic scroll; a jump (`go_to`); zooming; opening or
+    closing the contents or notes panel.
+- **When the hover is cleared (and the wait, and the card):** on scrolling, a jump, zoom, a side
+  panel, the pointer leaving the window, and whenever the marker under the pointer, the marker
+  of the open card or the dismissed marker is drawn somewhere else or not drawn in a frame (a
+  formula arriving, a resize, figures loading). Each drawn marker is a citation plus the text it
+  is drawn in; the texts record where they are each frame and a watcher after the paper checks
+  those, and resets after the frame, never during it. A redraw that moves nothing under the
+  pointer, or a formula below it or after another copy of the same citation, changes nothing.
+- **After closing:** Esc and a press keep the hover and remember the marker as dismissed. It
+  doesn't open again through the click's own drag (a drag clears the hover, not this) until the
+  pointer moves off it with no button held, or the hover is reset (which includes it moving).
+- **Esc ruling:** while a card is open, Esc closes it, wherever the focus is, and does nothing
+  else that time (an open note keeps its text; a second Esc cancels it as before).
 - **Alternatives:** 200 ms grace (too short to cross the gap at a normal speed); 500 ms (the
-  preview lingers over text the reader has moved on from); closing as soon as the paper is
-  unhovered (entering the preview unhovers the paper, so it could never be reached); a binding on
-  the paper's key context (it never sees Esc in the note field or without focus); `on_mouse_exit`
-  (needs the element to be hovered, which it isn't after a key press or from the toolbar).
-- **Why a flag:** the paper's and the preview's hover events can arrive in either order; the
-  preview sets `over_preview` and the paper's "left" handler checks it, so the order doesn't
-  matter. Both use `InputModalityIndependent`, since a key press would otherwise clear hover
-  under a still pointer.
-- **Undo:** change `DELAY` and `GRACE` in `citations.rs`; remove `watch_escape` for Esc.
-- **Limit:** in a window shorter than about 480 px neither side has room for a card of eight
-  lines (about 230 px), so it snaps to an edge and can cover the citation.
+  card lingers over text the reader has moved on from); closing as soon as the paper is
+  unhovered (entering the card unhovers the paper, so it could never be reached); a binding on
+  the paper's key context (it never sees Esc in the note field or without focus);
+  `on_mouse_exit` (needs the element to be hovered, which it isn't after a key press or from the
+  toolbar); a fixed card height (it covered the citation in windows under about 450 px tall).
+- **Why a flag:** the paper's and the card's hover events can arrive in either order; the card
+  sets `over_preview` and the paper's "left" handler checks it, so the order doesn't matter.
+  Both use `InputModalityIndependent`, since a key press would otherwise clear hover under a
+  still pointer.
+- **Undo:** change `DELAY` and `GRACE` in `citations.rs`; remove `watch_escape` for Esc, and the
+  `keydown` listener in `web/shell.js` for the web.
+- **Not verified:** the web's Esc path in a browser (steps are in the fix round report).
 
 ### L4. The preview isn't a dialog and has no catalog key
-- **Chose:** a small card with the reference's label and text (eight lines at most). It does not
-  take focus, so the keyboard stays on the paper. It blocks the mouse for what's under it but
-  still lets the wheel through (which then closes it).
+- **Chose:** a small card with the reference's label and text. It does not take focus, so the
+  keyboard stays on the paper. It blocks the mouse for what's under it but still lets the wheel
+  through (which then closes it).
 - **Alternatives:** a modal or side panel (`dialog.*`: it interrupts, takes focus and needs a
-  click to close, too heavy for a glance at a reference); gpui's `tooltip` (no delay control, and
-  the pointer can't enter it to read a long reference); expanding the reference inline (moves the
-  text the reader is reading).
+  click to close, too heavy for a glance at a reference); expanding the reference inline (moves
+  the text the reader is reading); gpui's tooltip (below).
+- **gpui's tooltip, and why not (read in `elements/div.rs`):** it has `tooltip_show_delay` (we
+  could set 400 ms) and `hoverable_tooltip` (the pointer can enter the card). But a tooltip
+  belongs to one element's whole box, and a marker is a range of characters inside a text, drawn
+  by gpui as one `StyledText` (or one box per word in a flow); the tooltip would show over the
+  whole paragraph, not over the marker's glyphs, unless every marker were split into its own
+  element (which would give up the text layout that selection and wrapping use, A4). Its hide
+  delay after leaving is a fixed 500 ms (`HOVERABLE_TOOLTIP_HIDE_DELAY`), not our 300 ms, and it
+  has no hook for Esc, a press, a scroll, the drag rule or the placement above. So it isn't a
+  better fit as the text is drawn today; it could be if citations ever become their own elements.
 - **Catalog:** `ui-ux-dialog` and `ui-ux-passive` have no key for a hover preview (`dialog.*` are
   modal or side panels; `chart.tooltip` is for charts). No key was invented; the preview needs one
   in the suite's catalog before it can be named there.
