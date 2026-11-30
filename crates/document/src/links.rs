@@ -160,7 +160,12 @@ fn after_markers<'a>(text: &'a str, marker: &'a str) -> impl Iterator<Item = &'a
     let hits: Vec<usize> = lower
         .match_indices(marker)
         .map(|(i, _)| i)
-        .filter(|&i| i == 0 || !text.as_bytes()[i - 1].is_ascii_alphanumeric())
+        .filter(|&i| {
+            !text[..i]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+        })
         .collect();
     hits.into_iter().map(move |i| &text[i + marker.len()..])
 }
@@ -212,7 +217,13 @@ fn id_len(s: &str) -> Option<usize> {
 fn doi(text: &str) -> Option<String> {
     let doi = ["doi:", "doi.org/"].iter().find_map(|marker| {
         after_markers(text, marker).find_map(|rest| {
-            let token = rest.split_whitespace().next()?;
+            // Only `doi:` may be followed by a space.
+            let rest = if *marker == "doi:" {
+                rest.trim_start()
+            } else {
+                rest
+            };
+            let token = rest.split(char::is_whitespace).next()?;
             let doi = token.trim_end_matches([
                 '.', ',', ';', ':', ')', ']', '}', '"', '\'', '`', '’', '”', '‘', '“', '»', '«',
             ]);
@@ -572,6 +583,33 @@ mod tests {
         assert_eq!(src("HP Labs/2001.1234"), None);
         assert_eq!(src("http://x.com/labs/reports/1234567"), None);
         assert_eq!(src("xarXiv:1706.03762"), None);
+    }
+
+    #[test]
+    fn a_non_ascii_letter_is_not_a_boundary_but_punctuation_is() {
+        for t in [
+            "éarXiv:1706.03762",
+            "éabs/1706.03762",
+            "édoi:10.1038/nature14539",
+            "édoi.org/10.1038/nature14539",
+            "ßarXiv:1706.03762",
+        ] {
+            assert_eq!(src(t), None, "{t}");
+        }
+        assert_eq!(arxiv("–arXiv:1706.03762").as_deref(), Some("1706.03762"));
+        assert_eq!(
+            doi_of("“doi:10.1038/nature14539”").as_deref(),
+            Some("10.1038/nature14539")
+        );
+    }
+
+    #[test]
+    fn only_doi_colon_allows_a_space_before_the_doi() {
+        assert_eq!(src("doi.org/ 10.1038/nature14539"), None);
+        assert_eq!(
+            doi_of("DOI: 10.1038/nature14539").as_deref(),
+            Some("10.1038/nature14539")
+        );
     }
 
     #[test]
