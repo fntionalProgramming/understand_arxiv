@@ -1773,7 +1773,8 @@ impl Render for PaperView {
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .child(paper),
+                            .child(paper)
+                            .children(self.back_pill(theme, cx)),
                     ),
             )
             .when(self.notes_open, |row| {

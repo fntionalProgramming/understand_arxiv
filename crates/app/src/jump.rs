@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Bounds, Context, ListOffset, Pixels, Size, Task, Window, canvas, div, point,
+    AnyElement, Bounds, Context, ListOffset, Pixels, Role, Size, Task, Window, canvas, div, point,
     prelude::*, px,
 };
 use web_time::Instant;
@@ -19,6 +19,8 @@ const GLIDE: Duration = Duration::from_millis(250);
 /// The flash stays at full strength, then fades.
 const HOLD: Duration = Duration::from_millis(300);
 const FADE: Duration = Duration::from_millis(1200);
+/// How long "Back to text" is shown after a jump.
+const PILL: Duration = Duration::from_secs(10);
 
 /// The jumps in the open paper. Opening another paper makes a new view, with none.
 #[derive(Default)]
@@ -28,7 +30,9 @@ pub struct Jumps {
     glide: Option<Glide>,
     /// The reference (list item) that flashes, and since when.
     flash: Option<(usize, Instant)>,
-    /// Ends the flash. The next jump replaces it.
+    /// The "Back to text" pill is shown, if there is somewhere to return to.
+    pill: bool,
+    /// Ends the flash, then the pill. The next jump replaces it.
     timer: Option<Task<()>>,
 }
 
@@ -132,10 +136,18 @@ impl PaperView {
             from,
         });
         self.jumps.flash = Some((item, started));
+        self.jumps.pill = true;
         self.jumps.timer = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(HOLD + FADE).await;
+            let flash = HOLD + FADE;
+            cx.background_executor().timer(flash).await;
             this.update(cx, |view, cx| {
                 view.jumps.flash = None;
+                cx.notify();
+            })
+            .ok();
+            cx.background_executor().timer(PILL - flash).await;
+            this.update(cx, |view, cx| {
+                view.jumps.pill = false;
                 cx.notify();
             })
             .ok();
@@ -184,12 +196,44 @@ impl PaperView {
         let elapsed = cx.background_executor().now() - started;
         Some((item, flash_opacity(elapsed)))
     }
+
+    /// The "Back to text" button at the bottom of the paper. Only the button itself takes clicks;
+    /// the wheel scrolls through it.
+    pub fn back_pill(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.jumps.pill || self.jumps.places.is_empty() {
+            return None;
+        }
+        let button = div()
+            .id("back-to-text")
+            .debug_selector(|| "back-to-text".into())
+            .role(Role::Button)
+            .aria_label("Back to text")
+            .px_3()
+            .py_1()
+            .rounded_full()
+            .border_1()
+            .border_color(theme.divider)
+            .bg(theme.surface)
+            .shadow_md()
+            .text_sm()
+            .text_color(theme.accent)
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.divider))
+            .block_mouse_except_scroll()
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.back_to_text(cx);
+            }))
+            .child("Back to text");
+        let row = div().absolute().bottom_4().left_0().right_0();
+        let row = row.flex().justify_center().child(button);
+        Some(row.into_any_element())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use document::BlockKind;
-    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 
     use super::*;
     use crate::citations::tests::{open_paper, wait};
@@ -254,5 +298,27 @@ mod tests {
         assert!(cx.debug_bounds("reference-flash").is_some());
         wait(cx, 1500);
         assert!(cx.debug_bounds("reference-flash").is_none());
+    }
+
+    #[gpui::test]
+    fn the_pill_leads_back_and_is_gone_after_10_s(cx: &mut TestAppContext) {
+        let (view, item, cx) = llama(cx);
+        let start = view.read_with(cx, |v, _| v.list.logical_scroll_top());
+        view.update(cx, |v, cx| v.jump(item, cx));
+        cx.run_until_parked();
+        let pill = cx.debug_bounds("back-to-text").expect("a pill");
+        cx.simulate_click(pill.center(), Modifiers::none());
+        assert_eq!(
+            view.read_with(cx, |v, _| v.list.logical_scroll_top()),
+            start
+        );
+        assert!(cx.debug_bounds("back-to-text").is_none());
+
+        view.update(cx, |v, cx| v.jump(item, cx));
+        wait(cx, 1500);
+        wait(cx, 8499);
+        assert!(cx.debug_bounds("back-to-text").is_some());
+        wait(cx, 1);
+        assert!(cx.debug_bounds("back-to-text").is_none());
     }
 }
