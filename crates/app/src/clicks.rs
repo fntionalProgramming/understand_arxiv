@@ -34,11 +34,6 @@
 //! if any text was selected the release is a drag and opens nothing; movement that stays on the
 //! same character selects nothing, so it is still a click. Text that can't be selected (a table
 //! cell) has no drag, only the same-citation check.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the paper wires the rules in the next commit")
-)]
-
 use gpui::MouseButton;
 
 /// What the paper does with a press besides what a press always does (focus, selection).
@@ -272,5 +267,263 @@ mod tests {
             assert_eq!(clicks.state(), State::Idle);
             assert_eq!(clicks.fire(1), None);
         }
+    }
+}
+
+/// The rules at work in a window, with real events. Every open is counted: gpui's test platform
+/// keeps only the last link.
+#[cfg(test)]
+pub(crate) mod flow {
+    use std::time::Duration;
+
+    use document::{Block, BlockKind, Span};
+    use gpui::{
+        Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
+        TestAppContext, VisualTestContext, point, px,
+    };
+
+    use crate::{
+        citations::tests::{line_start, open_paper, open_preview, paper, rest_on, wait},
+        paper_view::PaperView,
+        system::tests::{INTERVAL, OPENED},
+    };
+
+    pub(crate) const B1: &str = "https://example.org/b1";
+    const B2: &str = "HTTPS://EXAMPLE.ORG/b2";
+
+    /// The test paper with a link in each of its two references (citations 0 and 3 lead to the
+    /// first, 1, 2, 4 and 5 to the second).
+    pub(crate) fn linked() -> store::Paper {
+        let mut paper = paper();
+        for (block, href) in [(4, B1), (5, B2)] {
+            let BlockKind::Reference { spans, .. } = &mut paper.doc.blocks[block].kind else {
+                panic!("block {block} is a reference");
+            };
+            spans.push(Span::Url {
+                href: href.into(),
+                text: "link".into(),
+            });
+        }
+        // A heading at the end gives the paper a contents panel, without moving any block.
+        paper.doc.blocks.push(Block {
+            id: "S9".into(),
+            kind: BlockKind::Heading {
+                level: 1,
+                number: Some("9".into()),
+                spans: vec![Span::Text("Last".into())],
+            },
+        });
+        paper
+    }
+
+    fn press(cx: &mut VisualTestContext, at: Point<Pixels>, button: MouseButton, count: usize) {
+        cx.simulate_event(MouseDownEvent {
+            position: at,
+            modifiers: Modifiers::none(),
+            button,
+            click_count: count,
+            first_mouse: false,
+        });
+    }
+
+    fn release(cx: &mut VisualTestContext, at: Point<Pixels>, button: MouseButton, count: usize) {
+        cx.simulate_event(MouseUpEvent {
+            position: at,
+            modifiers: Modifiers::none(),
+            button,
+            click_count: count,
+        });
+    }
+
+    pub(crate) fn click(cx: &mut VisualTestContext, at: Point<Pixels>) {
+        press(cx, at, MouseButton::Left, 1);
+        release(cx, at, MouseButton::Left, 1);
+    }
+
+    /// The links opened so far, forgotten after.
+    fn opened() -> Vec<String> {
+        OPENED.with(|log| std::mem::take(&mut *log.borrow_mut()))
+    }
+
+    /// Waits out everything a click could still do, then says what was opened.
+    pub(crate) fn opens(cx: &mut VisualTestContext) -> Vec<String> {
+        wait(cx, 5000);
+        opened()
+    }
+
+    fn rest_in(
+        cx: &mut VisualTestContext,
+        view: &Entity<PaperView>,
+        text: &'static str,
+        cite: usize,
+    ) -> Point<Pixels> {
+        let start = line_start(cx, text);
+        rest_on(cx, view, start, cite)
+    }
+
+    fn first_citation(
+        cx: &mut TestAppContext,
+    ) -> (Entity<PaperView>, &mut VisualTestContext, Point<Pixels>) {
+        let (view, cx) = open_paper(cx, linked(), |_| {});
+        let on = rest_in(cx, &view, "text-0-0", 0);
+        (view, cx, on)
+    }
+
+    #[gpui::test]
+    fn a_click_opens_the_source_once_when_the_interval_ends_and_not_before(
+        cx: &mut TestAppContext,
+    ) {
+        let (_view, cx, on) = first_citation(cx);
+        click(cx, on);
+        wait(cx, 499);
+        assert!(opened().is_empty(), "the interval is 500 ms");
+        wait(cx, 1);
+        assert_eq!(opened(), [B1]);
+        assert!(opens(cx).is_empty(), "once");
+    }
+
+    #[gpui::test]
+    fn the_time_to_wait_is_the_systems_double_click_time(cx: &mut TestAppContext) {
+        INTERVAL.set(Duration::from_millis(250));
+        let (_view, cx, on) = first_citation(cx);
+        click(cx, on);
+        wait(cx, 249);
+        assert!(opened().is_empty());
+        wait(cx, 1);
+        assert_eq!(opened(), [B1]);
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_citation_never_brings_its_card_back(cx: &mut TestAppContext) {
+        let (view, cx, on) = first_citation(cx);
+        click(cx, on);
+        cx.simulate_mouse_move(on + point(px(1.), px(0.)), None, Modifiers::none());
+        wait(cx, 3000);
+        assert_eq!(open_preview(cx, &view), None);
+        assert_eq!(opened(), [B1]);
+    }
+
+    #[gpui::test]
+    fn a_second_press_that_counts_as_a_new_click_is_a_new_click(cx: &mut TestAppContext) {
+        let (_view, cx, on) = first_citation(cx);
+        click(cx, on);
+        wait(cx, 500);
+        assert_eq!(opened(), [B1]);
+        // The system said count 1 again: too late to be a double-click, so a click of its own.
+        click(cx, on);
+        wait(cx, 499);
+        assert!(opened().is_empty());
+        wait(cx, 1);
+        assert_eq!(opened(), [B1]);
+    }
+
+    #[gpui::test]
+    fn a_second_click_before_the_first_one_opens_replaces_it(cx: &mut TestAppContext) {
+        let (_view, cx, on) = first_citation(cx);
+        click(cx, on);
+        wait(cx, 300);
+        click(cx, on);
+        // The first would have opened at 500 ms; only the second does, at 300 + 500.
+        wait(cx, 499);
+        assert!(opened().is_empty());
+        wait(cx, 1);
+        assert_eq!(opened(), [B1]);
+    }
+
+    #[gpui::test]
+    fn a_double_click_and_the_clicks_after_it_open_nothing(cx: &mut TestAppContext) {
+        let (_view, cx, on) = first_citation(cx);
+        for count in [1, 2, 3] {
+            press(cx, on, MouseButton::Left, count);
+            release(cx, on, MouseButton::Left, count);
+        }
+        assert!(opens(cx).is_empty());
+    }
+
+    /// Counts what one gesture opens, in a fresh window each time.
+    fn gesture(
+        cx: &mut TestAppContext,
+        act: impl FnOnce(&mut VisualTestContext, Point<Pixels>),
+    ) -> usize {
+        let (_view, cx, on) = first_citation(cx);
+        act(cx, on);
+        opens(cx).len()
+    }
+
+    #[gpui::test]
+    fn another_press_with_any_button_anywhere_cancels_the_open(cx: &mut TestAppContext) {
+        let (_view, cx, on) = first_citation(cx);
+        let tool = cx
+            .debug_bounds("tool-note")
+            .expect("the toolbar is drawn")
+            .center();
+        let margin = point(px(2.), on.y);
+        let cases = [
+            ("left in a margin", margin, MouseButton::Left),
+            ("middle", on, MouseButton::Middle),
+            ("right", on, MouseButton::Right),
+            ("left on the toolbar", tool, MouseButton::Left),
+            ("right on the toolbar", tool, MouseButton::Right),
+        ];
+        for (name, at, button) in cases {
+            click(cx, on);
+            wait(cx, 100);
+            press(cx, at, button, 1);
+            release(cx, at, button, 1);
+            assert!(opens(cx).is_empty(), "{name}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_press_on_a_side_panel_cancels_the_open(cx: &mut TestAppContext) {
+        let (view, cx) = open_paper(cx, linked(), |_| {});
+        let panel = cx
+            .debug_bounds("toggle-contents")
+            .expect("the panel is drawn");
+        let on = rest_in(cx, &view, "text-0-0", 0);
+        click(cx, on);
+        wait(cx, 100);
+        press(cx, panel.center(), MouseButton::Left, 1);
+        assert!(opens(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_press_on_the_card_cancels_the_open_and_leaves_the_card(cx: &mut TestAppContext) {
+        let (view, cx, on) = first_citation(cx);
+        click(cx, on);
+        // Another citation's card opens 400 ms after the pointer gets there; the open is due
+        // at 500 ms.
+        let start = point(on.x + px(40.), on.y);
+        rest_on(cx, &view, start, 1);
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), Some(1));
+        let card = cx.debug_bounds("citation-preview").unwrap().center();
+        cx.simulate_mouse_move(card, None, Modifiers::none());
+        press(cx, card, MouseButton::Left, 1);
+        release(cx, card, MouseButton::Left, 1);
+        assert_eq!(open_preview(cx, &view), Some(1), "the card stays");
+        assert!(opens(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_middle_click_and_a_right_click_open_nothing(cx: &mut TestAppContext) {
+        for button in [MouseButton::Middle, MouseButton::Right] {
+            let n = gesture(cx, |cx, on| {
+                press(cx, on, button, 1);
+                release(cx, on, button, 1);
+            });
+            assert_eq!(n, 0, "{button:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_drag_over_the_citation_selects_text_and_opens_nothing(cx: &mut TestAppContext) {
+        let n = gesture(cx, |cx, on| {
+            let end = on + point(px(120.), px(0.));
+            press(cx, on, MouseButton::Left, 1);
+            cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+            release(cx, end, MouseButton::Left, 1);
+        });
+        assert_eq!(n, 0);
     }
 }

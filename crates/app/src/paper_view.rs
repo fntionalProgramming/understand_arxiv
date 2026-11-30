@@ -1180,7 +1180,7 @@ impl PaperView {
     /// The text position under a mouse press, if the press is on selectable text.
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        self.cites.pressed(cx);
+        self.cites.pressed(event.button, event.click_count, cx);
         self.drag_button = Some(event.button);
         let at = self.pointer.take();
         self.selection = match (at, event.click_count) {
@@ -1224,14 +1224,17 @@ impl PaperView {
         }
     }
 
-    fn release(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn release(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Only a press on the paper starts something to finish (releases elsewhere arrive too).
         let Some(button) = self.drag_button.take() else {
             return;
         };
         let started = self.drag_from.take();
+        // Any selected text makes this a drag, not a click, as text selection itself decides.
+        let selected = self.selection.is_some();
+        self.cites.released(button, selected, window, cx);
         let button = Some(button);
-        if self.selection.is_some() {
+        if selected {
             // A middle-button drag highlights directly (the spec's gesture); a tool marks too.
             match (button, self.tool) {
                 (Some(MouseButton::Middle), _) => self.mark(Mark::Highlight, cx),
@@ -1913,10 +1916,14 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
         // On a move, and on a press, which reports its own exact hit in the same event.
         let (hit, found) = (paint.hit.clone(), Rc::new(found));
         let (on_move, on_press) = (found.clone(), found);
-        let press_hit = hit.clone();
+        let (press_hit, release_hit) = (hit.clone(), hit.clone());
+        let on_release = on_press.clone();
         wrapper = wrapper
             .on_mouse_move(move |event, _, _| hit.set(on_move(event.position)))
-            .on_any_mouse_down(move |event, _, _| press_hit.set(on_press(event.position)));
+            .on_any_mouse_down(move |event, _, _| press_hit.set(on_press(event.position)))
+            .on_mouse_up(MouseButton::Left, move |event, _, _| {
+                release_hit.set(on_release(event.position))
+            });
     }
     let keys = rich.cites.iter().map(|m| (m.cite, m.part)).collect();
     wrapper

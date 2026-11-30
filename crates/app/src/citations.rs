@@ -12,11 +12,11 @@ use std::{
 use document::{BlockKind, Document, LinkKind, resolve_links, source_url};
 use gpui::{
     Anchor, AnyElement, AvailableSpace, Bounds, Context, DispatchPhase, HoverListenerMode,
-    MouseButton, MouseDownEvent, MouseExitEvent, Pixels, Point, Role, SharedString, Subscription,
-    Task, TextLayout, Window, anchored, canvas, deferred, div, point, prelude::*, px,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseUpEvent, Pixels, Point, Role, SharedString,
+    Subscription, Task, TextLayout, Window, anchored, canvas, deferred, div, point, prelude::*, px,
 };
 
-use crate::{paper_view::PaperView, theme::Theme};
+use crate::{clicks::Clicks, paper_view::PaperView, system, theme::Theme};
 
 /// The reference a citation marker points to.
 pub struct Citation {
@@ -24,8 +24,7 @@ pub struct Citation {
     /// reference.
     pub label: SharedString,
     pub text: SharedString,
-    /// Where the reference can be read (`document::source_url`); task 3 opens it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Task 3 opens it"))]
+    /// Where the reference can be read (`document::source_url`); a click opens it.
     pub source: Option<SharedString>,
 }
 
@@ -263,6 +262,11 @@ struct Card {
 /// | grace ends | | | closed | | |
 /// | another paper opens | everything is dropped with the view, timers included | | | | |
 ///
+/// Clicks on a marker (`clicks.rs`) have their own table and state. The two work side by side: a
+/// press is heard by both (it closes the card and dismisses its marker here, and starts or ends a
+/// click there), and anything that moves the text (the "scroll, jump, zoom, panel change" row, a
+/// paper opening) also ends a click that is waiting to open. Neither's state depends on the other's.
+///
 /// Markers are compared by citation number: every drawn part of one citation (each word of a
 /// flow) is that citation, so moving between its words changes nothing.
 ///
@@ -435,6 +439,11 @@ pub struct Cites {
     wait: Option<Task<()>>,
     /// Counts down [`GRACE`]; dropping it cancels it.
     grace: Option<Task<()>>,
+    /// What a press and a release on a citation lead to (`clicks.rs`).
+    clicks: Clicks,
+    /// Waits out the double-click time after a click, then opens the source. Dropping it cancels
+    /// the open; it holds the view only weakly.
+    open: Option<Task<()>>,
     /// Whether the notes and contents panels were open when last drawn.
     panels: (bool, bool),
     /// Esc closes an open card wherever the focus is, before anything else sees the key.
@@ -615,11 +624,18 @@ impl Cites {
                         exits.update(cx, |view, cx| view.cites.reset(cx)).ok();
                     }
                 });
+                let releases = view.clone();
                 let view = view.clone();
                 window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture {
                         view.update(cx, |view, cx| view.cites.press_anywhere(cx))
                             .ok();
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        // As for a press: what an earlier event reported is not this release's.
+                        releases.update(cx, |view, _| view.cites.hit.take()).ok();
                     }
                 });
             },
@@ -665,11 +681,50 @@ impl Cites {
     }
 
     /// A press on the paper: closes the card, and the citation it landed on, hovered or not, is
-    /// remembered so its card doesn't open by itself.
-    pub fn pressed(&mut self, cx: &mut Context<PaperView>) {
+    /// remembered so its card doesn't open by itself. It may also start a click.
+    pub fn pressed(&mut self, button: MouseButton, count: usize, cx: &mut Context<PaperView>) {
         let pressed = self.take_hit().map(|seen| seen.target);
+        self.clicks.press(button, count, pressed.map(|t| t.cite));
         let act = self.rules.close_for(pressed);
         self.apply_stopping(act, cx);
+    }
+
+    /// The release that ends a press on the paper. After a click on a citation the double-click
+    /// time passes before its source opens, so a second click can jump instead.
+    pub fn released(
+        &mut self,
+        button: MouseButton,
+        selected: bool,
+        window: &mut Window,
+        cx: &mut Context<PaperView>,
+    ) {
+        let on = self.take_hit().map(|seen| seen.target.cite);
+        let Some(id) = self.clicks.release(button, on, selected) else {
+            return;
+        };
+        let wait = system::double_click_interval();
+        self.open = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |view, cx| view.cites.open_source(id, cx))
+                .ok();
+        }));
+    }
+
+    /// The wait of press `id` ended: opens the source of the citation it was on, if it has one.
+    fn open_source(&mut self, id: u64, cx: &mut Context<PaperView>) {
+        let Some(cite) = self.clicks.fire(id) else {
+            return;
+        };
+        self.open = None;
+        if let Some(url) = self.list.get(cite).and_then(|c| c.source.as_deref()) {
+            system::open_url(url, cx);
+        }
+    }
+
+    /// Ends a click that is waiting to open.
+    fn cancel_open(&mut self) {
+        self.clicks.cancel();
+        self.open = None;
     }
 
     fn show(&mut self, cite: usize, view: gpui::Size<Pixels>, cx: &mut Context<PaperView>) {
@@ -700,6 +755,7 @@ impl Cites {
     fn press_anywhere(&mut self, cx: &mut Context<PaperView>) {
         // Whatever an earlier event reported is not this press's: the texts under it report again.
         self.hit.take();
+        self.cancel_open();
         if !self.rules.over_card {
             self.close(cx);
         }
@@ -995,11 +1051,21 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn open(cx: &mut TestAppContext) -> (Entity<PaperView>, &mut VisualTestContext) {
-        let paper = paper();
-        let cites = resolve(&paper.doc);
+        open_paper(cx, paper(), |_| {})
+    }
+
+    /// `paper` open in a window, with `edit` applied to what its citations lead to.
+    pub(crate) fn open_paper(
+        cx: &mut TestAppContext,
+        paper: store::Paper,
+        edit: impl FnOnce(&mut Vec<Citation>),
+    ) -> (Entity<PaperView>, &mut VisualTestContext) {
+        let mut cites = resolve(&paper.doc);
+        edit(&mut cites.list);
         let items = Arc::new(crate::paper_view::prepare_with(&paper, &cites));
         let (view, cx) = cx.add_window_view(|_, cx| {
             PaperView::new(items, Images::new(), cx)
+                .with_contents(crate::contents::sections(&paper.doc), false)
                 .with_texts(block_texts(&paper))
                 .with_links(cites.list)
         });
@@ -1403,7 +1469,7 @@ pub(crate) mod tests {
 
     /// Where the pointer first lands on citation `cite` in the text `selector`, scanning each
     /// line from its left edge.
-    fn first_hit(
+    pub(crate) fn first_hit(
         cx: &mut VisualTestContext,
         view: &Entity<PaperView>,
         selector: &'static str,

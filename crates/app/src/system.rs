@@ -8,7 +8,6 @@ use gpui::App;
 /// (System Settings, Mouse), which is also what decides `click_count` there. In the browser it is
 /// 500 ms: gpui_web groups clicks that are less than 400 ms apart, so 500 ms always covers it,
 /// provided every press cancels what was waiting.
-#[cfg_attr(not(test), expect(dead_code, reason = "the click rules use it"))]
 pub fn double_click_interval() -> Duration {
     #[cfg(test)]
     return tests::INTERVAL.with(std::cell::Cell::get);
@@ -41,7 +40,6 @@ pub fn is_web_link(url: &str) -> bool {
 /// `noreferrer`, because gpui_web's `open_url` sets neither and the new page could reach ours.
 /// With `noopener` the browser returns no window even when the page did open, so that result says
 /// nothing about a blocked popup and is not looked at.
-#[cfg_attr(not(test), expect(dead_code, reason = "the click rules use it"))]
 pub fn open_url(url: &str, cx: &mut App) -> bool {
     if !is_web_link(url) {
         return false;
