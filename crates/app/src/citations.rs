@@ -5,8 +5,8 @@ use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, time::Duration};
 
 use document::{BlockKind, Document, LinkKind, resolve_links, source_url};
 use gpui::{
-    Anchor, AnyElement, AvailableSpace, Context, HoverListenerMode, MouseButton, Pixels, Point,
-    Role, SharedString, Task, TextLayout, Window, anchored, canvas, deferred, div, point,
+    Anchor, AnyElement, AvailableSpace, Bounds, Context, HoverListenerMode, MouseButton, Pixels,
+    Point, Role, SharedString, Task, TextLayout, Window, anchored, canvas, deferred, div, point,
     prelude::*, px,
 };
 
@@ -158,9 +158,10 @@ pub fn link_node(layout: TextLayout, marker: &Marker) -> AnyElement {
     .into_any_element()
 }
 
-/// The citation under the pointer, reported by the text it's over on each mouse move and taken
-/// by the paper's handler for that same event (so it's empty over margins).
-pub type Hit = Rc<Cell<Option<usize>>>;
+/// The citation under the pointer and the line box of its text there, reported by the text it's
+/// over on each mouse move and taken by the paper's handler for that same event (so it's empty
+/// over margins).
+pub type Hit = Rc<Cell<Option<(usize, Bounds<Pixels>)>>>;
 
 /// What the paper knows about citations while it's open.
 #[derive(Default)]
@@ -170,10 +171,12 @@ pub struct Cites {
     /// The resolved citation under the pointer.
     hover: Option<usize>,
     pointer: Point<Pixels>,
+    /// The line of text the hovered citation is on.
+    line: Bounds<Pixels>,
     /// Waits out [`DELAY`] over `hover`; dropping it cancels the wait.
     wait: Option<Task<()>>,
-    /// The citation whose preview is open, and where the pointer was when it opened.
-    open: Option<(usize, Point<Pixels>)>,
+    /// The citation whose preview is open, and the spot on its line the preview hangs from.
+    open: Option<(usize, Bounds<Pixels>)>,
     /// Counts down [`GRACE`] after the pointer leaves the citation, the paper or the preview.
     grace: Option<Task<()>>,
     /// The pointer is on the preview, which makes the paper itself unhovered.
@@ -207,6 +210,10 @@ impl Cites {
     ) {
         self.pointer = pointer;
         let hit = self.hit.take();
+        if let Some((_, line)) = hit {
+            self.line = line;
+        }
+        let hit = hit.map(|(cite, _)| cite);
         if dragging {
             self.wait = None;
             if self.hover.take().is_some() {
@@ -239,7 +246,13 @@ impl Cites {
     fn show(&mut self, cite: usize, cx: &mut Context<PaperView>) {
         self.wait = None;
         self.grace = None;
-        self.open = Some((cite, self.pointer));
+        // Hung from the line under the pointer, so it never covers the glyphs there.
+        let (at, line) = (self.pointer, self.line);
+        let spot = Bounds::new(
+            point(at.x - px(8.), line.top()),
+            gpui::size(px(16.), line.size.height),
+        );
+        self.open = Some((cite, spot));
         cx.notify();
     }
 
@@ -293,7 +306,7 @@ impl Cites {
 
     /// The preview of the citation the pointer rested on, near where it rested.
     pub fn preview(&self, theme: Theme, cx: &mut Context<PaperView>) -> Option<AnyElement> {
-        let (cite, at) = self.open?;
+        let (cite, spot) = self.open?;
         let citation = self.list.get(cite)?;
         let label = (!citation.label.is_empty())
             .then(|| div().text_color(theme.muted).child(citation.label.clone()));
@@ -322,11 +335,12 @@ impl Cites {
             }))
             .children(label)
             .child(div().line_clamp(8).child(citation.text.clone()));
-        // Below the pointer, so the citation itself stays readable.
+        // Below the line, or above it where there is no room, and inside the window.
         Some(
             deferred(
                 anchored()
-                    .position(at + gpui::point(px(-8.), px(16.)))
+                    .attach(spot, Anchor::BottomLeft)
+                    .offset(point(px(0.), px(4.)))
                     .anchor(Anchor::TopLeft)
                     .snap_to_window_with_margin(px(8.))
                     .child(card),
@@ -1069,5 +1083,71 @@ pub(crate) mod tests {
         // Into the third paragraph: the drag was not stopped on the citation.
         assert_eq!(selected.split("\n\n").count(), 3, "{selected}");
         assert_eq!(open_preview(cx, &view), None, "none after the release");
+    }
+
+    #[gpui::test]
+    fn the_card_stays_in_the_window_and_off_the_citation_under_the_pointer(
+        cx: &mut TestAppContext,
+    ) {
+        // A small window: every paragraph is a few lines, so citations end up near the top, the
+        // bottom and the right edge.
+        let mut blocks: Vec<Block> = (6..16)
+            .map(|n| {
+                para(
+                    &format!("p{n}"),
+                    vec![
+                        text(&"word ".repeat(n)),
+                        cite("bib.b1", "Smith"),
+                        text(" tail"),
+                    ],
+                )
+            })
+            .collect();
+        blocks.push(reference(
+            "bib.b1",
+            "[22]",
+            &"A long reference text. ".repeat(12),
+        ));
+        let count = blocks.len() - 1;
+        let (view, cx) = open_doc(cx, blocks);
+        let window = Bounds::new(point(px(0.), px(0.)), gpui::size(px(420.), px(640.)));
+        cx.simulate_resize(window.size);
+        cx.run_until_parked();
+        let (mut below, mut above, mut right_edge) = (0, 0, 0);
+        for k in 0..count {
+            let selector: &'static str = Box::leak(format!("text-{k}-0").into_boxed_str());
+            let Some(area) = cx.debug_bounds(selector) else {
+                continue;
+            };
+            if area.bottom() > window.bottom() || area.top() < window.top() {
+                continue;
+            }
+            // Away from the previous card, then onto this citation.
+            cx.simulate_mouse_move(point(px(1.), px(1.)), None, Modifiers::none());
+            wait(cx, 300);
+            let on = first_hit(cx, &view, selector, k);
+            wait(cx, 400);
+            assert_eq!(open_preview(cx, &view), Some(k), "{k}");
+            let card = cx.debug_bounds("citation-preview").unwrap();
+            assert!(!card.contains(&on), "{k}: {card:?} covers {on:?}");
+            assert!(
+                card.left() >= window.left()
+                    && card.right() <= window.right()
+                    && card.top() >= window.top()
+                    && card.bottom() <= window.bottom(),
+                "{k}: {card:?} is outside {window:?}"
+            );
+            // A press on the citation is a press on the paper, not on the card.
+            cx.simulate_mouse_down(on, MouseButton::Left, Modifiers::none());
+            assert_eq!(open_preview(cx, &view), None, "{k}");
+            cx.simulate_mouse_up(on, MouseButton::Left, Modifiers::none());
+            below += usize::from(card.top() > on.y);
+            above += usize::from(card.bottom() < on.y);
+            right_edge += usize::from(on.x > window.right() - px(120.));
+        }
+        assert!(
+            below > 0 && above > 0 && right_edge > 0,
+            "{below} {above} {right_edge}"
+        );
     }
 }

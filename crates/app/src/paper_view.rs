@@ -7,11 +7,11 @@ use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 
 use document::{Anchor, Annotation, BlockKind, Color, Mark, Position, Span};
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontStyle, FontWeight,
-    HighlightStyle, HoverListenerMode, Image, ImageFormat, ImageSource, KeyBinding, ListAlignment,
-    ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    Pixels, Point, SharedString, StyledImage, StyledText, Subscription, UnderlineStyle, Window,
-    actions, div, img, list, prelude::*, px, relative,
+    AnyElement, App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontStyle,
+    FontWeight, HighlightStyle, HoverListenerMode, Image, ImageFormat, ImageSource, KeyBinding,
+    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Pixels, Point, SharedString, StyledImage, StyledText, Subscription,
+    UnderlineStyle, Window, actions, div, img, list, prelude::*, px, relative,
 };
 use store::Paper;
 
@@ -1875,7 +1875,14 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
                         .find(|(bytes, _)| bytes.contains(&ix))
                         .map(|(_, cite)| *cite)
                 });
-            hit.set(found);
+            // The line box under the pointer, for the preview to hang from.
+            let (area, height) = (layout.bounds(), layout.line_height());
+            let row = ((event.position.y - area.top()) / height).floor();
+            let line = Bounds::new(
+                gpui::point(area.left(), area.top() + height * row),
+                gpui::size(area.size.width, height),
+            );
+            hit.set(found.map(|cite| (cite, line)));
         });
     }
     wrapper
