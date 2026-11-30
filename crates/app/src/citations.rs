@@ -5,9 +5,9 @@ use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, time::Duration};
 
 use document::{BlockKind, Document, LinkKind, resolve_links, source_url};
 use gpui::{
-    Anchor, AnyElement, AvailableSpace, Bounds, Context, HoverListenerMode, MouseButton, Pixels,
-    Point, Role, SharedString, Task, TextLayout, Window, anchored, canvas, deferred, div, point,
-    prelude::*, px,
+    Anchor, AnyElement, AvailableSpace, Bounds, Context, DispatchPhase, HoverListenerMode,
+    MouseButton, MouseExitEvent, Pixels, Point, Role, SharedString, Subscription, Task, TextLayout,
+    Window, anchored, canvas, deferred, div, point, prelude::*, px,
 };
 
 use crate::{paper_view::PaperView, theme::Theme};
@@ -181,6 +181,8 @@ pub struct Cites {
     grace: Option<Task<()>>,
     /// The pointer is on the preview, which makes the paper itself unhovered.
     over_preview: bool,
+    /// Esc closes an open preview wherever the focus is, before anything else sees the key.
+    _escape: Option<Subscription>,
 }
 
 /// How long the preview stays after the pointer leaves, so it can be reached across the gap.
@@ -192,6 +194,42 @@ const DELAY: Duration = Duration::from_millis(400);
 impl Cites {
     pub fn set_list(&mut self, list: Vec<Citation>) {
         self.list = list;
+    }
+
+    /// Esc with a preview open closes it and goes no further, so an open note keeps its text.
+    /// With none open the key goes on as before, in the paper and in text fields.
+    pub fn watch_escape(&mut self, cx: &mut Context<PaperView>) {
+        let view = cx.weak_entity();
+        self._escape = Some(cx.intercept_keystrokes(move |event, _, cx| {
+            let key = &event.keystroke;
+            if key.key == "escape" && !key.modifiers.modified() {
+                let closed = view
+                    .update(cx, |view, cx| view.cites.close(cx))
+                    .unwrap_or(false);
+                if closed {
+                    cx.stop_propagation();
+                }
+            }
+        }));
+    }
+
+    /// Hears the pointer leave the window from anywhere in it, hovered or not, and forgets
+    /// what was under it.
+    pub fn window_exit(cx: &mut Context<PaperView>) -> AnyElement {
+        let view = cx.weak_entity();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let view = view.clone();
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        view.update(cx, |view, cx| view.cites.reset(cx)).ok();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .into_any_element()
     }
 
     /// True over a citation that leads to a reference.
@@ -276,11 +314,21 @@ impl Cites {
         was_open
     }
 
-    /// Closes the preview at once (Esc, a press outside it, scrolling, the pointer leaving the
-    /// window) and drops the wait for a citation. True if it was open.
+    /// Closes the preview at once (Esc, any press outside it) and drops the wait for a citation.
+    /// The pointer stays on its citation, so the preview doesn't open again by itself. True if it
+    /// was open.
     pub fn close(&mut self, cx: &mut Context<PaperView>) -> bool {
         self.wait = None;
         self.dismiss(cx)
+    }
+
+    /// [`Self::close`], and forget the hover as well: the text under the pointer has changed or
+    /// the pointer is gone. The next real move works out the hover again.
+    pub fn reset(&mut self, cx: &mut Context<PaperView>) {
+        if self.hover.take().is_some() {
+            cx.notify();
+        }
+        self.close(cx);
     }
 
     /// The pointer left the paper. Onto the preview, which also unhovers the paper, it doesn't
@@ -330,7 +378,8 @@ impl Cites {
             .on_hover(cx.listener(|view, over: &bool, window, cx| {
                 view.cites.over_preview(*over, window, cx)
             }))
-            .on_mouse_exit(cx.listener(|view, _, _, cx| {
+            // Any button, anywhere else: the toolbar and the margins included.
+            .on_mouse_down_out(cx.listener(|view, _, _, cx| {
                 view.cites.close(cx);
             }))
             .children(label)
@@ -684,7 +733,10 @@ pub(crate) mod tests {
         cx.run_until_parked();
     }
 
-    fn open_preview(cx: &mut VisualTestContext, view: &Entity<PaperView>) -> Option<usize> {
+    pub(crate) fn open_preview(
+        cx: &mut VisualTestContext,
+        view: &Entity<PaperView>,
+    ) -> Option<usize> {
         view.read_with(cx, |v, _| v.cites.open.map(|(cite, _)| cite))
     }
 
@@ -1149,5 +1201,76 @@ pub(crate) mod tests {
             below > 0 && above > 0 && right_edge > 0,
             "{below} {above} {right_edge}"
         );
+    }
+
+    /// Opens the first preview, then runs `close` and says whether the card is gone at once.
+    fn closes_at_once(
+        cx: &mut TestAppContext,
+        close: impl FnOnce(&mut VisualTestContext, &Entity<PaperView>, gpui::Point<Pixels>),
+    ) -> bool {
+        let (view, cx) = open(cx);
+        cx.update(|window, cx| {
+            crate::paper_view::bind_keys(cx);
+            window.focus(&view.focus_handle(cx), cx);
+        });
+        let on = open_on(cx, &view);
+        close(cx, &view, on);
+        // Not 300 ms later by the grace time: right away.
+        open_preview(cx, &view).is_none()
+    }
+
+    #[gpui::test]
+    fn a_right_press_on_the_paper_closes_it_at_once(cx: &mut TestAppContext) {
+        assert!(closes_at_once(cx, |cx, _, on| {
+            cx.simulate_mouse_down(on, MouseButton::Right, Modifiers::none());
+        }));
+    }
+
+    #[gpui::test]
+    fn a_press_on_the_toolbar_closes_it_at_once(cx: &mut TestAppContext) {
+        assert!(closes_at_once(cx, |cx, _, _| {
+            let button = cx
+                .debug_bounds("tool-highlight")
+                .expect("the toolbar")
+                .center();
+            cx.simulate_mouse_move(button, None, Modifiers::none());
+            cx.simulate_mouse_down(button, MouseButton::Left, Modifiers::none());
+        }));
+    }
+
+    #[gpui::test]
+    fn jumping_to_another_place_closes_it_at_once(cx: &mut TestAppContext) {
+        assert!(closes_at_once(cx, |cx, view, _| {
+            view.update(cx, |v, cx| v.go_to(3, cx));
+        }));
+    }
+
+    #[gpui::test]
+    fn leaving_the_window_closes_it_at_once_after_a_key_or_from_the_toolbar(
+        cx: &mut TestAppContext,
+    ) {
+        assert!(closes_at_once(cx, |cx, _, on| {
+            cx.simulate_keystrokes("x");
+            cx.simulate_event(gpui::MouseExitEvent {
+                position: on,
+                ..Default::default()
+            });
+        }));
+        assert!(closes_at_once(cx, |cx, _, on| {
+            let button = cx.debug_bounds("tool-highlight").unwrap().center();
+            cx.simulate_mouse_move(button, None, Modifiers::none());
+            cx.simulate_event(gpui::MouseExitEvent {
+                position: on,
+                ..Default::default()
+            });
+        }));
+    }
+
+    #[gpui::test]
+    fn escape_closes_it_at_once_wherever_the_focus_is(cx: &mut TestAppContext) {
+        assert!(closes_at_once(cx, |cx, _, _| {
+            cx.update(|window, cx| window.blur(cx));
+            cx.simulate_keystrokes("escape");
+        }));
     }
 }

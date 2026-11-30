@@ -827,7 +827,7 @@ pub struct PaperView {
 impl PaperView {
     pub fn new(items: Arc<Vec<Item>>, images: Images, cx: &mut Context<Self>) -> Self {
         let list = ListState::new(items.len(), ListAlignment::Top, px(1000.));
-        Self {
+        let mut view = Self {
             focus: cx.focus_handle(),
             texts: Arc::default(),
             pointer: Pointer::default(),
@@ -854,7 +854,9 @@ impl PaperView {
             contents: Vec::new(),
             contents_open: false,
             cites: Cites::default(),
-        }
+        };
+        view.cites.watch_escape(cx);
+        view
     }
 
     /// What the paper's citation markers lead to, from [`crate::citations::resolve`].
@@ -1267,10 +1269,6 @@ impl PaperView {
     /// Esc closes the shortcut sheet or turns a tool off first, then clears the selection and
     /// the selected mark.
     fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
-        // Esc closes a preview first, as it would close any popover.
-        if self.cites.close(cx) {
-            return;
-        }
         if !std::mem::take(&mut self.shortcuts_open) && self.tool.take().is_none() {
             self.selection = None;
             self.selected = None;
@@ -1511,6 +1509,7 @@ impl PaperView {
 
     /// Puts list item `item` at the top of the view (a contents entry was clicked).
     pub fn go_to(&mut self, item: usize, cx: &mut Context<Self>) {
+        self.cites.reset(cx);
         self.list.scroll_to(ListOffset {
             item_ix: item,
             offset_in_item: px(0.),
@@ -1661,9 +1660,6 @@ impl Render for PaperView {
                                     view.cites.left_paper(window, cx);
                                 }
                             }))
-                            .on_mouse_exit(cx.listener(|view, _, _, cx| {
-                                view.cites.close(cx);
-                            }))
                             .on_scroll(cx.listener(|view, _, _, cx| {
                                 view.cites.close(cx);
                             }))
@@ -1723,6 +1719,7 @@ impl Render for PaperView {
                             .when(self.shortcuts_open, |area| {
                                 area.child(shortcut_sheet(theme))
                             })
+                            .child(Cites::window_exit(cx))
                             .children(self.cites.preview(theme, cx))
                             .flex_1()
                             .min_h_0()
@@ -2884,6 +2881,43 @@ mod tests {
             assert_eq!(v.annotations[0].note.as_deref(), Some("the key idea"));
             assert!(v.editing.is_none());
         });
+    }
+
+    #[gpui::test]
+    fn escape_closes_a_citation_preview_first_and_only_then_cancels_the_note(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::citations::tests::{line_start, open, open_preview, rest_on, wait};
+        let (view, cx) = open(cx);
+        cx.update(|window, cx| {
+            bind_keys(cx);
+            crate::text_field::bind_keys(cx);
+            view.update(cx, |v, cx| {
+                v.selection = Some(((1, 0), (1, 3)));
+                v.add_note(&AddNote, window, cx);
+                assert!(v.editing.is_some() && v.is_typing(window, cx));
+            })
+        });
+        let field = view.read_with(cx, |v, _| v.note_field.as_ref().unwrap().0.clone());
+        cx.update(|_, cx| field.update(cx, |f, cx| f.set_text("half a note".to_string(), cx)));
+        cx.run_until_parked();
+        let start = line_start(cx, "text-0-0");
+        rest_on(cx, &view, start, 0);
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), Some(0));
+        // The keyboard is in the note field. Esc closes the preview and nothing else.
+        cx.simulate_keystrokes("escape");
+        assert_eq!(open_preview(cx, &view), None);
+        view.read_with(cx, |v, _| {
+            assert!(v.editing.is_some(), "the note is still open")
+        });
+        assert_eq!(
+            cx.update(|_, cx| field.read(cx).text().to_string()),
+            "half a note"
+        );
+        // With no preview open, Esc cancels the note as before.
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |v, _| assert!(v.editing.is_none()));
     }
 
     #[test]
