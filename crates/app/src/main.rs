@@ -4,6 +4,7 @@ mod citations;
 mod contents;
 mod formulas;
 mod history;
+mod jump;
 mod load;
 mod paper_view;
 mod perf;

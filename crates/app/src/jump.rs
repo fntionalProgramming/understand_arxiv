@@ -1,0 +1,184 @@
+//! Jumping to a reference: a smooth scroll that stops with it a third of the way down.
+
+use std::time::Duration;
+
+use gpui::{
+    AnyElement, Bounds, Context, ListOffset, Pixels, Size, Window, canvas, point, prelude::*, px,
+};
+use web_time::Instant;
+
+use crate::paper_view::PaperView;
+
+/// How long the scroll takes.
+const GLIDE: Duration = Duration::from_millis(250);
+
+/// The jumps in the open paper. Opening another paper makes a new view, with none.
+#[derive(Default)]
+pub struct Jumps {
+    glide: Option<Glide>,
+}
+
+impl Jumps {
+    /// The text is moving some other way: the scroll to the reference ends where it is.
+    pub fn stop(&mut self) {
+        self.glide = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heading_to(&self) -> Option<usize> {
+        self.glide.as_ref().map(|glide| glide.item)
+    }
+}
+
+/// The scroll to a reference, while it runs.
+struct Glide {
+    item: usize,
+    started: Instant,
+    /// How far down the view the reference was at the start: 0 if it was above the view, and
+    /// `Pixels::MAX` if it was too far down to be measured.
+    from: Pixels,
+}
+
+/// Where the view has to be in one frame of a [`Glide`].
+#[derive(Clone, Copy)]
+pub struct Step {
+    pub item: usize,
+    from: Pixels,
+    view: Bounds<Pixels>,
+    /// How much of the way is still ahead, from 1 to 0.
+    left: f32,
+}
+
+impl Step {
+    /// Goes into the reference's row, which [`PaperView::jump_step`] has put at the top of the
+    /// list (or lower, if the paper ends). The list then measures the rows above it and moves
+    /// down to the right place before anything is painted, so no frame shows a wrong one.
+    pub fn place_row(self) -> AnyElement {
+        canvas(
+            move |row, window, _| {
+                let third = self.view.size.height / 3.;
+                let rest = third.max(row.top() - self.view.top());
+                // From far below, only the last stretch, so the reference is soon in view.
+                let start = self.from.min(rest + third * 2.);
+                let top = rest + (start - rest) * self.left;
+                let view_top = point(row.left(), row.top() - top);
+                window.request_autoscroll(Bounds::new(view_top, Size::default()));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .into_any_element()
+    }
+}
+
+/// How much of an ease-out (cubic) over `whole` is left after `elapsed`, from 1 to 0.
+fn left(elapsed: Duration, whole: Duration) -> f32 {
+    (1. - elapsed.as_secs_f32() / whole.as_secs_f32())
+        .max(0.)
+        .powi(3)
+}
+
+impl PaperView {
+    /// Scrolls smoothly until list item `item` (a reference) is a third of the way down the view,
+    /// or as near to that as the ends of the paper allow.
+    pub fn jump(&mut self, item: usize, cx: &mut Context<Self>) {
+        self.text_moved(cx);
+        // The list knows where a row is only below the top of the view. Rows it hasn't measured
+        // count as 0 px, but it has measured well past the bottom, where the exact place doesn't
+        // matter.
+        let from = if item < self.top_item() {
+            px(0.)
+        } else {
+            self.list.bounds_for_item(item).map_or(Pixels::MAX, |row| {
+                row.top() - self.list.viewport_bounds().top()
+            })
+        };
+        let started = cx.background_executor().now();
+        self.jumps.glide = Some(Glide {
+            item,
+            started,
+            from,
+        });
+        cx.notify();
+    }
+
+    /// Called by each render, before it makes the list: the step to draw now, if any.
+    pub fn jump_step(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Step> {
+        let glide = self.jumps.glide.as_ref()?;
+        let elapsed = cx.background_executor().now() - glide.started;
+        let step = Step {
+            item: glide.item,
+            from: glide.from,
+            view: self.list.viewport_bounds(),
+            left: left(elapsed, GLIDE),
+        };
+        self.list.scroll_to(ListOffset {
+            item_ix: step.item,
+            offset_in_item: px(0.),
+        });
+        if step.left == 0. {
+            self.jumps.glide = None;
+        }
+        // Also after the last step: the next frame draws the citations' link nodes again.
+        window.request_animation_frame();
+        Some(step)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use document::BlockKind;
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::citations::tests::{open_paper, wait};
+
+    /// How far the top of list item `item` is below the top of the view, and the view's height.
+    fn place(
+        view: &Entity<PaperView>,
+        item: usize,
+        cx: &mut VisualTestContext,
+    ) -> (Pixels, Pixels) {
+        let (row, area) = view.read_with(cx, |v, _| {
+            (v.list.bounds_for_item(item), v.list.viewport_bounds())
+        });
+        (row.expect("drawn").top() - area.top(), area.size.height)
+    }
+
+    /// Lets `ms` pass, then draws a frame if one was asked for.
+    fn frame(cx: &mut VisualTestContext, ms: u64) {
+        wait(cx, ms);
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    }
+
+    /// Llama 2, and the list item of its last reference, far past anything measured.
+    fn llama(cx: &mut TestAppContext) -> (Entity<PaperView>, usize, &mut VisualTestContext) {
+        let mut paper = crate::contents::tests::paper(0);
+        let html = include_str!("../../document/tests/fixtures/2307.09288v2.html");
+        paper.doc = document::parse_html(html).unwrap();
+        let is_reference = |kind: &BlockKind| matches!(kind, BlockKind::Reference { .. });
+        let last = paper.doc.blocks.iter().rposition(|b| is_reference(&b.kind));
+        let (view, cx) = open_paper(cx, paper, |_| {});
+        (view, last.expect("it has references") + 1, cx)
+    }
+
+    #[gpui::test]
+    fn a_jump_to_a_far_reference_ends_a_third_of_the_way_down(cx: &mut TestAppContext) {
+        let (view, item, cx) = llama(cx);
+        view.update(cx, |v, cx| v.jump(item, cx));
+        cx.run_until_parked();
+        // Even the first frame is on the way there, and each one is nearer.
+        let mut last = Pixels::MAX;
+        for ms in [0, 50, 100] {
+            frame(cx, ms);
+            let (top, height) = place(&view, item, cx);
+            assert!(height / 3. < top && top <= height && top <= last, "{top}");
+            last = top;
+        }
+        frame(cx, 100);
+        let (top, height) = place(&view, item, cx);
+        assert!((top - height / 3.).abs() < px(1.), "{top} of {height}");
+    }
+}

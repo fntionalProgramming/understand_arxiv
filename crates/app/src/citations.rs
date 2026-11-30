@@ -925,7 +925,7 @@ pub(crate) mod tests {
         click(cx, on);
         press(cx, on, 2);
         // Citation 0 leads to block 4, which is list item 5; no word is selected.
-        assert_eq!(view.read_with(cx, |v, _| v.top_item()), 5);
+        assert_eq!(view.read_with(cx, |v, _| v.jumps.heading_to()), Some(5));
         assert_eq!(view.read_with(cx, |v, _| v.selected_text()), None);
         release(cx, on, 2);
         assert!(opens(cx).is_empty());
@@ -974,7 +974,8 @@ pub(crate) mod tests {
         let start = line_start(cx, "text-0-0");
         let on = rest_on(cx, &view, start, 0);
         press(cx, on, 2);
-        assert_eq!(view.read_with(cx, |v, _| v.top_item()), 3, "block 2, not 1");
+        let item = view.read_with(cx, |v, _| v.jumps.heading_to());
+        assert_eq!(item, Some(3), "block 2, not 1");
     }
 
     fn para(id: &str, spans: Vec<Span>) -> Block {

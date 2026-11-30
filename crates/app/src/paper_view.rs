@@ -18,6 +18,7 @@ use store::Paper;
 use crate::{
     citations::{Citation, Citations, Cites, Hit, Marker, Seen, Spot, link_node},
     contents::{self, Section},
+    jump::{Jumps, Step},
     text_field::{FieldEvent, TextField},
     theme::Theme,
 };
@@ -819,10 +820,11 @@ pub struct PaperView {
     /// Figures loaded from the cache; the rest show placeholders until downloaded.
     images: Arc<Images>,
     formulas: Arc<Formulas>,
-    list: ListState,
+    pub(crate) list: ListState,
     contents: Vec<Section>,
     contents_open: bool,
     pub(crate) cites: Cites,
+    pub(crate) jumps: Jumps,
 }
 
 impl PaperView {
@@ -855,6 +857,7 @@ impl PaperView {
             contents: Vec::new(),
             contents_open: false,
             cites: Cites::default(),
+            jumps: Jumps::default(),
         }
     }
 
@@ -1179,7 +1182,7 @@ impl PaperView {
             // selecting the word, and nothing is left to drag.
             self.selection = None;
             self.drag_from = None;
-            return self.go_to(item, cx);
+            return self.jump(item, cx);
         }
         self.selection = match (at, event.click_count) {
             (Some(at), 2) => self.word_at(at),
@@ -1506,6 +1509,7 @@ impl PaperView {
             marks,
             pointer: pointer.clone(),
             hit: hit.clone(),
+            links: true,
         }
     }
 
@@ -1517,13 +1521,20 @@ impl PaperView {
 
     pub fn show_contents(&mut self, open: bool, cx: &mut Context<Self>) {
         self.contents_open = open;
-        self.cites.text_moved(cx);
+        self.text_moved(cx);
         cx.notify();
+    }
+
+    /// The text is moving (the wheel, keys, zoom, a click that goes somewhere): this ends a jump
+    /// on its way, the citation preview, and a click waiting to open.
+    pub(crate) fn text_moved(&mut self, cx: &mut Context<Self>) {
+        self.jumps.stop();
+        self.cites.text_moved(cx);
     }
 
     /// Puts list item `item` at the top of the view (a contents entry was clicked).
     pub fn go_to(&mut self, item: usize, cx: &mut Context<Self>) {
-        self.cites.text_moved(cx);
+        self.text_moved(cx);
         self.list.scroll_to(ListOffset {
             item_ix: item,
             offset_in_item: px(0.),
@@ -1545,7 +1556,7 @@ impl PaperView {
         let zoom = step.map_or(1.0, |step| (self.zoom + step).clamp(0.6, 2.0));
         if zoom != self.zoom {
             self.zoom = zoom;
-            self.cites.text_moved(cx);
+            self.text_moved(cx);
             // Every block's height changes with the text size.
             self.list.remeasure();
             cx.notify();
@@ -1553,7 +1564,7 @@ impl PaperView {
     }
 
     pub fn scroll(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
-        self.cites.text_moved(cx);
+        self.text_moved(cx);
         let line = px(48.);
         match scroll {
             Scroll::Line(lines) => self.list.scroll_by(line * lines),
@@ -1572,7 +1583,7 @@ impl PaperView {
 
     /// Scrolls by `distance`; true once the end of the paper is in view.
     pub fn scroll_step(&mut self, distance: gpui::Pixels, cx: &mut Context<Self>) -> bool {
-        self.cites.text_moved(cx);
+        self.text_moved(cx);
         self.list.scroll_by(distance);
         cx.notify();
         self.list.is_scrolled_to_end() == Some(true)
@@ -1615,10 +1626,14 @@ impl Render for PaperView {
             self.pointer.clone(),
             self.cites.hit.clone(),
         );
+        let step = self.jump_step(window, cx);
         let paper = list(self.list.clone(), move |ix, window, cx| {
             let theme = Theme::for_window(window);
             let metrics = Metrics::for_window(window, zoom);
-            let paint = Self::paint_for(ix, &texts, &spans, &pointer, &hit);
+            let mut paint = Self::paint_for(ix, &texts, &spans, &pointer, &hit);
+            // A step lays the rows out twice, and gpui accepts each accessibility node only once
+            // per frame (a debug build panics), so the next frame draws them.
+            paint.links = step.is_none();
             div()
                 .w_full()
                 .flex()
@@ -1645,7 +1660,8 @@ impl Render for PaperView {
                         )
                         .child(render_item(
                             &items[ix], &images, &formulas, theme, metrics, &paint, window, cx,
-                        )),
+                        ))
+                        .children(step.filter(|step| step.item == ix).map(Step::place_row)),
                 )
                 .into_any_element()
         })
@@ -1675,7 +1691,7 @@ impl Render for PaperView {
                                 }
                             }))
                             .on_scroll(cx.listener(|view, _, _, cx| {
-                                view.cites.text_moved(cx);
+                                view.text_moved(cx);
                             }))
                             .key_context("PaperView")
                             .track_focus(&self.focus)
@@ -1823,6 +1839,8 @@ pub struct Paint {
     marks: Vec<(Range<usize>, HighlightStyle)>,
     pointer: Pointer,
     hit: Hit,
+    /// Whether citations get their link nodes (see [`link_node`]).
+    links: bool,
 }
 
 /// A text, with the block's marks drawn over it. Selectable text reports the char under the
@@ -1925,7 +1943,7 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
         .children(
             rich.cites
                 .iter()
-                .filter(|marker| marker.first)
+                .filter(|marker| paint.links && marker.first)
                 .map(|marker| link_node(layout.clone(), marker)),
         )
         .into_any_element()
