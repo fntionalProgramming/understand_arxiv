@@ -1,6 +1,7 @@
 #![cfg_attr(target_family = "wasm", no_main)]
 
 mod citations;
+mod clicks;
 mod contents;
 mod formulas;
 mod history;
