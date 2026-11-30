@@ -73,6 +73,7 @@ fn run() {
     gpui_platform::application().run(move |cx: &mut App| {
         #[cfg(target_family = "wasm")]
         load_fonts(cx);
+        cx.set_reduce_motion(system::reduce_motion());
         text_field::bind_keys(cx);
         paper_view::bind_keys(cx);
         cx.bind_keys([
@@ -107,6 +108,15 @@ fn run() {
         };
         let opened = cx.open_window(options, |window, cx| {
             let reader = cx.new(|cx| Reader::new(client, store, window, cx));
+            // The setting may have changed while another app was in front.
+            reader.update(cx, |_, cx| {
+                cx.observe_window_activation(window, |_, window, cx| {
+                    if window.is_window_active() {
+                        cx.set_reduce_motion(system::reduce_motion());
+                    }
+                })
+                .detach();
+            });
             // The browser page focuses its own link field (web/shell.js).
             if cfg!(not(target_family = "wasm")) {
                 window.focus(&reader.focus_handle(cx), cx);

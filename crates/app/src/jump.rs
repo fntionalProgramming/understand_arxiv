@@ -16,9 +16,12 @@ use crate::{
 
 /// How long the scroll takes.
 const GLIDE: Duration = Duration::from_millis(250);
-/// The flash stays at full strength, then fades.
+/// How strong the flash is. It stays that way, then fades.
+const FLASH: f32 = 0.4;
 const HOLD: Duration = Duration::from_millis(300);
 const FADE: Duration = Duration::from_millis(1200);
+/// How long the flash stays with reduced motion, which doesn't fade.
+const STILL: Duration = Duration::from_secs(1);
 /// How long "Back to text" is shown after a jump.
 const PILL: Duration = Duration::from_secs(10);
 
@@ -98,7 +101,7 @@ fn left(elapsed: Duration, whole: Duration) -> f32 {
 }
 
 fn flash_opacity(elapsed: Duration) -> f32 {
-    0.4 * left(elapsed.saturating_sub(HOLD), FADE)
+    FLASH * left(elapsed.saturating_sub(HOLD), FADE)
 }
 
 /// The flash over a reference's row. It takes no mouse input, so the text under it works as usual.
@@ -137,8 +140,12 @@ impl PaperView {
         });
         self.jumps.flash = Some((item, started));
         self.jumps.pill = true;
+        let flash = if cx.reduce_motion() {
+            STILL
+        } else {
+            HOLD + FADE
+        };
         self.jumps.timer = Some(cx.spawn(async move |this, cx| {
-            let flash = HOLD + FADE;
             cx.background_executor().timer(flash).await;
             this.update(cx, |view, cx| {
                 view.jumps.flash = None;
@@ -175,7 +182,11 @@ impl PaperView {
             item: glide.item,
             from: glide.from,
             view: self.list.viewport_bounds(),
-            left: left(elapsed, GLIDE),
+            left: if cx.reduce_motion() {
+                0.
+            } else {
+                left(elapsed, GLIDE)
+            },
         };
         self.list.scroll_to(ListOffset {
             item_ix: step.item,
@@ -192,6 +203,9 @@ impl PaperView {
     /// Called by each render: the list item that flashes, and how strongly right now.
     pub fn jump_flash(&self, window: &Window, cx: &Context<Self>) -> Option<(usize, f32)> {
         let (item, started) = self.jumps.flash?;
+        if cx.reduce_motion() {
+            return Some((item, FLASH));
+        }
         window.request_animation_frame();
         let elapsed = cx.background_executor().now() - started;
         Some((item, flash_opacity(elapsed)))
@@ -320,5 +334,23 @@ mod tests {
         assert!(cx.debug_bounds("back-to-text").is_some());
         wait(cx, 1);
         assert!(cx.debug_bounds("back-to-text").is_none());
+    }
+
+    #[gpui::test]
+    fn with_reduced_motion_the_jump_is_instant(cx: &mut TestAppContext) {
+        let (view, item, cx) = llama(cx);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        view.update(cx, |v, cx| v.jump(item, cx));
+        cx.run_until_parked();
+        let (top, height) = place(&view, item, cx);
+        assert!((top - height / 3.).abs() < px(1.), "{top} of {height}");
+        // The highlight doesn't fade; it goes after a second.
+        let flash = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| view.update(cx, |v, cx| v.jump_flash(window, cx)))
+        };
+        wait(cx, 999);
+        assert_eq!(flash(cx), Some((item, 0.4)));
+        wait(cx, 1);
+        assert_eq!(flash(cx), None);
     }
 }

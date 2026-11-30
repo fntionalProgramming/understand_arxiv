@@ -1,4 +1,5 @@
-//! The system calls the app makes, in one place: the double-click time and opening a link.
+//! The system calls the app makes, in one place: the double-click time, reduced motion and opening
+//! a link.
 
 use std::time::Duration;
 
@@ -23,6 +24,21 @@ pub fn double_click_interval() -> Duration {
 
 #[cfg(not(test))]
 const FALLBACK: Duration = Duration::from_millis(500);
+
+/// Whether the user asked for less motion: "Reduce motion" in the Mac's accessibility settings, or
+/// the browser's `prefers-reduced-motion`. Only `main` calls this and passes the answer to gpui;
+/// everything else asks `cx.reduce_motion()`.
+pub fn reduce_motion() -> bool {
+    #[cfg(not(target_family = "wasm"))]
+    return objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+    #[cfg(target_family = "wasm")]
+    return web_sys::window()
+        .and_then(|window| {
+            let query = window.match_media("(prefers-reduced-motion: reduce)");
+            query.ok().flatten()
+        })
+        .is_some_and(|query| query.matches());
+}
 
 /// True for `http` and `https` links, whatever the case of the scheme, and nothing else. Paper
 /// text is untrusted: this is checked again where a link is opened.
