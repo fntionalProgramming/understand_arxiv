@@ -325,3 +325,10 @@ Agents and branches (all start from `try/math`):
 - Corrects the first and second entries: the card no longer has a fixed 8-line height, and "leaving the window" and Esc work as `decisions.md` L3 now says. L4's reason for not using gpui's tooltip was wrong and is rewritten.
 - Files: `crates/app/src/citations.rs`, `crates/app/src/paper_view.rs`, `crates/app/src/reader.rs`, `crates/app/src/web_shell.rs`, `crates/app/index.html`, `crates/app/web/`, `decisions.md`.
 - Not verified: the web Esc path in Chrome or Safari (only the pure function under `node --test`, the Rust side natively, and that `trunk build --release` produces the page); VoiceOver; windows under about 130 px tall.
+
+### citations · fix round 3 (correction)
+
+- The hover, wait, card, grace and dismissal now follow one table, the doc comment of `Rules` in `crates/app/src/citations.rs`, which answers each event with timer actions; each row has a test. The hovered, card and dismissed markers are one `Option<Target>` each (the old `hover`/`hover_at`, `open`/`open_at`, `dismissed`/`dismissed_at` pairs are gone), which also ends a stale target after leaving the paper.
+- Fixed, one commit each: a press with an empty hover keeps an earlier dismissal (double-click), and leaving the paper with no button held clears it; Esc with no card changes nothing; one `room` check for opening, drawing and keeping a card (height, and width of at most the window less 16 px, no card under 136 px wide), and a card that loses its room is cleared after the frame; the sizes test now points at a citation in every size; the web ignores Safari's composing Esc (`keyCode` 229) and Esc with a modifier.
+- Corrects the earlier `decisions.md` L3 and L4 (what stays inside the window, when no card opens, IME, Esc, and the reasons gpui's tooltips don't fit, which I re-read in the pinned source). Files: `crates/app/src/citations.rs`, `crates/app/src/paper_view.rs`, `crates/app/web/escape.js`, `crates/app/web/escape.test.js`, `decisions.md`.
+- Not verified: the web Esc path in Chrome or Safari; VoiceOver; the 120 px minimum card width is a choice.
