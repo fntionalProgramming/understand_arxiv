@@ -1,17 +1,24 @@
-//! Jumping to a reference: a smooth scroll that stops with it a third of the way down, and the
-//! way back to the text.
+//! Jumping to a reference: a smooth scroll that stops with it a third of the way down, a
+//! flash of colour over it, and the way back to the text.
 
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Bounds, Context, ListOffset, Pixels, Size, Window, canvas, point, prelude::*, px,
+    AnyElement, Bounds, Context, ListOffset, Pixels, Size, Task, Window, canvas, div, point,
+    prelude::*, px,
 };
 use web_time::Instant;
 
-use crate::paper_view::PaperView;
+use crate::{
+    paper_view::{PaperView, ROW_GAP},
+    theme::Theme,
+};
 
 /// How long the scroll takes.
 const GLIDE: Duration = Duration::from_millis(250);
+/// The flash stays at full strength, then fades.
+const HOLD: Duration = Duration::from_millis(300);
+const FADE: Duration = Duration::from_millis(1200);
 
 /// The jumps in the open paper. Opening another paper makes a new view, with none.
 #[derive(Default)]
@@ -19,6 +26,10 @@ pub struct Jumps {
     /// Where each jump started, the latest one last.
     places: Vec<ListOffset>,
     glide: Option<Glide>,
+    /// The reference (list item) that flashes, and since when.
+    flash: Option<(usize, Instant)>,
+    /// Ends the flash. The next jump replaces it.
+    timer: Option<Task<()>>,
 }
 
 impl Jumps {
@@ -61,8 +72,8 @@ impl Step {
             move |row, window, _| {
                 let third = self.view.size.height / 3.;
                 let rest = third.max(row.top() - self.view.top());
-                // From far below, only the last stretch, so the reference is soon in view.
-                let start = self.from.min(rest + third * 2.);
+                // From far below, only the last half view, so the reference is in sight at once.
+                let start = self.from.min(rest + self.view.size.height / 2.);
                 let top = rest + (start - rest) * self.left;
                 let view_top = point(row.left(), row.top() - top);
                 window.request_autoscroll(Bounds::new(view_top, Size::default()));
@@ -80,6 +91,22 @@ fn left(elapsed: Duration, whole: Duration) -> f32 {
     (1. - elapsed.as_secs_f32() / whole.as_secs_f32())
         .max(0.)
         .powi(3)
+}
+
+fn flash_opacity(elapsed: Duration) -> f32 {
+    0.4 * left(elapsed.saturating_sub(HOLD), FADE)
+}
+
+/// The flash over a reference's row. It takes no mouse input, so the text under it works as usual.
+pub fn flash_overlay(opacity: f32, theme: Theme) -> AnyElement {
+    div()
+        .debug_selector(|| "reference-flash".into())
+        .absolute()
+        .inset_0()
+        .bottom(px(ROW_GAP))
+        .rounded_sm()
+        .bg(theme.accent.opacity(opacity))
+        .into_any_element()
 }
 
 impl PaperView {
@@ -104,6 +131,15 @@ impl PaperView {
             started,
             from,
         });
+        self.jumps.flash = Some((item, started));
+        self.jumps.timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HOLD + FADE).await;
+            this.update(cx, |view, cx| {
+                view.jumps.flash = None;
+                cx.notify();
+            })
+            .ok();
+        }));
         cx.notify();
     }
 
@@ -113,6 +149,7 @@ impl PaperView {
             return false;
         };
         self.text_moved(cx);
+        self.jumps.flash = None;
         self.list.scroll_to(place);
         cx.notify();
         true
@@ -138,6 +175,14 @@ impl PaperView {
         // Also after the last step: the next frame draws the citations' link nodes again.
         window.request_animation_frame();
         Some(step)
+    }
+
+    /// Called by each render: the list item that flashes, and how strongly right now.
+    pub fn jump_flash(&self, window: &Window, cx: &Context<Self>) -> Option<(usize, f32)> {
+        let (item, started) = self.jumps.flash?;
+        window.request_animation_frame();
+        let elapsed = cx.background_executor().now() - started;
+        Some((item, flash_opacity(elapsed)))
     }
 }
 
@@ -195,5 +240,19 @@ mod tests {
         frame(cx, 100);
         let (top, height) = place(&view, item, cx);
         assert!((top - height / 3.).abs() < px(1.), "{top} of {height}");
+    }
+
+    #[gpui::test]
+    fn the_reference_flashes_and_fades(cx: &mut TestAppContext) {
+        let at = |ms| flash_opacity(Duration::from_millis(ms));
+        assert_eq!((at(0), at(300), at(1500)), (0.4, 0.4, 0.));
+        assert!(0. < at(900) && at(900) < 0.4);
+
+        let (view, item, cx) = llama(cx);
+        view.update(cx, |v, cx| v.jump(item, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("reference-flash").is_some());
+        wait(cx, 1500);
+        assert!(cx.debug_bounds("reference-flash").is_none());
     }
 }

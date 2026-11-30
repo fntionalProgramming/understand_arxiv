@@ -18,12 +18,14 @@ use store::Paper;
 use crate::{
     citations::{Citation, Citations, Cites, Hit, Marker, Seen, Spot, link_node},
     contents::{self, Section},
-    jump::{Jumps, Step},
+    jump::{Jumps, Step, flash_overlay},
     text_field::{FieldEvent, TextField},
     theme::Theme,
 };
 
 const COLUMN_WIDTH: f32 = 680.;
+/// The space under each block.
+pub const ROW_GAP: f32 = 14.;
 #[cfg(not(target_family = "wasm"))]
 const MONO_FONT: &str = "Menlo";
 /// The browser has no system fonts; the web build bundles Lilex (see `main.rs`).
@@ -1627,6 +1629,7 @@ impl Render for PaperView {
             self.cites.hit.clone(),
         );
         let step = self.jump_step(window, cx);
+        let flash = self.jump_flash(window, cx);
         let paper = list(self.list.clone(), move |ix, window, cx| {
             let theme = Theme::for_window(window);
             let metrics = Metrics::for_window(window, zoom);
@@ -1661,7 +1664,12 @@ impl Render for PaperView {
                         .child(render_item(
                             &items[ix], &images, &formulas, theme, metrics, &paint, window, cx,
                         ))
-                        .children(step.filter(|step| step.item == ix).map(Step::place_row)),
+                        .children(step.filter(|step| step.item == ix).map(Step::place_row))
+                        .children(
+                            flash
+                                .filter(|(item, _)| *item == ix)
+                                .map(|(_, opacity)| flash_overlay(opacity, theme)),
+                        ),
                 )
                 .into_any_element()
         })
@@ -2033,7 +2041,7 @@ fn render_item(
 ) -> AnyElement {
     let zoom = metrics.zoom;
     let block = div()
-        .pb(px(14.))
+        .pb(px(ROW_GAP))
         .text_size(px(BODY.size * zoom))
         .line_height(relative(BODY.line_height));
     match item {
