@@ -1180,7 +1180,7 @@ impl PaperView {
     /// The text position under a mouse press, if the press is on selectable text.
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        self.cites.close(cx);
+        self.cites.pressed(cx);
         self.drag_button = Some(event.button);
         let at = self.pointer.take();
         self.selection = match (at, event.click_count) {
@@ -1882,13 +1882,13 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
             .iter()
             .map(|m| (m.bytes.clone(), m.cite, m.open_end, m.part))
             .collect();
-        let (hit, layout) = (paint.hit.clone(), layout.clone());
-        wrapper = wrapper.on_mouse_move(move |event, _, _| {
+        let layout = layout.clone();
+        let found = move |position: Point<Pixels>| {
             // Words are boxes rounded up to whole pixels, so inside a marker the space after a
             // word's glyphs still counts, as long as the marker goes on in the next word.
-            let inside = layout.bounds().contains(&event.position);
+            let inside = layout.bounds().contains(&position);
             let found = markers.iter().find_map(|(bytes, cite, open_end, part)| {
-                let over = match layout.index_for_position(event.position) {
+                let over = match layout.index_for_position(position) {
                     Ok(ix) => bytes.contains(&ix),
                     Err(ix) => *open_end && inside && ix >= bytes.start,
                 };
@@ -1896,20 +1896,27 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
             });
             // The line box under the pointer, for the preview to hang from.
             let (area, height) = (layout.bounds(), layout.line_height());
-            let row = ((event.position.y - area.top()) / height).floor();
+            let row = ((position.y - area.top()) / height).floor();
             let line = Bounds::new(
                 gpui::point(area.left(), area.top() + height * row),
                 gpui::size(area.size.width, height),
             );
-            hit.set(found.map(|(cite, part)| Seen {
+            found.map(|(cite, part)| Seen {
                 target: Target {
                     cite,
                     part,
                     text: area,
                 },
                 line,
-            }));
-        });
+            })
+        };
+        // On a move, and on a press, which reports its own exact hit in the same event.
+        let (hit, found) = (paint.hit.clone(), Rc::new(found));
+        let (on_move, on_press) = (found.clone(), found);
+        let press_hit = hit.clone();
+        wrapper = wrapper
+            .on_mouse_move(move |event, _, _| hit.set(on_move(event.position)))
+            .on_any_mouse_down(move |event, _, _| press_hit.set(on_press(event.position)));
     }
     let keys = rich.cites.iter().map(|m| (m.cite, m.part)).collect();
     wrapper

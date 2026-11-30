@@ -245,7 +245,7 @@ struct Card {
 /// | move, no button, onto the same marker | follows its text | | | | |
 /// | move, no button, off a marker | none | none | kept | stop | start if C |
 /// | move with a button held, pressed on the paper or anywhere else (a drag) | none | kept | kept | stop | |
-/// | press (any button) anywhere in the window outside the card, a card open or not | kept | H (also with no card open), else kept | closed if open | stop | stop |
+/// | press (any button) anywhere in the window outside the card, a card open or not | kept | the marker under the press itself (its own exact hit, over glyphs only, even with no move before), else H, else kept | closed if open | stop | stop |
 /// | release, including the second of a double-click | nothing changes until the next move | | | | |
 /// | the second press of a double-click | as the press row | | | | |
 /// | pointer into the card | | | kept | | stop |
@@ -362,9 +362,15 @@ impl Rules {
     /// A press or Esc: closes the card, and the marker under the pointer must not open it again
     /// by itself.
     fn close(&mut self) -> Act {
+        self.close_for(None)
+    }
+
+    /// [`Self::close`] for a press that found `pressed` under it. That exact hit is the one to
+    /// remember: with no move before the press, the hover knows nothing yet.
+    fn close_for(&mut self, pressed: Option<Target>) -> Act {
         // A press while the hover is empty (the second press of a double-click, after a small
         // drag) keeps what the first one dismissed.
-        self.dismissed = self.hover.or(self.dismissed);
+        self.dismissed = pressed.or(self.hover).or(self.dismissed);
         let was = self.dismiss().redraw;
         Act {
             wait: Timer::Stop,
@@ -646,12 +652,24 @@ impl Cites {
         window: &mut Window,
         cx: &mut Context<PaperView>,
     ) {
-        let seen = self
-            .hit
-            .take()
-            .filter(|seen| seen.target.cite < self.list.len());
+        let seen = self.take_hit();
         let act = self.rules.moved(pointer, seen, dragging);
         self.apply(act, window, cx);
+    }
+
+    /// What the texts under the pointer reported for the event being handled, once.
+    fn take_hit(&mut self) -> Option<Seen> {
+        self.hit
+            .take()
+            .filter(|seen| seen.target.cite < self.list.len())
+    }
+
+    /// A press on the paper: closes the card, and the citation it landed on, hovered or not, is
+    /// remembered so its card doesn't open by itself.
+    pub fn pressed(&mut self, cx: &mut Context<PaperView>) {
+        let pressed = self.take_hit().map(|seen| seen.target);
+        let act = self.rules.close_for(pressed);
+        self.apply_stopping(act, cx);
     }
 
     fn show(&mut self, cite: usize, view: gpui::Size<Pixels>, cx: &mut Context<PaperView>) {
@@ -680,6 +698,8 @@ impl Cites {
     /// A press with any button anywhere in the window, heard first: it ends the wait for a card
     /// and closes one open, unless the press is on the card itself.
     fn press_anywhere(&mut self, cx: &mut Context<PaperView>) {
+        // Whatever an earlier event reported is not this press's: the texts under it report again.
+        self.hit.take();
         if !self.rules.over_card {
             self.close(cx);
         }
@@ -2496,5 +2516,52 @@ pub(crate) mod tests {
         assert!(!view.read_with(cx, |v, _| v.cites.pointing()));
         wait(cx, 1000);
         assert_eq!(open_preview(cx, &view), None);
+    }
+
+    #[gpui::test]
+    fn a_press_with_no_move_before_it_reports_its_own_citation(cx: &mut TestAppContext) {
+        let none = Modifiers::none();
+        let (view, cx) = open(cx);
+        // Find a point on citation 0 and leave: the pointer then jumps there and presses.
+        let start = line_start(cx, "text-0-0");
+        let on = rest_on(cx, &view, start, 0);
+        cx.simulate_mouse_move(point(px(2.), on.y), None, none);
+        view.update(cx, |v, cx| v.cites.reset(cx));
+        cx.simulate_mouse_down(on, MouseButton::Left, none);
+        cx.simulate_mouse_up(on, MouseButton::Left, none);
+        // The first move after the press is onto that citation: it was pressed, so no card.
+        cx.simulate_mouse_move(on + point(px(1.), px(0.)), None, none);
+        wait(cx, 2000);
+        assert_eq!(open_preview(cx, &view), None);
+    }
+
+    #[gpui::test]
+    fn a_press_never_reuses_an_old_hit(cx: &mut TestAppContext) {
+        let none = Modifiers::none();
+        let (view, cx) = open(cx);
+        let start = line_start(cx, "text-0-0");
+        let on = rest_on(cx, &view, start, 0);
+        let plain = point(px(2.), on.y);
+        cx.simulate_mouse_move(plain, None, none);
+        // A hit left over from some earlier event, then a press on plain text elsewhere.
+        let stale = view.read_with(cx, |v, _| v.cites.hit.clone());
+        stale.set(Some(Seen {
+            target: Target {
+                cite: 0,
+                part: 0,
+                text: Bounds::default(),
+            },
+            line: Bounds::default(),
+        }));
+        cx.simulate_mouse_down(plain, MouseButton::Left, none);
+        cx.simulate_mouse_up(plain, MouseButton::Left, none);
+        assert!(stale.get().is_none(), "the press took it or cleared it");
+        cx.simulate_mouse_move(on, None, none);
+        wait(cx, 400);
+        assert_eq!(
+            open_preview(cx, &view),
+            Some(0),
+            "citation 0 was not pressed"
+        );
     }
 }
