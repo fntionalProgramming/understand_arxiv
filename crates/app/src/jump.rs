@@ -1,4 +1,5 @@
-//! Jumping to a reference: a smooth scroll that stops with it a third of the way down.
+//! Jumping to a reference: a smooth scroll that stops with it a third of the way down, and the
+//! way back to the text.
 
 use std::time::Duration;
 
@@ -15,6 +16,8 @@ const GLIDE: Duration = Duration::from_millis(250);
 /// The jumps in the open paper. Opening another paper makes a new view, with none.
 #[derive(Default)]
 pub struct Jumps {
+    /// Where each jump started, the latest one last.
+    places: Vec<ListOffset>,
     glide: Option<Glide>,
 }
 
@@ -84,6 +87,7 @@ impl PaperView {
     /// or as near to that as the ends of the paper allow.
     pub fn jump(&mut self, item: usize, cx: &mut Context<Self>) {
         self.text_moved(cx);
+        self.jumps.places.push(self.list.logical_scroll_top());
         // The list knows where a row is only below the top of the view. Rows it hasn't measured
         // count as 0 px, but it has measured well past the bottom, where the exact place doesn't
         // matter.
@@ -101,6 +105,17 @@ impl PaperView {
             from,
         });
         cx.notify();
+    }
+
+    /// Returns to where the latest jump started; false if there's no jump to return from.
+    pub fn back_to_text(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(place) = self.jumps.places.pop() else {
+            return false;
+        };
+        self.text_moved(cx);
+        self.list.scroll_to(place);
+        cx.notify();
+        true
     }
 
     /// Called by each render, before it makes the list: the step to draw now, if any.

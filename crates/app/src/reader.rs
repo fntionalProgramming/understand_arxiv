@@ -147,8 +147,14 @@ impl Reader {
         self.open(window, cx);
     }
 
-    /// ⌘[ or the Back button: the previous paper (from disk), or the start screen.
+    /// ⌘[ or the Back button: where the latest jump in the paper started, then the previous paper
+    /// (from disk), or the start screen.
     fn back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.paper().cloned()
+            && view.update(cx, |view, cx| view.back_to_text(cx))
+        {
+            return;
+        }
         let showing_paper = matches!(self.view, View::Paper { .. });
         match self.history.back(showing_paper) {
             Some(id) => self.open_input(id.to_string(), window, cx),
@@ -828,6 +834,31 @@ mod tests {
         assert!(citations::tests::opens(cx).is_empty());
         drop(view);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn the_back_key_returns_to_the_text_and_then_leaves_the_paper(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.bind_keys([gpui::KeyBinding::new("cmd-[", Back, None)]));
+        let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));
+        let (reader, view, cx) = waiting_to_open(cx, store);
+        view.update(cx, |v, cx| v.scroll(Scroll::Line(1.), cx));
+        cx.run_until_parked();
+        let top = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |v, _| v.list.logical_scroll_top())
+        };
+        let start = top(cx);
+        for item in [40, 60] {
+            view.update(cx, |v, cx| v.jump(item, cx));
+            cx.run_until_parked();
+        }
+        cx.simulate_keystrokes("cmd-[");
+        assert_ne!(top(cx), start, "the second jump started elsewhere");
+        cx.simulate_keystrokes("cmd-[");
+        assert_eq!(top(cx), start);
+        // Nothing to return to: there's no earlier paper, so Back leads to the start screen.
+        assert!(reader.read_with(cx, |r, _| r.paper().is_some()));
+        cx.simulate_keystrokes("cmd-[");
+        assert!(reader.read_with(cx, |r, _| matches!(r.view, View::Empty)));
     }
 
     #[gpui::test]

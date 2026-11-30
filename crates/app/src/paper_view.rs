@@ -686,7 +686,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("⇧⌘N", "Show or hide notes"),
     ("⌃⇧H", "Show or hide all marks"),
     ("⌘\\", "Show or hide contents"),
-    ("⌘[", "Previous paper"),
+    ("⌘[", "Back to the text, then the previous paper"),
     ("Space / ⇧Space", "Page down / up"),
     ("Esc", "Stop the tool, then clear the selection"),
 ];
