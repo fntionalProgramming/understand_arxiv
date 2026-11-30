@@ -390,18 +390,24 @@ impl Rules {
         }
     }
 
+    /// Where a card would hang from: a spot on the line under the pointer, so it never covers the
+    /// glyphs there.
+    fn spot(&self) -> Bounds<Pixels> {
+        let (at, line) = (self.pointer, self.line);
+        Bounds::new(
+            point(at.x - px(8.), line.top()),
+            gpui::size(px(16.), line.size.height),
+        )
+    }
+
     /// The wait for `cite` ended.
-    fn show(&mut self, cite: usize) -> Act {
+    fn show(&mut self, cite: usize, fits: bool) -> Act {
         let Some(target) = self.hover.filter(|t| t.cite == cite) else {
             return Act::default();
         };
-        // Hung from the line under the pointer, so it never covers the glyphs there.
-        let (at, line) = (self.pointer, self.line);
-        let spot = Bounds::new(
-            point(at.x - px(8.), line.top()),
-            gpui::size(px(16.), line.size.height),
-        );
-        self.card = Some(Card { target, spot });
+        let spot = self.spot();
+        // No room: no card, so nothing invisible is open to take the next Esc.
+        self.card = fits.then_some(Card { target, spot });
         Act {
             wait: Timer::Stop,
             grace: Timer::Stop,
@@ -432,6 +438,28 @@ const LINE: f32 = 20.;
 const CARD_PADDING: f32 = 26.;
 const MAX_LINES: f32 = 8.;
 
+/// The narrowest card worth showing, and the room kept between the card and the window's edge.
+const MIN_WIDTH: f32 = 120.;
+const EDGE: f32 = 8.;
+
+/// The size of the card that fits beside the line `spot` in a window of `view` size, or `None`
+/// when there is no room for the label and one line of text. The one check for opening a card,
+/// drawing it and keeping it open: above or below the line (whichever has more room, less 12 px
+/// for the gap and the margin), at most 360 px wide and 16 px narrower than the window.
+fn room(
+    spot: Bounds<Pixels>,
+    view: gpui::Size<Pixels>,
+    has_label: bool,
+) -> Option<(Pixels, Pixels, usize)> {
+    let width = px(360.).min(view.width - px(2. * EDGE));
+    let height = spot.top().max(view.height - spot.bottom()) - px(12.);
+    let label = if has_label { LINE } else { 0. };
+    let lines = ((height.as_f32() - CARD_PADDING - label) / LINE)
+        .floor()
+        .min(MAX_LINES);
+    (width.as_f32() >= MIN_WIDTH && lines >= 1.).then_some((width, height, lines as usize))
+}
+
 /// How long the card stays after the pointer leaves, so it can be reached across the gap.
 const GRACE: Duration = Duration::from_millis(300);
 
@@ -451,7 +479,10 @@ impl Cites {
             Timer::Start(cite) => {
                 self.wait = Some(cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor().timer(DELAY).await;
-                    this.update(cx, |view, cx| view.cites.show(cite, cx)).ok();
+                    this.update_in(cx, |view, window, cx| {
+                        view.cites.show(cite, window.viewport_size(), cx)
+                    })
+                    .ok();
                 }));
             }
         }
@@ -597,8 +628,10 @@ impl Cites {
         self.apply(act, window, cx);
     }
 
-    fn show(&mut self, cite: usize, cx: &mut Context<PaperView>) {
-        let act = self.rules.show(cite);
+    fn show(&mut self, cite: usize, view: gpui::Size<Pixels>, cx: &mut Context<PaperView>) {
+        let spot = self.rules.spot();
+        let has_label = self.list.get(cite).is_some_and(|c| !c.label.is_empty());
+        let act = self.rules.show(cite, room(spot, view, has_label).is_some());
         self.apply_stopping(act, cx);
     }
 
@@ -650,17 +683,8 @@ impl Cites {
     ) -> Option<AnyElement> {
         let Card { target, spot } = self.rules.card?;
         let citation = self.list.get(target.cite)?;
-        // The card must fit on the roomier side of the line, with 12 px for the gap to it and the
-        // margin to the window's edge, or none opens. Its text shows whole lines only.
-        let height = window.viewport_size().height;
-        let room = spot.top().max(height - spot.bottom()) - px(12.);
-        let label_height = if citation.label.is_empty() { 0. } else { LINE };
-        let lines = ((room.as_f32() - CARD_PADDING - label_height) / LINE)
-            .floor()
-            .min(MAX_LINES);
-        if lines < 1. {
-            return None;
-        }
+        let (width, height, lines) =
+            room(spot, window.viewport_size(), !citation.label.is_empty())?;
         let label = (!citation.label.is_empty()).then(|| {
             div()
                 .debug_selector(|| "citation-label".into())
@@ -672,7 +696,7 @@ impl Cites {
             div()
                 .id("citation-preview")
                 .debug_selector(|| "citation-preview".into())
-                .max_w(px(360.))
+                .max_w(width)
                 .p_3()
                 .rounded_md()
                 .border_1()
@@ -681,7 +705,7 @@ impl Cites {
                 .shadow_md()
                 .text_size(px(14.))
                 .line_height(px(LINE))
-                .max_h(room)
+                .max_h(height)
                 .overflow_hidden()
                 .text_color(theme.text)
                 // Nothing under it reacts to the pointer, and a press on it isn't a press on the paper.
@@ -700,7 +724,7 @@ impl Cites {
                 .child(
                     div()
                         .debug_selector(|| "citation-text".into())
-                        .line_clamp(lines as usize)
+                        .line_clamp(lines)
                         .child(citation.text.clone()),
                 );
         // Below the line, or above it where there is no room, and inside the window.
@@ -1741,10 +1765,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// Rests on the citations nearest the top, the middle and the bottom of a window of height
-    /// `height` and checks each card: never over the pointer, never outside the window, and
-    /// absent when there is no room. Returns how many cards were shown.
-    fn cards_fit(cx: &mut TestAppContext, label: &str, height: f32) -> usize {
+    /// Rests on citations near the top, the middle and the bottom of a `width` by `height`
+    /// window and checks each card: never over the pointer, never past any edge, never wider
+    /// than `width` less 16 px, and absent when there is no room. Returns how many citations
+    /// were tested and how many cards were shown.
+    fn cards_fit(cx: &mut TestAppContext, label: &str, width: f32, height: f32) -> (usize, usize) {
         let mut blocks: Vec<Block> = (0..30)
             .map(|i| {
                 para(
@@ -1759,57 +1784,113 @@ pub(crate) mod tests {
             &"A long reference text. ".repeat(20),
         ));
         let (view, cx) = open_doc(cx, blocks);
-        cx.simulate_resize(gpui::size(px(800.), px(height)));
+        cx.simulate_resize(gpui::size(px(width), px(height)));
         cx.run_until_parked();
-        let visible: Vec<usize> = (0..30)
-            .filter(|k| {
-                let selector: &'static str = Box::leak(format!("text-{k}-0").into_boxed_str());
-                cx.debug_bounds(selector)
-                    .is_some_and(|b| b.top() >= px(40.) && b.bottom() <= px(height))
-            })
-            .collect();
-        let picks = match visible.as_slice() {
-            [] => vec![],
-            all => vec![all[0], all[all.len() / 2], all[all.len() - 1]],
+        // Citations whose first line can be pointed at, even if the window cuts the paragraph;
+        // in a very short window the title fills it, so scroll one into view.
+        let pointable = |cx: &mut VisualTestContext| -> Vec<usize> {
+            (0..30)
+                .filter(|k| {
+                    let selector: &'static str = Box::leak(format!("text-{k}-0").into_boxed_str());
+                    cx.debug_bounds(selector)
+                        .is_some_and(|b| b.top() >= px(0.) && b.top() + px(8.) < px(height))
+                })
+                .collect()
         };
-        let mut shown = 0;
+        let mut visible = pointable(cx);
+        for _ in 0..10 {
+            if !visible.is_empty() {
+                break;
+            }
+            view.update(cx, |v, cx| {
+                v.scroll(crate::paper_view::Scroll::Line(1.), cx)
+            });
+            cx.run_until_parked();
+            visible = pointable(cx);
+        }
+        assert!(
+            !visible.is_empty(),
+            "w={width} h={height}: nothing to point at"
+        );
+        let picks = [
+            visible[0],
+            visible[visible.len() / 2],
+            visible[visible.len() - 1],
+        ];
+        let (mut tested, mut shown) = (0, 0);
         for k in picks {
             let selector: &'static str = Box::leak(format!("text-{k}-0").into_boxed_str());
-            cx.simulate_mouse_move(point(px(1.), px(1.)), None, Modifiers::none());
+            cx.simulate_mouse_move(point(px(1.), px(height - 1.)), None, Modifiers::none());
             wait(cx, 400);
             let start = line_start(cx, selector);
             let on = rest_on(cx, &view, start, k);
+            tested += 1;
             wait(cx, 400);
             let Some(card) = cx.debug_bounds("citation-preview") else {
                 continue;
             };
             shown += 1;
-            let window = Bounds::new(point(px(0.), px(0.)), gpui::size(px(800.), px(height)));
+            let window = Bounds::new(point(px(0.), px(0.)), gpui::size(px(width), px(height)));
+            let at = format!("w={width} h={height} k={k}: {card:?}");
+            assert!(!card.contains(&on), "{at} covers {on:?}");
             assert!(
-                !card.contains(&on),
-                "h={height} k={k}: {card:?} covers {on:?}"
+                card.left() >= window.left()
+                    && card.right() <= window.right()
+                    && card.top() >= window.top()
+                    && card.bottom() <= window.bottom(),
+                "{at} leaves the window"
             );
             assert!(
-                card.top() >= window.top() && card.bottom() <= window.bottom(),
-                "h={height} k={k}: {card:?} leaves the window"
+                card.size.width <= px(f32::min(360., width - 16.)),
+                "{at} is too wide"
             );
         }
-        shown
+        (tested, shown)
     }
 
     #[gpui::test]
-    fn a_card_never_covers_its_citation_or_leaves_the_window_at_any_height(
-        cx: &mut TestAppContext,
-    ) {
-        let long = "Touvron, Martin, Stone, Albert, Almahairi, Babaei, Bashlykov, Batra (2023)";
+    fn a_card_never_covers_its_citation_or_leaves_the_window_at_any_size(cx: &mut TestAppContext) {
+        let long = "Touvron, Martin, Stone, Albert, Almahairi, Babaei, Bashlykov, Batra, Bhargava, Bhosale, Bhatt, Bia";
+        assert_eq!(long.chars().count(), 98);
         for label in ["[22]", long, &"Very long label ".repeat(60)] {
             for height in [120., 250., 300., 400., 450., 500., 760., 1080.] {
-                cards_fit(cx, label, height);
+                let (tested, _) = cards_fit(cx, label, 800., height);
+                assert!(tested > 0, "h={height}: no citation was tested");
+            }
+            // Narrow windows, short and tall.
+            for width in [240., 300., 350., 365., 370., 800.] {
+                for height in [260., 300., 700.] {
+                    let (tested, _) = cards_fit(cx, label, width, height);
+                    assert!(tested > 0, "w={width} h={height}: no citation was tested");
+                }
             }
         }
-        // A window with room for a whole card shows one; one with room for nothing, none.
-        assert!(cards_fit(cx, "[22]", 760.) > 0);
-        assert_eq!(cards_fit(cx, "[22]", 120.), 0);
+        // Room for a whole card shows one; room for nothing, none.
+        assert!(cards_fit(cx, "[22]", 800., 760.).1 > 0);
+        assert!(cards_fit(cx, "[22]", 370., 700.).1 > 0);
+    }
+
+    #[test]
+    fn the_room_for_a_card_is_one_check() {
+        let view = |w, h| gpui::size(px(w), px(h));
+        let line = |top| Bounds::new(point(px(50.), px(top)), gpui::size(px(16.), px(23.)));
+        // 20 px label + 20 px text + 26 px padding + 12 px = 78 px beside the line.
+        assert!(room(line(40.), view(800., 40. + 23. + 78.), true).is_some());
+        assert!(room(line(40.), view(800., 40. + 23. + 77.), true).is_none());
+        // Without a label, 20 px less. Above the line counts too.
+        assert!(room(line(60.), view(800., 100.), false).is_some());
+        assert!(room(line(57.), view(800., 100.), true).is_none());
+        // Width: 360, or the window less 16 px, or none below 120.
+        assert_eq!(
+            room(line(300.), view(800., 700.), true).unwrap().0,
+            px(360.)
+        );
+        assert_eq!(
+            room(line(300.), view(240., 700.), true).unwrap().0,
+            px(224.)
+        );
+        assert!(room(line(300.), view(135., 700.), true).is_none());
+        assert!(room(line(300.), view(136., 700.), true).is_some());
     }
 
     #[gpui::test]
@@ -2129,7 +2210,7 @@ pub(crate) mod tests {
 
     fn open_card(rules: &mut Rules, cite: usize) {
         rules.moved(at(), Some(marker(cite)), false);
-        rules.show(cite);
+        rules.show(cite, true);
         assert_eq!(rules.card.map(|c| c.target.cite), Some(cite));
     }
 
@@ -2202,7 +2283,7 @@ pub(crate) mod tests {
         r.reset();
         assert!(r.hover.is_none() && r.card.is_none() && r.dismissed.is_none());
         // Showing for a marker that is no longer hovered does nothing.
-        assert_eq!(r.show(1), Act::default());
+        assert_eq!(r.show(1, true), Act::default());
     }
 
     #[gpui::test]
