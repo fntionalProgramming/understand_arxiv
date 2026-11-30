@@ -27,6 +27,35 @@ cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
 | `try/annotate` (on `try/tables`) | Select, copy, highlight, underline, notes panel, ⌘/ sheet (A1–A6) | gpui window tests for every gesture and key, including real mouse events over laid-out text; offscreen dark-mode screenshots. **Not tried by hand yet** |
 | `try/round3` | All of the above, merged | All checks pass. Offscreen Metal screenshots (dark and light) of the Transformer and DDPM. **Not opened in a browser; clicks and keys checked only in tests** |
 
+## 2026-11-29: projects, zoom, canvas and Claude Code (planned)
+
+Made before building, after checking the pinned gpui, the test papers and the Claude Code docs.
+Each phase updates its rows if the build shows something different.
+
+| # | Chose | Considered, and why not | Undo |
+|---|---|---|---|
+| P1 | Every phase targets the Mac and the web. What a browser can't do gets a clear message, never a silent gap | Mac only: you asked for the web too | Put the feature behind a non-wasm `cfg` |
+| P2 | One shell state in Rust with two renderers: gpui on the Mac, HTML on the web. It replaces D3's three calls with one call each way | Writing the logic twice: the copies would drift | Go back to D3's calls in `web_shell.rs` |
+| P3 | On the web, the home page, create dialog and navbar are HTML. gpui draws the paper, canvas and annotations | gpui for all of it: loses the browser's own text fields (D1) | Draw the gpui versions on wasm |
+| P4 | A new pure crate, `project`, for the user's work, its commands and undo | Inside `app` or `store`: harder to test alone | Move it into `store` |
+| P5 | Every command gets a new version number that is never reused; undo goes back to the older number | +1 and −1: undo plus a new edit could look saved and lose work | None: needed for safe saving |
+| P6 | `project.json`, `document.json` (the user's work) and `view.json` (zoom, scroll, panels) are separate. `## Notes` in the paper file stays empty | Notes in the paper's Markdown: risks its lossless round trip | Export into `## Notes` on save |
+| P7 | Conflicts are found by comparing a hash of `document.json` with the last one saved or loaded | File dates: the browser's storage has none | Compare dates on the Mac |
+| P8 | One save at a time per project, always writing the latest state | Saves in parallel: they share a temporary file name | Give each write its own temporary name |
+| P9 | Delete uses the macOS Trash, or a `trash/` area kept for 30 days in the browser, both with Undo | Deleting for good in the browser: no way back | Change the 30 days |
+| P10 | Saved papers are copied into projects, and the originals stay. A saved copy of the same version is reused | Moving them: a failed move could lose papers. Downloading again: breaks "fetch once" | Delete the copied projects |
+| P11 | Links come from the parsed document. All that resolve are kept, but only citations can be clicked. The rest are logged and shown as plain text | Using the HTML: a paper opened from disk may not have it | Make the other link kinds clickable |
+| P12 | A click on a citation opens the reference's link, or an arXiv ID or DOI in its text. Only `http` and `https` links open | Links only: just 70 of 312 references in five papers have one; IDs bring it to about 169 | Drop the text search in `source_url` |
+| P13 | One scale multiplies every length in the paper, so zooming keeps the same lines | Scaling only the text (today): lines re-wrap | Put back the fixed column width |
+| P14 | ⌘[ goes back through jumps, then to the previous project, then Home | Jumps only: loses today's Back | Change the `Back` handler |
+| P15 | A is the arrow tool only on the canvas. Space pages the paper and pans the canvas. Tab switches modes only from the paper or canvas | Global keys: they clash with A1 and with typing | The key bindings |
+| P16 | Annotations are saved and can be undone. This replaces A2; A3's delete without asking stays | Keeping them in memory: they're lost on quit | Don't load `document.json` |
+| P17 | The terminal uses `alacritty_terminal`, including its own PTY, if its dependencies need no C library | `portable-pty`: a second crate for the same job. Zed's terminal code: it's GPL, so it isn't copied | Add `portable-pty` |
+| P18 | In the browser, the terminal and Ask Claude say "Claude Code needs the Mac app" | A bridge to the computer: needs a server | Hide both on the web |
+| P19 | Claude Code contacts Anthropic only when the user opens its panel or asks a question. Quick questions get read-only tools, and permission checks are never skipped | Full tools: a paper could contain instructions aimed at Claude | Remove the Claude features |
+| P20 | The Mac supplies the double-click time and Reduce Motion setting. The web uses 500 ms and the browser's reduced-motion setting | Fixed values everywhere: ignores the user's settings | Use fixed values |
+| P21 | ⌘Q and closing the window wait for the save and can be stopped. A Dock quit or logout can't be. The web saves when hidden and warns before leaving with unsaved work | Relying on gpui's quit hook: it gets 200 ms and can't cancel | Remove the checks before quitting |
+
 ## 2026-11-30: annotations (`try/annotate`, on top of `try/tables`)
 
 ### A1. Shortcuts borrowed from the readers people already use
