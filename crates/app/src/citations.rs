@@ -175,6 +175,10 @@ pub struct Cites {
     pointer: Point<Pixels>,
     /// The line of text the hovered citation is on.
     line: Bounds<Pixels>,
+    /// The citation whose card a press or Esc closed while the pointer was on it. It doesn't open
+    /// again until the pointer moves off it with no button held, or the hover is reset; a drag
+    /// from the press clears the hover but not this.
+    dismissed: Option<usize>,
     /// Waits out [`DELAY`] over `hover`; dropping it cancels the wait.
     wait: Option<Task<()>>,
     /// The citation whose preview is open, and the spot on its line the preview hangs from.
@@ -282,6 +286,9 @@ impl Cites {
             return;
         }
         let hover = hit.filter(|i| *i < self.list.len());
+        if hover != self.dismissed {
+            self.dismissed = None;
+        }
         if hover == self.hover {
             return;
         }
@@ -294,12 +301,14 @@ impl Cites {
             self.start_grace(window, cx);
         }
         // A new citation restarts the wait; moving within one, or a redraw, doesn't.
-        self.wait = hover.filter(|i| open != Some(*i)).map(|cite| {
-            cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(DELAY).await;
-                this.update(cx, |view, cx| view.cites.show(cite, cx)).ok();
-            })
-        });
+        self.wait = hover
+            .filter(|i| open != Some(*i) && self.dismissed != Some(*i))
+            .map(|cite| {
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(DELAY).await;
+                    this.update(cx, |view, cx| view.cites.show(cite, cx)).ok();
+                })
+            });
         cx.notify();
     }
 
@@ -341,6 +350,7 @@ impl Cites {
     /// was open.
     pub fn close(&mut self, cx: &mut Context<PaperView>) -> bool {
         self.wait = None;
+        self.dismissed = self.hover;
         self.dismiss(cx)
     }
 
@@ -1569,5 +1579,57 @@ pub(crate) mod tests {
         // Whole 20 px lines only.
         assert_eq!(text.size.height.as_f32() % 20., 0., "{text:?}");
         assert!(card.size.height <= px(300.) - px(12.), "{card:?}");
+    }
+
+    #[gpui::test]
+    fn a_click_on_the_citation_that_closed_its_card_does_not_open_it_again(
+        cx: &mut TestAppContext,
+    ) {
+        let none = Modifiers::none();
+        // A press, a 1 px drag, a release, then the pointer over the same citation.
+        let (view, cx) = open(cx);
+        let on = open_on(cx, &view);
+        cx.simulate_mouse_down(on, MouseButton::Left, none);
+        assert_eq!(open_preview(cx, &view), None);
+        cx.simulate_mouse_move(on + point(px(1.), px(0.)), MouseButton::Left, none);
+        cx.simulate_mouse_up(on + point(px(1.), px(0.)), MouseButton::Left, none);
+        cx.simulate_mouse_move(on, None, none);
+        wait(cx, 2000);
+        assert_eq!(open_preview(cx, &view), None, "after a click with jitter");
+        // A click with no movement, too.
+        cx.simulate_mouse_down(on, MouseButton::Left, none);
+        cx.simulate_mouse_up(on, MouseButton::Left, none);
+        cx.simulate_mouse_move(on + point(px(1.), px(0.)), None, none);
+        wait(cx, 2000);
+        assert_eq!(open_preview(cx, &view), None, "after a still click");
+        // Leaving the citation and coming back is a new visit.
+        cx.simulate_mouse_move(point(px(2.), on.y), None, none);
+        let start = line_start(cx, "text-0-0");
+        rest_on(cx, &view, start, 0);
+        wait(cx, 400);
+        assert_eq!(
+            open_preview(cx, &view),
+            Some(0),
+            "after leaving and coming back"
+        );
+    }
+
+    #[gpui::test]
+    fn a_drag_from_the_dismissing_press_that_ends_elsewhere_ends_the_memory(
+        cx: &mut TestAppContext,
+    ) {
+        let none = Modifiers::none();
+        let (view, cx) = open(cx);
+        let on = open_on(cx, &view);
+        let away = point(px(2.), on.y);
+        cx.simulate_mouse_down(on, MouseButton::Left, none);
+        cx.simulate_mouse_move(away, MouseButton::Left, none);
+        cx.simulate_mouse_up(away, MouseButton::Left, none);
+        // The first move without a button, off the citation, ends the memory.
+        cx.simulate_mouse_move(away + point(px(1.), px(0.)), None, none);
+        let start = line_start(cx, "text-0-0");
+        rest_on(cx, &view, start, 0);
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), Some(0));
     }
 }
