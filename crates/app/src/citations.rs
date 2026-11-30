@@ -1101,4 +1101,20 @@ pub(crate) mod tests {
         release(cx, near, 1);
         assert_eq!(opens(cx), [B1]);
     }
+
+    #[gpui::test]
+    fn a_right_press_closes_the_preview_and_stops_a_pending_open(cx: &mut TestAppContext) {
+        let right = |cx: &mut VisualTestContext, at| {
+            cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none())
+        };
+        let (view, cx, on) = on_first_citation(cx);
+        wait(cx, 400);
+        assert_eq!(open_preview(cx, &view), Some(0));
+        right(cx, on);
+        assert_eq!(open_preview(cx, &view), None);
+        click(cx, on);
+        wait(cx, 100);
+        right(cx, on);
+        assert!(opens(cx).is_empty());
+    }
 }

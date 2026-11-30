@@ -1724,6 +1724,18 @@ impl Render for PaperView {
                             }))
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
                             .on_mouse_down(MouseButton::Middle, cx.listener(Self::press))
+                            // A right press only ends a preview and a pending open.
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                                    view.cites.pressed(
+                                        event.button,
+                                        event.click_count,
+                                        event.position,
+                                        cx,
+                                    );
+                                }),
+                            )
                             .on_mouse_move(cx.listener(Self::drag))
                             .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
                             .on_mouse_up(MouseButton::Middle, cx.listener(Self::release))
