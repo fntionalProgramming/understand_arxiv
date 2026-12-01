@@ -13,6 +13,7 @@ use gpui::{
     Pixels, Point, SharedString, StyledImage, StyledText, Subscription, UnderlineStyle, Window,
     actions, div, img, list, prelude::*, px, relative,
 };
+use project::{ProjectDoc, Work};
 use store::Paper;
 
 use crate::{
@@ -663,6 +664,8 @@ actions!(
         Color4,
         Color5,
         DeleteAnnotation,
+        Undo,
+        Redo,
         ToggleMarks,
         AddNote,
         ToggleNotes,
@@ -683,8 +686,9 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("⌥1 / ⌥2", "Highlighter / underliner on or off"),
     ("⌃⌘1 … ⌃⌘5", "Yellow, green, blue, pink, purple"),
     ("⌃⌘N, N or A", "Write a note on the selection or mark"),
-    ("Return or ⌘↩ / Esc", "Save / cancel the note"),
+    ("Return or ⌘↩ / Esc", "Finish the note / undo its changes"),
     ("Click a mark, then ⌫", "Delete the mark"),
+    ("⌘Z / ⇧⌘Z", "Undo / redo"),
     ("⇧⌘N", "Show or hide notes"),
     ("⌃⇧H", "Show or hide all marks"),
     ("⌘\\", "Show or hide contents"),
@@ -714,6 +718,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-cmd-5", Color5, paper),
         KeyBinding::new("backspace", DeleteAnnotation, paper),
         KeyBinding::new("delete", DeleteAnnotation, paper),
+        KeyBinding::new("cmd-z", Undo, paper),
+        KeyBinding::new("shift-cmd-z", Redo, paper),
         KeyBinding::new("ctrl-shift-h", ToggleMarks, paper),
         KeyBinding::new("ctrl-cmd-n", AddNote, paper),
         KeyBinding::new("n", AddNote, paper),
@@ -798,9 +804,9 @@ pub struct PaperView {
     /// Block ids in reading order, to anchor annotations; and back.
     ids: Arc<Vec<String>>,
     index: HashMap<String, usize>,
-    /// The highlights and underlines on this paper. In memory only, for now.
-    annotations: Vec<Annotation>,
-    next_id: u64,
+    /// The project's highlights and underlines, changed only through its commands.
+    doc: Entity<ProjectDoc>,
+    _doc_changed: Subscription,
     /// The annotation clicked last (recoloured by ⌃⌘1–5, deleted by ⌫).
     selected: Option<u64>,
     /// The colour for the next mark; the last one used is kept.
@@ -813,6 +819,8 @@ pub struct PaperView {
     notes_open: bool,
     /// The mark whose note is being written, in the panel's note field.
     editing: Option<u64>,
+    /// That note as it was, for Esc.
+    note_before: Option<String>,
     note_field: Option<(Entity<TextField>, Subscription)>,
     /// The shortcut sheet over the paper (⌘/).
     shortcuts_open: bool,
@@ -832,7 +840,10 @@ pub struct PaperView {
 impl PaperView {
     pub fn new(items: Arc<Vec<Item>>, images: Images, cx: &mut Context<Self>) -> Self {
         let list = ListState::new(items.len(), ListAlignment::Top, px(1000.));
+        let doc = cx.new(|_| ProjectDoc::new(Work::default()));
         Self {
+            _doc_changed: cx.observe(&doc, |_, _, cx| cx.notify()),
+            doc,
             focus: cx.focus_handle(),
             texts: Arc::default(),
             pointer: Pointer::default(),
@@ -841,14 +852,13 @@ impl PaperView {
             drag_button: None,
             ids: Arc::default(),
             index: HashMap::new(),
-            annotations: Vec::new(),
-            next_id: 1,
             selected: None,
             color: Color::default(),
             tool: None,
             show_marks: true,
             notes_open: false,
             editing: None,
+            note_before: None,
             note_field: None,
             shortcuts_open: false,
             items,
@@ -861,6 +871,14 @@ impl PaperView {
             cites: Cites::default(),
             jumps: Jumps::default(),
         }
+    }
+
+    /// Changes the project's marks.
+    fn edit<R>(&self, cx: &mut App, edit: impl FnOnce(&mut ProjectDoc) -> R) -> R {
+        self.doc.update(cx, |doc, cx| {
+            cx.notify();
+            edit(doc)
+        })
     }
 
     /// What the paper's citation markers lead to, from [`crate::citations::resolve`].
@@ -898,32 +916,25 @@ impl PaperView {
         if let Some((a, b)) = self.selection.take() {
             let (from, to) = if a <= b { (a, b) } else { (b, a) };
             if let (Some(from), Some(to)) = (self.anchor(from), self.anchor(to)) {
-                let id = self.next_id;
-                self.next_id += 1;
-                self.annotations.push(Annotation {
-                    id,
+                let annotation = Annotation {
+                    id: 0, // `add` sets it.
                     from,
                     to,
                     mark,
                     color: self.color,
                     note: None,
-                });
-                self.selected = Some(id);
+                };
+                self.selected = Some(self.edit(cx, |doc| doc.add(annotation)));
             }
-        } else if let Some(annotation) = self.selected_annotation_mut() {
-            annotation.mark = mark;
+        } else if let Some(id) = self.selected {
+            self.edit(cx, |doc| doc.edit(id, |a| a.mark = mark));
         }
         cx.notify();
     }
 
-    fn selected_annotation_mut(&mut self) -> Option<&mut Annotation> {
-        let id = self.selected?;
-        self.annotations.iter_mut().find(|a| a.id == id)
-    }
-
     /// The annotation over a position (the latest one, if they overlap).
-    fn annotation_at(&self, at: Position) -> Option<u64> {
-        self.annotations.iter().rev().find_map(|a| {
+    fn annotation_at(&self, at: Position, cx: &App) -> Option<u64> {
+        self.doc.read(cx).annotations().iter().rev().find_map(|a| {
             let (from, to) = (self.position(&a.from)?, self.position(&a.to)?);
             (from <= at && at < to).then_some(a.id)
         })
@@ -940,12 +951,11 @@ impl PaperView {
     }
 
     fn edit_note(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let existing = self
-            .annotations
-            .iter()
-            .find(|a| a.id == id)
-            .and_then(|a| a.note.clone())
-            .unwrap_or_default();
+        let note = self.doc.read(cx).annotation(id).map(|a| a.note.clone());
+        let existing = note.flatten();
+        self.note_before = existing.clone();
+        let existing = existing.unwrap_or_default();
+        self.edit(cx, ProjectDoc::note_done);
         let field = self.note_field(window, cx);
         field.update(cx, |field, cx| field.set_text(existing, cx));
         window.focus(&field.focus_handle(cx), cx);
@@ -955,25 +965,27 @@ impl PaperView {
         cx.notify();
     }
 
-    /// The note field, made the first time a note is written. Return or ⌘↩ saves, Esc cancels;
-    /// either way the keyboard goes back to the paper.
+    /// The note field, made the first time a note is written. Every key changes the note, so
+    /// autosave keeps it. Return or ⌘↩ is done, Esc brings back the old note; either way the
+    /// keyboard goes back to the paper.
     fn note_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextField> {
         if let Some((field, _)) = &self.note_field {
             return field.clone();
         }
         let field = cx.new(|cx| TextField::new("Write a note", cx));
         let events = cx.subscribe_in(&field, window, |this, field, event, window, cx| {
+            let Some(id) = this.editing else { return };
             match event {
-                FieldEvent::Submitted => {
+                FieldEvent::Changed => {
                     let text = field.read(cx).text().trim().to_string();
-                    if let Some(id) = this.editing
-                        && let Some(annotation) = this.annotations.iter_mut().find(|a| a.id == id)
-                    {
-                        annotation.note = (!text.is_empty()).then_some(text);
-                    }
+                    let note = (!text.is_empty()).then_some(text);
+                    return this.edit(cx, |doc| doc.type_note(id, note));
                 }
-                FieldEvent::Cancelled => {}
-                FieldEvent::Changed => return,
+                FieldEvent::Submitted => this.edit(cx, ProjectDoc::note_done),
+                FieldEvent::Cancelled => {
+                    let note = this.note_before.take();
+                    this.edit(cx, |doc| doc.edit(id, |a| a.note = note));
+                }
             }
             this.editing = None;
             window.focus(&this.focus, cx);
@@ -993,12 +1005,8 @@ impl PaperView {
     /// Selects a mark and scrolls its text into view.
     fn jump_to(&mut self, id: u64, cx: &mut Context<Self>) {
         self.selected = Some(id);
-        if let Some(block) = self
-            .annotations
-            .iter()
-            .find(|a| a.id == id)
-            .and_then(|a| self.position(&a.from))
-        {
+        let mark = self.doc.read(cx).annotation(id);
+        if let Some(block) = mark.and_then(|a| self.position(&a.from)) {
             self.go_to(block.0 + 1, cx);
         }
         cx.notify();
@@ -1022,9 +1030,10 @@ impl PaperView {
 
     /// The right-hand panel: each mark in reading order, with its colour, quoted text and note.
     fn notes_panel(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut marks: Vec<&Annotation> = self.annotations.iter().collect();
+        let mut marks = self.doc.read(cx).annotations().to_vec();
         marks.sort_by_key(|a| self.position(&a.from));
-        let cards = marks.into_iter().map(|a| {
+        let count = marks.len();
+        let cards = marks.iter().map(|a| {
             let id = a.id;
             let quote: String = self.quote(a).unwrap_or_default();
             let quote = if quote.chars().count() > 160 {
@@ -1107,7 +1116,7 @@ impl PaperView {
                         .child(button("Delete mark", "delete-mark").on_click(cx.listener(
                             move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.annotations.retain(|a| a.id != id);
+                                this.edit(cx, |doc| doc.delete(id));
                                 if this.selected == Some(id) {
                                     this.selected = None;
                                 }
@@ -1116,7 +1125,7 @@ impl PaperView {
                         ))),
                 )
         });
-        let empty = self.annotations.is_empty();
+        let empty = count == 0;
         div()
             .w(px(NOTES_WIDTH))
             .flex_none()
@@ -1135,7 +1144,7 @@ impl PaperView {
                     .justify_between()
                     .text_color(theme.text)
                     .font_weight(FontWeight::MEDIUM)
-                    .child(format!("Notes ({})", self.annotations.len()))
+                    .child(format!("Notes ({count})"))
                     .child(div().text_color(theme.muted).font_weight(FontWeight::NORMAL).child("⇧⌘N")),
             )
             .child(
@@ -1160,8 +1169,8 @@ impl PaperView {
 
     fn set_color(&mut self, color: Color, cx: &mut Context<Self>) {
         self.color = color;
-        if let Some(annotation) = self.selected_annotation_mut() {
-            annotation.color = color;
+        if let Some(id) = self.selected {
+            self.edit(cx, |doc| doc.edit(id, |a| a.color = color));
         }
         cx.notify();
     }
@@ -1247,12 +1256,11 @@ impl PaperView {
             }
         } else if let Some(at) = started.filter(|_| event.button == MouseButton::Left) {
             // A plain click selects the mark under it, or deselects; a mark with a note shows it.
-            self.selected = self.annotation_at(at);
-            if self
-                .annotations
-                .iter()
-                .any(|a| Some(a.id) == self.selected && a.note.is_some())
-            {
+            self.selected = self.annotation_at(at, cx);
+            let mark = self
+                .selected
+                .and_then(|id| self.doc.read(cx).annotation(id));
+            if mark.is_some_and(|a| a.note.is_some()) {
                 self.notes_open = true;
             }
             cx.notify();
@@ -1295,11 +1303,19 @@ impl PaperView {
     }
 
     fn delete_annotation(&mut self, _: &DeleteAnnotation, _: &mut Window, cx: &mut Context<Self>) {
-        // Deleting a mark is routine and cheap to redo, so no confirmation.
+        // Deleting a mark is routine and can be undone, so no confirmation.
         if let Some(id) = self.selected.take() {
-            self.annotations.retain(|a| a.id != id);
+            self.edit(cx, |doc| doc.delete(id));
             cx.notify();
         }
+    }
+
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit(cx, ProjectDoc::undo);
+    }
+
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit(cx, ProjectDoc::redo);
     }
 
     /// What the toolbar says to do next, for where the reader is.
@@ -1466,10 +1482,10 @@ impl PaperView {
     }
 
     /// Every mark to draw this frame, as positions and a style; the selection last, on top.
-    fn spans(&self, theme: Theme) -> Vec<(Position, Position, HighlightStyle)> {
+    fn spans(&self, theme: Theme, cx: &App) -> Vec<(Position, Position, HighlightStyle)> {
         let mut spans: Vec<_> = if self.show_marks {
-            self.annotations
-                .iter()
+            let annotations = self.doc.read(cx).annotations().iter();
+            annotations
                 .filter_map(|a| {
                     let style = mark_style(a, self.selected == Some(a.id));
                     Some((self.position(&a.from)?, self.position(&a.to)?, style))
@@ -1614,10 +1630,12 @@ impl Render for PaperView {
         let images = self.images.clone();
         let formulas = self.formulas.clone();
         let zoom = self.zoom;
-        let spans = Arc::new(self.spans(Theme::for_window(window)));
+        let spans = Arc::new(self.spans(Theme::for_window(window), cx));
         // Blocks where a noted mark starts get a dot in the margin.
         let noted: Arc<std::collections::HashSet<usize>> = Arc::new(
-            self.annotations
+            self.doc
+                .read(cx)
+                .annotations()
                 .iter()
                 .filter(|a| a.note.is_some())
                 .filter_map(|a| self.position(&a.from).map(|p| p.0))
@@ -1706,6 +1724,8 @@ impl Render for PaperView {
                             .on_action(cx.listener(Self::copy_selection))
                             .on_action(cx.listener(Self::clear_selection))
                             .on_action(cx.listener(Self::delete_annotation))
+                            .on_action(cx.listener(Self::undo))
+                            .on_action(cx.listener(Self::redo))
                             .on_action(
                                 cx.listener(|v, _: &Highlight, _, cx| v.mark(Mark::Highlight, cx)),
                             )
@@ -2407,6 +2427,10 @@ fn display_size(width: Option<u32>, height: Option<u32>) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn marks(view: &PaperView, cx: &App) -> Vec<Annotation> {
+        view.doc.read(cx).annotations().to_vec()
+    }
     use gpui::Modifiers;
 
     #[test]
@@ -2694,6 +2718,7 @@ mod tests {
 
     #[gpui::test]
     fn real_mouse_events_select_laid_out_text(cx: &mut gpui::TestAppContext) {
+        cx.update(bind_keys);
         // Real events over real text layout: nothing here sets the pointer by hand.
         let paper = crate::contents::tests::paper(1);
         let items = Arc::new(prepare(&paper));
@@ -2728,10 +2753,10 @@ mod tests {
         cx.simulate_click(green, none);
         let highlight = button(cx, "tool-highlight");
         cx.simulate_click(highlight, none);
-        view.read_with(cx, |v, _| {
-            assert_eq!(v.annotations.len(), 1);
+        view.read_with(cx, |v, cx| {
+            assert_eq!(marks(v, cx).len(), 1);
             assert_eq!(
-                (v.annotations[0].mark, v.annotations[0].color),
+                (marks(v, cx)[0].mark, marks(v, cx)[0].color),
                 (Mark::Highlight, Color::Green)
             );
         });
@@ -2743,7 +2768,11 @@ mod tests {
         // The selected mark gets a Delete mark button.
         let delete = button(cx, "tool-delete");
         cx.simulate_click(delete, none);
-        view.read_with(cx, |v, _| assert!(v.annotations.is_empty()));
+        view.read_with(cx, |v, cx| assert!(marks(v, cx).is_empty()));
+        cx.simulate_keystrokes("cmd-z");
+        view.read_with(cx, |v, cx| assert_eq!(marks(v, cx).len(), 1));
+        cx.simulate_keystrokes("shift-cmd-z");
+        view.read_with(cx, |v, cx| assert!(marks(v, cx).is_empty()));
         // Re-select for the steps below.
         cx.simulate_mouse_move(start, None, none);
         cx.simulate_mouse_down(start, MouseButton::Left, none);
@@ -2762,8 +2791,8 @@ mod tests {
         cx.simulate_mouse_down(start, MouseButton::Middle, none);
         cx.simulate_mouse_move(end, MouseButton::Middle, none);
         cx.simulate_mouse_up(end, MouseButton::Middle, none);
-        view.read_with(cx, |v, _| {
-            let a = &v.annotations[0];
+        view.read_with(cx, |v, cx| {
+            let a = &marks(v, cx)[0];
             assert_eq!(
                 (a.from.block.as_str(), a.to.block.as_str()),
                 ("S1.p1", "S1.p2")
@@ -2849,7 +2878,7 @@ mod tests {
                 // Select "Attention", then highlight it (⌃⌘H / h): anchored to the block id.
                 drag(v, (0, 0), (0, 9), MouseButton::Left, window, cx);
                 v.mark(Mark::Highlight, cx);
-                let a = &v.annotations[0];
+                let a = &marks(v, cx)[0];
                 assert_eq!(
                     (a.from.block.as_str(), a.from.offset, a.to.offset),
                     ("S1.p1", 0, 9)
@@ -2859,14 +2888,14 @@ mod tests {
 
                 // ⌃⌘3 recolours the selected mark and becomes the colour for the next one.
                 v.set_color(Color::Blue, cx);
-                assert_eq!(v.annotations[0].color, Color::Blue);
+                assert_eq!(marks(v, cx)[0].color, Color::Blue);
 
                 // With the underliner on (⌥2), a selection is marked as soon as the drag ends.
                 v.toggle_tool(Mark::Underline, cx);
                 drag(v, (1, 4), (1, 12), MouseButton::Left, window, cx);
-                assert_eq!(v.annotations.len(), 2);
+                assert_eq!(marks(v, cx).len(), 2);
                 assert_eq!(
-                    (v.annotations[1].mark, v.annotations[1].color),
+                    (marks(v, cx)[1].mark, marks(v, cx)[1].color),
                     (Mark::Underline, Color::Blue)
                 );
 
@@ -2878,16 +2907,16 @@ mod tests {
 
                 // A middle-button drag highlights directly, across blocks.
                 drag(v, (0, 13), (1, 3), MouseButton::Middle, window, cx);
-                assert_eq!(v.annotations[2].mark, Mark::Highlight);
-                assert_eq!(v.annotations[2].to.block, "S1.p2");
+                assert_eq!(marks(v, cx)[2].mark, Mark::Highlight);
+                assert_eq!(marks(v, cx)[2].to.block, "S1.p2");
 
                 // Clicking inside the first mark selects it; ⌫ deletes it.
                 v.pointer.set(Some((0, 4)));
                 v.press(&down(50., MouseButton::Left), window, cx);
                 v.release(&up(50., MouseButton::Left), window, cx);
-                assert_eq!(v.selected, Some(v.annotations[0].id));
+                assert_eq!(v.selected, Some(marks(v, cx)[0].id));
                 v.delete_annotation(&DeleteAnnotation, window, cx);
-                assert_eq!(v.annotations.len(), 2);
+                assert_eq!(marks(v, cx).len(), 2);
 
                 // With the shortcut sheet open, Esc only closes the sheet.
                 v.selection = Some(((0, 0), (0, 4)));
@@ -2895,7 +2924,7 @@ mod tests {
                 v.clear_selection(&ClearSelection, window, cx);
                 assert!(!v.shortcuts_open && v.selection.is_some());
                 assert!(
-                    v.annotations
+                    marks(v, cx)
                         .iter()
                         .all(|a| a.from.offset != 0 || a.from.block != "S1.p1")
                 );
@@ -2914,7 +2943,7 @@ mod tests {
             view.update(cx, |v, cx| {
                 v.selection = Some(((0, 0), (0, 9)));
                 v.add_note(&AddNote, window, cx);
-                assert_eq!(v.annotations.len(), 1);
+                assert_eq!(marks(v, cx).len(), 1);
                 assert!(v.notes_open && v.editing.is_some());
                 assert!(v.is_typing(window, cx), "the note field has the keyboard");
             })
@@ -2932,17 +2961,17 @@ mod tests {
         send(cx, "  the key idea  ", FieldEvent::Submitted);
         cx.update(|window, cx| {
             view.update(cx, |v, cx| {
-                assert_eq!(v.annotations[0].note.as_deref(), Some("the key idea"));
+                assert_eq!(marks(v, cx)[0].note.as_deref(), Some("the key idea"));
                 assert!(v.editing.is_none() && !v.is_typing(window, cx));
                 // Editing again starts from the saved note; Esc keeps it unchanged.
-                let id = v.annotations[0].id;
+                let id = marks(v, cx)[0].id;
                 v.edit_note(id, window, cx);
                 assert_eq!(field.read(cx).text(), "the key idea");
             })
         });
         send(cx, "discarded", FieldEvent::Cancelled);
-        view.read_with(cx, |v, _| {
-            assert_eq!(v.annotations[0].note.as_deref(), Some("the key idea"));
+        view.read_with(cx, |v, cx| {
+            assert_eq!(marks(v, cx)[0].note.as_deref(), Some("the key idea"));
             assert!(v.editing.is_none());
         });
     }

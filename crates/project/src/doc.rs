@@ -30,6 +30,8 @@ pub struct ProjectDoc {
     saved_version: Option<u64>,
     undo: Vec<Step>,
     redo: Vec<Step>,
+    /// The annotation whose note is being typed, if typing it was the latest command.
+    typing: Option<u64>,
 }
 
 impl ProjectDoc {
@@ -43,6 +45,7 @@ impl ProjectDoc {
             saved_version: Some(0),
             undo: Vec::new(),
             redo: Vec::new(),
+            typing: None,
         }
     }
 
@@ -105,12 +108,32 @@ impl ProjectDoc {
         self.apply(Change { before, after });
     }
 
+    /// Changes a note with each key typed, so it can be saved at any time. Until
+    /// [`note_done`](Self::note_done) or another command, it's all one command.
+    pub fn type_note(&mut self, id: u64, note: Option<String>) {
+        let (same, steps) = (self.typing == Some(id), self.undo.len());
+        self.edit(id, |a| a.note = note);
+        if same
+            && self.undo.len() > steps
+            && let (Some(last), Some(first)) = (self.undo.pop(), self.undo.last_mut())
+        {
+            first.change.after = last.change.after;
+        }
+        self.typing = (self.undo.len() > steps || same).then_some(id);
+    }
+
+    /// The note is finished: typing in it again is a new command.
+    pub fn note_done(&mut self) {
+        self.typing = None;
+    }
+
     /// Applies a command, unless it changes nothing.
     fn apply(&mut self, change: Change) {
         if change.before == change.after {
             return;
         }
         replace(&mut self.work, &change.before, &change.after);
+        self.typing = None;
         self.redo.clear();
         self.undo.push(Step {
             change,
@@ -125,6 +148,7 @@ impl ProjectDoc {
         let Some(mut step) = self.undo.pop() else {
             return false;
         };
+        self.typing = None;
         replace(&mut self.work, &step.change.after, &step.change.before);
         std::mem::swap(&mut self.version, &mut step.version);
         self.redo.push(step);
@@ -136,6 +160,7 @@ impl ProjectDoc {
         let Some(mut step) = self.redo.pop() else {
             return false;
         };
+        self.typing = None;
         replace(&mut self.work, &step.change.before, &step.change.after);
         std::mem::swap(&mut self.version, &mut step.version);
         self.undo.push(step);
@@ -192,6 +217,26 @@ mod tests {
         assert!(doc.annotations().is_empty());
         while doc.redo() {}
         assert_eq!(doc.work(), &end);
+    }
+
+    #[test]
+    fn typing_a_note_is_one_command() {
+        let mut doc = ProjectDoc::new(Work::default());
+        let id = doc.add(mark());
+        let note = |doc: &ProjectDoc| doc.annotations()[0].note.clone();
+        for text in ["w", "wh", "why"] {
+            doc.type_note(id, Some(text.into()));
+            assert_eq!(note(&doc).as_deref(), Some(text));
+            assert!(doc.is_dirty());
+            doc.saved(doc.version());
+        }
+        doc.note_done();
+        doc.type_note(id, Some("why?".into()));
+        doc.undo();
+        assert_eq!(note(&doc).as_deref(), Some("why"));
+        doc.undo();
+        assert_eq!(note(&doc), None);
+        assert_eq!(doc.annotations().len(), 1);
     }
 
     #[test]
