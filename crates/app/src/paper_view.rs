@@ -32,7 +32,7 @@ use crate::{
     citations::{Citation, Citations, Cites, Hit, Marker, Seen, Spot, link_node},
     composer::{Composer, TextEnd, text_end},
     contents::{self, Section},
-    jump::{Jumps, flash_overlay},
+    jump::{Jumps, Step, flash_overlay},
     scaled_text::{ScaledText, Styles},
     text_field::{FieldEvent, TextField},
     theme::Theme,
@@ -1700,10 +1700,7 @@ impl PaperView {
                 .left(left)
                 .child(rows.draw(ix, names, window, cx))
                 .children(cards.under(ix, &view, zoom, names, theme, window))
-                .children(
-                    step.filter(|step| step.item == ix)
-                        .map(|step| step.place_row(zoom)),
-                );
+                .children(step.filter(|step| step.item == ix).map(Step::place_row));
             let row = div().w_full().flex().flex_col().items_center();
             row.child(column).into_any_element()
         })

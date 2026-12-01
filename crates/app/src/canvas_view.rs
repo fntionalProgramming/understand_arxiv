@@ -21,7 +21,7 @@ use crate::{
     canvas_items::{Editor, Tool},
     canvas_notes::Drawn,
     composer::TextEnd,
-    jump::{Above, Held, left},
+    jump::left,
     paper_view::{COLUMN_WIDTH, FitAll, FitSelection, PaperView},
     theme::Theme,
 };
@@ -392,7 +392,8 @@ impl PaperView {
         self.board.gesture = None;
         match mode {
             Mode::Canvas => self.open_canvas(cx),
-            Mode::Focus => self.close_canvas(),
+            // `restore` puts the reading view back where it was.
+            Mode::Focus => self.board.mode = Mode::Focus,
         }
         cx.notify();
     }
@@ -413,14 +414,7 @@ impl PaperView {
         self.text_moved(cx);
         // The list isn't drawn while the canvas is open, so this is what `view.json` gets.
         self.restore = Some(place);
-        let (row, part) = match held {
-            Some(Held {
-                item,
-                above: Above::Part(part),
-                ..
-            }) => (item, part),
-            _ => place,
-        };
+        let (row, part) = held.map_or(place, |held| (held.item, held.above));
         let height = self.list.bounds_for_item(row).map(|row| row.size.height);
         let height = height.filter(|_| self.asks.cards.has(row));
         self.board.camera.scale = self.across.scale;
@@ -431,22 +425,6 @@ impl PaperView {
             x: COLUMN_WIDTH / 2. + self.across.offset,
         });
         self.board.mode = Mode::Canvas;
-    }
-
-    fn close_canvas(&mut self) {
-        self.board.mode = Mode::Focus;
-        // If it wasn't ready, the reading view is still where it was.
-        if self.board.start.take().is_none()
-            && let Some(rows) = &self.board.rows
-        {
-            let middle = self.board.middle();
-            let (item, part) = rows.place(self.board.camera.to_doc(middle).y);
-            let y = rows.y(item, part).zip(rows.y(item, 0.));
-            let above = Above::Length(y.map_or(0., |(y, top)| y - top));
-            let down = px(middle.y);
-            self.restore = None;
-            self.jumps.held = Some(Held { item, above, down });
-        }
     }
 
     pub fn zoom_canvas(
@@ -1044,6 +1022,10 @@ pub(crate) mod tests {
         };
         assert_eq!(now, expected);
 
+        // Reading on there doesn't change where it goes back to.
+        view.update(cx, |v, cx| v.show_row(60, cx));
+        frame(cx);
+        assert!(cx.debug_bounds(text).is_none());
         cx.simulate_keystrokes("tab");
         frame(cx);
         assert!(cx.debug_bounds("paper-frame").is_none());
