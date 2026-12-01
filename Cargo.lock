@@ -196,6 +196,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "portable-pty",
  "project",
+ "serde_json",
  "store",
  "thiserror 2.0.21",
  "tokio",

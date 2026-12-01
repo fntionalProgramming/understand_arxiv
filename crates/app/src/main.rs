@@ -2,6 +2,9 @@
 
 mod card;
 mod citations;
+#[cfg(not(target_family = "wasm"))]
+#[allow(dead_code)] // Until the panel uses it.
+mod claude;
 mod contents;
 mod formulas;
 mod home;
