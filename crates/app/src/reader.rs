@@ -19,6 +19,7 @@ use crate::{
     paper_view::{self, PaperView, Scroll},
     perf,
     saving::{Closing, OpenProject, Status},
+    system,
     theme::Theme,
     tokio_bridge,
 };
@@ -340,6 +341,7 @@ impl Reader {
         self._project_changed = Some([
             cx.observe_in(&project, window, |this, _, window, cx| {
                 this.close_if_saved(window, cx);
+                this.hold_quits(cx);
                 cx.notify();
             }),
             // Scrolling, zooming and the panels all notify.
@@ -357,7 +359,15 @@ impl Reader {
                 ..view.read(cx).view_state()
             };
             project.update(cx, |project, cx| project.set_view(state, cx));
+            self.hold_quits(cx);
         }
+    }
+
+    /// Makes quits from outside the app wait while something isn't saved.
+    fn hold_quits(&self, cx: &App) {
+        let project = self.project.as_ref();
+        let ready = project.is_none_or(|p| p.read(cx).closing(cx) == Closing::Ready);
+        system::set_unsaved(!ready);
     }
 
     /// Saves now: ⌘S, or the window is no longer in front.
@@ -413,11 +423,12 @@ impl Reader {
         };
         self.project = None;
         self._project_changed = None;
+        self.hold_quits(cx);
         match next {
             Next::Home => self.show_home(window, cx),
             Next::Open(target) => self.show(target, window, cx),
             Next::CloseWindow => window.remove_window(),
-            Next::Quit => cx.quit(),
+            Next::Quit => system::quit(cx),
         }
     }
 
@@ -1159,6 +1170,32 @@ mod tests {
         cx.simulate_prompt_answer("Retry");
         cx.run_until_parked();
         assert_eq!((marks_on_disk(&store, &id), cx.windows().len()), (1, 0));
+        std::fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_quit_from_the_dock_waits_for_the_save(cx: &mut TestAppContext) {
+        use crate::system::{on_held_quit, tests::can_quit};
+        use std::{cell::Cell, rc::Rc};
+        assert!(can_quit(), "nothing is open");
+        let (reader, store, id, cx) = with_edited_project("quit", cx);
+        assert!(can_quit(), "nothing could start the quit again");
+        let held = Rc::new(Cell::new(0));
+        let count = held.clone();
+        on_held_quit(move || count.set(count.get() + 1));
+
+        let blocked = crate::saving::tests::block_saves(&store, &id);
+        assert!(!can_quit());
+        cx.update(|window, cx| reader.update(cx, |r, cx| r.leave(Next::Quit, window, cx)));
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt() && !can_quit());
+        assert_eq!(held.get(), 2);
+
+        std::fs::remove_dir(blocked).unwrap();
+        cx.simulate_prompt_answer("Retry");
+        cx.run_until_parked();
+        assert_eq!(marks_on_disk(&store, &id), 1);
+        assert!(can_quit());
         std::fs::remove_dir_all(store.cache().root()).unwrap();
     }
 

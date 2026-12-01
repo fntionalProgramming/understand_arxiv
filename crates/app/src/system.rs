@@ -1,7 +1,7 @@
-//! The system calls the app makes, in one place: the double-click time, reduced motion and opening
-//! a link.
+//! The system calls the app makes, in one place: the double-click time, reduced motion, opening a
+//! link, and holding back a quit while something isn't saved.
 
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
 
 use gpui::App;
 
@@ -77,9 +77,96 @@ pub fn open_url(url: &str, cx: &mut App) -> bool {
     true
 }
 
+thread_local! {
+    /// Whether a quit has to wait for a save. Until the app's thread says so, it doesn't.
+    static UNSAVED: Cell<bool> = const { Cell::new(false) };
+    /// Set once the app itself has decided to quit. Nothing holds that back.
+    static QUITTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The app calls this whenever it changes, so a quit can be answered without using gpui's state.
+pub fn set_unsaved(unsaved: bool) {
+    UNSAVED.set(unsaved);
+}
+
+/// Quits for good, whether or not everything is saved.
+pub fn quit(cx: &App) {
+    QUITTING.set(true);
+    cx.quit();
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub use quits::{hold_quits, on_held_quit};
+
+/// Quits that macOS starts (the Dock, logging out) don't go through the app's ⌘Q action. They ask
+/// the app's delegate first, which is gpui's and has no answer, so this adds one.
+#[cfg(not(target_family = "wasm"))]
+mod quits {
+    use std::cell::OnceCell;
+
+    use objc2::{
+        ffi,
+        runtime::{AnyClass, AnyObject, Imp, Sel},
+        sel,
+    };
+    use objc2_app_kit::NSApplicationTerminateReply as Reply;
+
+    use super::{QUITTING, UNSAVED};
+
+    thread_local! {
+        static ON_HELD: OnceCell<Box<dyn Fn()>> = const { OnceCell::new() };
+    }
+
+    /// What to do after a quit was held back. It's called by AppKit, perhaps while gpui's state is
+    /// in use, so it must not use that state itself.
+    pub fn on_held_quit(then: impl Fn() + 'static) {
+        // Set once, by `main`.
+        ON_HELD.with(|on_held| on_held.set(Box::new(then)).ok());
+    }
+
+    /// Adds the answer to gpui's delegate class, unless it has one. Call it before the app runs,
+    /// because AppKit may look up what its delegate can do only when it gets it.
+    pub fn hold_quits() {
+        let Some(class) = AnyClass::get(c"GPUIApplicationDelegate") else {
+            return eprintln!("quits from outside the app can't wait for a save");
+        };
+        let method = sel!(applicationShouldTerminate:);
+        if class.responds_to(method) {
+            return;
+        }
+        let answer: extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject) -> Reply = should_quit;
+        // SAFETY: the class is registered and never freed. `answer` has the arguments that the
+        // types below give: it returns an unsigned integer (Q), and takes the delegate (@), the
+        // selector (:) and the application (@). That is AppKit's signature for this method, so
+        // it's only called through a pointer of its real type. The runtime copies the types.
+        let added = unsafe {
+            let answer = std::mem::transmute::<extern "C-unwind" fn(_, _, _) -> _, Imp>(answer);
+            let class = std::ptr::from_ref(class).cast_mut();
+            ffi::class_addMethod(class, method, answer, c"Q@:@".as_ptr())
+        };
+        if !added.as_bool() {
+            eprintln!("quits from outside the app can't wait for a save");
+        }
+    }
+
+    /// Cancels a quit while something isn't saved, if the app can then start one itself.
+    extern "C-unwind" fn should_quit(_: &AnyObject, _: Sel, _: *mut AnyObject) -> Reply {
+        if QUITTING.get() || !UNSAVED.get() {
+            return Reply::TerminateNow;
+        }
+        ON_HELD.with(|on_held| match on_held.get() {
+            Some(then) => {
+                then();
+                Reply::TerminateCancel
+            }
+            None => Reply::TerminateNow,
+        })
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
 
     use super::*;
 
@@ -130,6 +217,21 @@ pub(crate) mod tests {
         let wait = Duration::try_from_secs_f64(objc2_app_kit::NSEvent::doubleClickInterval());
         assert!(wait.is_ok_and(|w| w >= Duration::from_millis(100) && w <= Duration::from_secs(5)));
         assert_eq!(double_click_interval(), Duration::from_millis(500));
+    }
+
+    /// What AppKit gets when it asks gpui's delegate whether the app can quit.
+    pub(crate) fn can_quit() -> bool {
+        use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+        hold_quits();
+        let class = objc2::runtime::AnyClass::get(c"GPUIApplicationDelegate").unwrap();
+        // SAFETY: the class inherits `new` from NSObject. The method ignores its argument, and
+        // its result and argument have the types that it was added with, which is checked here.
+        let reply: objc2_app_kit::NSApplicationTerminateReply = unsafe {
+            let delegate: Retained<AnyObject> = msg_send![class, new];
+            let application = std::ptr::null_mut::<AnyObject>();
+            msg_send![&*delegate, applicationShouldTerminate: application]
+        };
+        reply == objc2_app_kit::NSApplicationTerminateReply::TerminateNow
     }
 
     #[gpui::test]

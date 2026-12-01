@@ -74,6 +74,8 @@ fn run() {
         Err(e) => return log_error(&e.to_string()),
     };
 
+    #[cfg(not(target_family = "wasm"))]
+    system::hold_quits();
     gpui_platform::application().run(move |cx: &mut App| {
         #[cfg(target_family = "wasm")]
         load_fonts(cx);
@@ -140,18 +142,25 @@ fn run() {
         });
         match opened {
             Ok(window) => {
-                cx.on_action(move |_: &Quit, cx| {
-                    // Deferred, because the key press may come from this window, which can't be
-                    // updated until that's done.
-                    cx.defer(move |cx| {
-                        let leave = window.update(cx, |reader, window, cx| {
-                            reader.leave(Next::Quit, window, cx);
-                        });
-                        if leave.is_err() {
-                            cx.quit(); // The window is closed, and its project with it.
-                        }
+                let quit = move |cx: &mut App| {
+                    let leave = window.update(cx, |reader, window, cx| {
+                        reader.leave(Next::Quit, window, cx);
                     });
-                });
+                    if leave.is_err() {
+                        system::quit(cx); // The window is closed, and its project with it.
+                    }
+                };
+                // Deferred, because the key press may come from this window, which can't be
+                // updated until that's done.
+                cx.on_action(move |_: &Quit, cx| cx.defer(quit));
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    let cx = cx.to_async();
+                    // A task starts later, and starting one doesn't use gpui's state.
+                    system::on_held_quit(move || {
+                        cx.spawn(async move |cx| cx.update(quit)).detach()
+                    });
+                }
             }
             Err(e) => {
                 log_error(&format!("Couldn't open the window: {e}"));
