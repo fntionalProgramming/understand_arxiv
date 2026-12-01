@@ -10,7 +10,10 @@ use gpui::{
     MouseButton, Pixels, Role, SharedString, Subscription, Task, Window, actions, div, prelude::*,
     px, relative,
 };
-use project::ViewState;
+use project::{
+    ViewState,
+    viewport::{self, Zoom},
+};
 use store::Store;
 
 use crate::{
@@ -25,7 +28,6 @@ use crate::{
     terminal::Terminal,
     theme::Theme,
     tokio_bridge,
-    viewport::{self, Zoom},
 };
 
 actions!(

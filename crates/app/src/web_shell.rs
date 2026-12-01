@@ -7,13 +7,13 @@
 use std::{cell::RefCell, collections::HashMap};
 
 use gpui::{App, Context, Pixels, Point, point, px};
+use project::viewport::Zoom;
 use wasm_bindgen::prelude::*;
 
 use crate::{
     home::{Command, HELP, Home, Item, Kind, List, NEW, Step},
     import_field::{ArxivImportField, INVALID, State},
     reader::Choice,
-    viewport::Zoom,
 };
 
 /// What the user does on the page.

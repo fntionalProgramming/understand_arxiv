@@ -20,7 +20,10 @@ use gpui::{
     RenderImage, ScrollEvent, SharedString, StyledImage, Subscription, TextStyle, UnderlineStyle,
     Window, actions, canvas, div, img, list, prelude::*, px, relative,
 };
-use project::{ProjectDoc, ViewState, Work};
+use project::{
+    ProjectDoc, ViewState, Work,
+    viewport::{Axis, clamp_scale},
+};
 use store::Paper;
 
 use crate::{
@@ -32,7 +35,6 @@ use crate::{
     scaled_text::{ScaledText, Styles},
     text_field::{FieldEvent, TextField},
     theme::Theme,
-    viewport::{Axis, clamp_scale},
 };
 
 pub const COLUMN_WIDTH: f32 = 680.;

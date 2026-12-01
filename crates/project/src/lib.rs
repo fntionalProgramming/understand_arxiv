@@ -1,10 +1,12 @@
-//! A project: one paper plus everything the user made for it. Pure data: the undoable commands
-//! and what each of a project's three files holds. Reading and writing them is in `store`.
+//! A project: one paper plus everything the user made for it. Pure data and maths: the undoable
+//! commands, what each of a project's three files holds, and where things are in the view.
+//! Reading and writing the files is in `store`.
 //!
 //! The files refuse fields they don't know, so data from a newer app version counts as unreadable
 //! instead of losing what this version doesn't understand.
 
 mod doc;
+pub mod viewport;
 
 pub use doc::{Change, ProjectDoc};
 
