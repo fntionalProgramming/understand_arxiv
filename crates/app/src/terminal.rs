@@ -4,13 +4,20 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use gpui::{Context, FocusHandle, SharedString, Task, prelude::*};
+use gpui::{
+    App, Context, FocusHandle, Focusable, KeyDownEvent, Role, SharedString, Task, Window, div,
+    prelude::*,
+};
 use store::Store;
 
 use crate::{
     claude,
     session::{Session, Size},
+    system,
+    theme::Theme,
 };
+
+const INSTALL_STEPS: &str = "https://code.claude.com/docs/en/setup";
 
 enum Status {
     /// The panel hasn't been opened yet.
@@ -121,32 +128,117 @@ impl Terminal {
         }));
         cx.notify();
     }
+
+    /// Does what the button next to the message says.
+    fn act(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.status {
+            Status::NotInstalled => {
+                system::open_url(INSTALL_STEPS, cx);
+            }
+            Status::Exited(_) => {
+                // The button goes away.
+                window.focus(&self.focus, cx);
+                self.start(None, cx);
+            }
+            Status::Idle | Status::Starting | Status::Ready => {}
+        }
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Without a program to send it to, Tab goes to the button.
+        if event.keystroke.key == "tab" {
+            window.focus_next(cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// `terminal.starting`, `terminal.notInstalled` or `terminal.exited`.
+    fn message(&self, theme: Theme, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (text, button): (SharedString, _) = match &self.status {
+            Status::Idle | Status::Ready => return None,
+            Status::Starting => ("Starting Claude Code…".into(), None),
+            Status::NotInstalled => (
+                "Claude Code isn't installed".into(),
+                Some("Open the install steps"),
+            ),
+            Status::Exited(reason) => (reason.clone(), Some("Restart")),
+        };
+        let button = button.map(|label| {
+            div()
+                .id(label)
+                .debug_selector(|| label.into())
+                .role(Role::Button)
+                .aria_label(label)
+                .focusable()
+                .tab_stop(true)
+                .px_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(theme.divider)
+                .focus(|style| style.border_color(theme.accent))
+                .text_color(theme.accent)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.divider))
+                .on_click(cx.listener(|this, _, window, cx| this.act(window, cx)))
+                .child(label)
+        });
+        let status = div()
+            .id("terminal-status")
+            .role(Role::Status)
+            .aria_label(text.clone())
+            .child(text);
+        let row = div().flex_none().px_2().pb_1().flex().items_center();
+        Some(row.gap_3().text_sm().child(status).children(button))
+    }
+}
+
+impl Focusable for Terminal {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Terminal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .key_context("Terminal")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
+            .size_full()
+            .flex()
+            .flex_col()
+            .children(self.message(Theme::for_window(window), cx))
+    }
 }
 
 #[cfg(test)]
 pub mod tests {
-    use gpui::{Entity, TestAppContext};
+    use gpui::{Entity, TestAppContext, VisualTestContext};
 
     use super::*;
     use crate::session::tests::{fake, text};
 
     /// A terminal that runs this script instead of Claude Code.
-    fn running(script: &str, name: &str, cx: &mut TestAppContext) -> (Entity<Terminal>, PathBuf) {
+    fn running<'a>(
+        script: &str,
+        name: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Terminal>, PathBuf, &'a mut VisualTestContext) {
         cx.executor().allow_parking();
         let (store, project) = crate::saving::tests::new_project(name);
         let folder = fake(name, script);
-        let terminal = cx.new(|cx| Terminal {
+        let (terminal, cx) = cx.add_window_view(|_, cx| Terminal {
             folders: vec![folder.clone(), "/bin".into(), "/usr/bin".into()],
             ..Terminal::new(store, project.id, true, cx)
         });
         terminal.update(cx, |terminal, cx| terminal.open(None, cx));
-        (terminal, folder)
+        (terminal, folder, cx)
     }
 
     /// Lets the program and the threads run until `done`.
     pub fn wait_until(
         terminal: &Entity<Terminal>,
-        cx: &mut TestAppContext,
+        cx: &mut VisualTestContext,
         done: impl Fn(&Terminal) -> bool,
     ) {
         for _ in 0..500 {
@@ -159,16 +251,21 @@ pub mod tests {
         panic!("it took too long");
     }
 
+    fn click(button: &'static str, cx: &mut VisualTestContext) {
+        let at = cx.debug_bounds(button).expect(button).center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+    }
+
     #[gpui::test]
     fn the_exit_code_comes_with_a_restart_without_the_old_conversation(cx: &mut TestAppContext) {
         let script = "case \"$*\" in *--continue) exit 7;; esac; printf hello; exit 3";
-        let (terminal, folder) = running(script, "terminal-exit", cx);
+        let (terminal, folder, cx) = running(script, "terminal-exit", cx);
         let exited = |terminal: &Terminal, code| {
             let expected = format!("Claude Code exited with code {code}");
             matches!(&terminal.status, Status::Exited(reason) if **reason == expected)
         };
         wait_until(&terminal, cx, |terminal| exited(terminal, 7));
-        terminal.update(cx, |terminal, cx| terminal.start(None, cx));
+        click("Restart", cx);
         wait_until(&terminal, cx, |terminal| exited(terminal, 3));
         terminal.read_with(cx, |terminal, _| {
             let shown = text(&terminal.session.as_ref().unwrap().term);
@@ -179,5 +276,20 @@ pub mod tests {
             std::fs::remove_dir_all(terminal.store.cache().root()).unwrap();
         });
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[gpui::test]
+    fn without_claude_code_the_panel_links_to_the_install_steps(cx: &mut TestAppContext) {
+        let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));
+        let (terminal, cx) =
+            cx.add_window_view(|_, cx| Terminal::new(store, "none".into(), false, cx));
+        terminal.update(cx, |terminal, cx| terminal.open(None, cx));
+        cx.run_until_parked();
+        terminal.read_with(cx, |terminal, _| {
+            assert!(matches!(terminal.status, Status::NotInstalled));
+        });
+        click("Open the install steps", cx);
+        let opened = crate::citations::tests::opens(cx);
+        assert_eq!(opened, [INSTALL_STEPS]);
     }
 }
