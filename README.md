@@ -53,6 +53,8 @@ dark mode.
 | ⌘= / ⌘- / ⌘0 | Bigger / smaller / default text |
 | ⌘\\, or Hide / Show contents | Hide or show the table of contents (click an entry to go there) |
 | ⌘J | Toggle the bottom panel (placeholder for the prompt terminal) |
+| ⌘S | Save now |
+| ⌘Z / ⇧⌘Z | Undo / redo a mark or note (while the paper has the keyboard) |
 | ⌘Q | Quit |
 
 ### Annotating
@@ -60,8 +62,7 @@ dark mode.
 Select text by dragging (double-click a word, triple-click a paragraph), then mark it with the
 toolbar above the paper or the keys below. With nothing selected, Highlight and Underline in the
 toolbar turn that tool on or off. Marks and
-notes are kept only while the paper is open: nothing is saved yet, and there is no undo. ⌘/ shows
-these keys in the app.
+notes are saved in the paper's project a second after each change. ⌘/ shows these keys in the app.
 
 | Keys | Action |
 |---|---|
@@ -109,11 +110,17 @@ Everything fetched goes into a `cache/` folder in the directory you run the app 
 root with `cargo run`; it's gitignored):
 
 ```text
-cache/
-  2402.08954v1.md                 metadata (front matter), the paper body, and ## Notes
-  2402.08954v1/source.html        the HTML exactly as fetched from arXiv
-  2402.08954v1/figures/*.png      figures, downloaded once
+cache/v1/
+  papers/2402.08954v1.md              metadata (front matter), the paper body, and ## Notes
+  papers/2402.08954v1/source.html     the HTML exactly as fetched from arXiv
+  papers/2402.08954v1/figures/*.png   figures, downloaded once
+  projects/<id>/project.json          name, description, when it was last opened, size
+  projects/<id>/document.json         your marks and notes
+  projects/<id>/view.json             zoom, place in the paper, open panels
+  projects/<id>/papers/               the project's own copy of the paper's files
 ```
+
+Opening a link opens the last used project for that version of the paper, or makes a new one.
 
 Old-style IDs use `_` for `/` in file names, e.g. `math_0601001v1.md`.
 
@@ -121,7 +128,7 @@ Each `.md` file opens in any Markdown editor. Front-matter values are JSON (whic
 and each block is preceded by a comment such as `<!-- block: S2.p3.1 paragraph -->` that holds
 its stable ID, so the app can rebuild the exact same document from the file.
 
-Delete a paper's `.md` file (and its folder) to fetch it again.
+Deleting a paper from `papers/` doesn't change its projects.
 
 ## Develop
 

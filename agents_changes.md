@@ -349,3 +349,13 @@ Agents and branches (all start from `try/math`):
 - Crates: none added. `objc2-app-kit` gets `NSWorkspace` and `NSAccessibility`, `web-sys` gets `MediaQueryList`; `cargo tree` is the same as before on both targets.
 - Files: `crates/app/src/jump.rs`, `paper_view.rs`, `reader.rs`, `system.rs`, `main.rs`, `citations.rs` (tests), `crates/app/Cargo.toml`, `README.md`, `decisions.md`.
 - Not verified: anything on screen (Mac, Chrome or Safari), VoiceOver, the system settings for reduced motion, frame times during a jump.
+
+## coder · try/phase-2 · projects and saving (Phase 2 Task 1)
+
+- Opening a link now opens the last opened project for that exact paper version, or makes one. Its marks and notes are saved, with undo and redo, autosave, ⌘S, retries, conflicts, a save status in the bar, and a question before anything unsaved is closed. Zoom, place and panels are kept apart from that.
+- New crate `crates/project` (`ProjectDoc` and what the three JSON files hold). New `crates/store/src/projects.rs` (create, list, read, rename and edit, duplicate, size, Trash and restore) and `crates/app/src/saving.rs` (`OpenProject`, which does one read or write at a time). `Reader::leave(Next)` is the only way to close a project.
+- `PaperView` no longer has `annotations`: it reads and changes an `Entity<ProjectDoc>`. Notes change with each key typed (S6).
+- The app calls the web page through `arxivSave`, `arxivAsk` and `arxivDownload`, and the page calls `save` and `choose`. Task 2 replaces them (P2).
+- Choices: S1 to S16 in `decisions.md`; P7, P9, P10 and P14 updated. No crate is new to the tree (S16).
+- Not built, because they're Task 2: home, create dialog, card menu and the new bar. Nothing calls `projects`, `duplicate_project`, `trash_project`, `restore_project` or `project_folder` yet.
+- Not verified: the real Trash and moving a project back out of it, the dialogs and the save panel on screen, the note field by hand, anything in a browser (saving, conflicts between two tabs, the warning before leaving, the download), and VoiceOver.

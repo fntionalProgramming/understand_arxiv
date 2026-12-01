@@ -27,6 +27,29 @@ cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
 | `try/annotate` (on `try/tables`) | Select, copy, highlight, underline, notes panel, ⌘/ sheet (A1–A6) | gpui window tests for every gesture and key, including real mouse events over laid-out text; offscreen dark-mode screenshots. **Not tried by hand yet** |
 | `try/round3` | All of the above, merged | All checks pass. Offscreen Metal screenshots (dark and light) of the Transformer and DDPM. **Not opened in a browser; clicks and keys checked only in tests** |
 
+## 2026-11-30: projects and saving (`try/phase-2`)
+
+P1 to P21 below still apply. These are the choices they left open.
+
+| # | Chose | Considered, and why not | Undo |
+|---|---|---|---|
+| S1 | The three JSON files refuse fields they don't know, so a file from a newer app can't be opened, as if it were broken. That includes `view.json`. Later phases must add new fields with `#[serde(default)]` to keep opening old files | A version number in each file: it has to be raised by hand with every change | Remove `deny_unknown_fields` |
+| S2 | `project.json` is written last. A folder without it is an unfinished copy and isn't listed; its files stay on disk. A write to a project first checks that the file is there, so a late save or figure can't bring back part of a deleted project | Deleting unfinished copies: deletes without asking | `Store::check_exists`, `Store::project_ids` |
+| S3 | A project's folder is `projects/<paper>-<time in ms>`, with the paper under `papers/` in the same layout as the shared one, so the same code reads both. Formula pictures stay shared in `math/`, because they can be drawn again | A random ID: needs a crate | `Store::new_id`, `Store::key` |
+| S4 | One lock in `Store` for everything that writes to a project, so a rename and a size update can't overwrite each other | A lock for each project: more code, and writes are short | None |
+| S5 | A command is one annotation before and after, and undo swaps them | One type for each kind of edit: each needs its own undo | `project::Change` |
+| S6 | A note changes with each key typed, so a force-quit loses at most the last second of it. Typing it is one command, and Esc puts the old note back | Changing it on Return (as before): a force-quit would lose the whole note | The note field's events in `paper_view.rs` |
+| S7 | ⌘Z and ⇧⌘Z work while the paper has the keyboard, not while typing in a field | Everywhere: would undo marks while typing | `paper_view::bind_keys` |
+| S8 | If the file can't be read when the window is in front again, nothing is written until it can be. With unsaved edits, the bar says "Not saved" | Writing over it: it may come from a newer app | `OpenProject::start_check` |
+| S9 | A project that can't be saved asks the same question whether the app quits, the window closes, or another paper or the start screen opens. The last button then says "Close without saving" unless the app is quitting. During a conflict, the question is which version to keep | Saving in the background after closing: the edits would be out of sight | `Reader::leave` |
+| S10 | "Export a copy…" writes the user's work (`document.json`) as one file, and then the question comes back, so nothing closes until the user says so. In the browser it's a download | The whole folder: the paper can be fetched again. Closing after the export: in the browser, the app can't tell whether the download worked | `Reader::export` |
+| S11 | The place in the paper is the block at the top of the view and how much of it is above the view (0 to 1). It's put back once the first frame has measured that block | A character in the block: needs its laid-out lines, and figures have none | `PaperView::view_state` |
+| S12 | `view.json` is saved with everything else, and 1 s after a change. If that fails, it's only logged, because it isn't the user's work | Only when closing: a Dock quit would lose the place | `OpenProject::set_view` |
+| S13 | A duplicate is named "… copy" and keeps the original's last opened date, so a link still opens the project that was used last | Now as its date: the copy would count as opened | `Store::duplicate_project` |
+| S14 | In the browser, a write counts only when its transaction is complete, because the storage can still be full after the request worked. "Saved" and the moves to `trash/` need this | The request's success, as before | `committed` in `browser.rs` |
+| S15 | Only `Store::open_default` uses the real Trash. A store in any other folder, as in the tests, uses `trash/` | A setting for tests: one could forget it | `Store::system_trash` |
+| S16 | `tokio` (its lock, which needs no runtime) and `objc2-foundation` (the Trash) are new dependencies of `store`. Both were already in the tree, at the same versions | Our own lock; the `trash` crate | Remove them with S4 and P9 |
+
 ## 2026-11-30: citation links, preview and clicks (`try/phase-1`)
 
 Phase 1, tasks 2 and 3. Citation markers that lead to a reference in the paper are links on
@@ -159,14 +182,14 @@ Each phase updates its rows if the build shows something different.
 | P4 | A new pure crate, `project`, for the user's work, its commands and undo | Inside `app` or `store`: harder to test alone | Move it into `store` |
 | P5 | Every command gets a new version number that is never reused; undo goes back to the older number | +1 and −1: undo plus a new edit could look saved and lose work | None: needed for safe saving |
 | P6 | `project.json`, `document.json` (the user's work) and `view.json` (zoom, scroll, panels) are separate. `## Notes` in the paper file stays empty | Notes in the paper's Markdown: risks its lossless round trip | Export into `## Notes` on save |
-| P7 | Conflicts are found by comparing a hash of `document.json` with the last one saved or loaded | File dates: the browser's storage has none | Compare dates on the Mac |
+| P7 | Conflicts are found when the window is in front again: on the Mac by the date of `document.json`, in the browser by its contents, because the browser keeps no dates | A hash before every write: the spec doesn't ask for it | Check in `OpenProject::start_save` too |
 | P8 | One save at a time per project, always writing the latest state | Saves in parallel: they share a temporary file name | Give each write its own temporary name |
-| P9 | Delete uses the macOS Trash, or a `trash/` area kept for 30 days in the browser, both with Undo | Deleting for good in the browser: no way back | Change the 30 days |
-| P10 | Saved papers are copied into projects, and the originals stay. A saved copy of the same version is reused | Moving them: a failed move could lose papers. Downloading again: breaks "fetch once" | Delete the copied projects |
+| P9 | Delete uses the macOS Trash, or a `trash/` area in the browser, both with Undo. Nothing clears `trash/` | Clearing it after 30 days: not in the spec | None |
+| P10 | A new project gets its own copy of the paper's files, and the originals in `papers/` stay. A saved copy of the same version is reused. Papers that were already saved get a project when they're opened, not all at once | Moving them: a failed move could lose papers. Downloading again: breaks "fetch once". Copying every saved paper on the first run: not in the spec | Delete the copied projects |
 | P11 | Links come from the parsed document. All that resolve are kept, but only citations can be clicked. The rest are logged and shown as plain text | Using the HTML: a paper opened from disk may not have it | Make the other link kinds clickable |
 | P12 | A click on a citation opens the reference's link, or an arXiv ID or DOI in its text. Only `http` and `https` links open | Links only: just 70 of 312 references in five papers have one; IDs bring it to about 169 | Drop the text search in `source_url` |
 | P13 | One scale multiplies every length in the paper, so zooming keeps the same lines | Scaling only the text (today): lines re-wrap | Put back the fixed column width |
-| P14 | ⌘[ goes back through jumps, then to the previous project, then Home | Jumps only: loses today's Back | Change the `Back` handler |
+| P14 | ⌘[ goes back through jumps, then Home (the previous paper is removed with the link field, in Phase 2 Task 2) | Jumps only: loses today's Back. The previous project: not in the spec | Change the `Back` handler |
 | P15 | A is the arrow tool only on the canvas. Space pages the paper and pans the canvas. Tab switches modes only from the paper or canvas | Global keys: they clash with A1 and with typing | The key bindings |
 | P16 | Annotations are saved and can be undone. This replaces A2; A3's delete without asking stays | Keeping them in memory: they're lost on quit | Don't load `document.json` |
 | P17 | The terminal uses `alacritty_terminal`, including its own PTY, if its dependencies need no C library | `portable-pty`: a second crate for the same job. Zed's terminal code: it's GPL, so it isn't copied | Add `portable-pty` |
