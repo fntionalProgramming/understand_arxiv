@@ -231,8 +231,7 @@ impl Cards {
     ) -> Option<impl IntoElement + use<>> {
         let cards = self.0.get(&item)?.iter();
         let cards = cards.map(|card| card.draw(view, zoom, names, theme, window));
-        let column = div().flex_none().w(px(COLUMN_WIDTH * zoom));
-        let column = column.flex().flex_col().gap(px(8. * zoom));
+        let column = div().flex().flex_col().gap(px(8. * zoom));
         let column = column.pb(px(ROW_GAP * zoom));
         Some(column.text_size(px(CARD_TEXT * zoom)).children(cards))
     }

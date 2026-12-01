@@ -25,6 +25,7 @@ use crate::{
     scaled_text::{ScaledText, Styles},
     text_field::{FieldEvent, TextField},
     theme::Theme,
+    viewport::{Axis, clamp_scale},
 };
 
 pub const COLUMN_WIDTH: f32 = 680.;
@@ -823,8 +824,8 @@ pub struct PaperView {
     /// The shortcut sheet over the paper (⌘/).
     shortcuts_open: bool,
     items: Arc<Vec<Item>>,
-    /// Text zoom, 1.0 = default size.
-    zoom: f32,
+    /// The zoom, and where the view is across the column. Both spaces start in the middle.
+    across: Axis,
     /// Figures loaded from the cache; the rest show placeholders until downloaded.
     images: Arc<Images>,
     formulas: Arc<Formulas>,
@@ -864,7 +865,10 @@ impl PaperView {
             note_field: None,
             shortcuts_open: false,
             items,
-            zoom: 1.0,
+            across: Axis {
+                offset: 0.,
+                scale: 1.,
+            },
             images: Arc::new(images),
             formulas: Arc::default(),
             list,
@@ -888,7 +892,7 @@ impl PaperView {
 
     /// Shows the paper as it was left. Goes after [`with_texts`](Self::with_texts).
     pub fn with_view(mut self, view: &ViewState) -> Self {
-        self.zoom = view.zoom.clamp(0.6, 2.0);
+        self.across.scale = clamp_scale(view.zoom);
         self.contents_open = view.contents_open;
         self.notes_open = view.notes_open;
         let block = view.block.as_ref().and_then(|id| self.index.get(id));
@@ -916,7 +920,7 @@ impl PaperView {
             (top.item_ix, offset)
         });
         ViewState {
-            zoom: self.zoom,
+            zoom: self.across.scale,
             block: item.checked_sub(1).and_then(|b| self.ids.get(b).cloned()),
             offset,
             contents_open: self.contents_open,
@@ -1673,19 +1677,26 @@ impl PaperView {
     }
 
     pub fn zoom_level(&self) -> f32 {
-        self.zoom
+        self.across.scale
     }
 
-    /// `None` resets to the default size.
-    pub fn zoom(&mut self, step: Option<f32>, cx: &mut Context<Self>) {
-        let zoom = step.map_or(1.0, |step| (self.zoom + step).clamp(0.6, 2.0));
-        if zoom != self.zoom {
-            self.zoom = zoom;
-            self.text_moved(cx);
-            // Every block's height changes with the text size.
-            self.list.remeasure();
-            cx.notify();
+    /// Zooms. What's at a point in the window (or else in the middle of the view) stays there.
+    pub fn zoom_to(&mut self, scale: f32, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let scale = clamp_scale(scale);
+        let old = self.across.scale;
+        if scale == old {
+            return;
         }
+        let area = self.list.viewport_bounds();
+        let at = at.unwrap_or(area.center());
+        let held = self.hold(at.y);
+        self.text_moved(cx);
+        self.jumps.zoomed(held, scale / old);
+        let zoomed = self.across.zoomed(scale, f32::from(at.x - area.center().x));
+        self.across = zoomed.clamped(COLUMN_WIDTH, area.size.width.into());
+        // Every block's height changes with the text size.
+        self.list.remeasure();
+        cx.notify();
     }
 
     pub fn scroll(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
@@ -1737,7 +1748,8 @@ impl Render for PaperView {
         let items = self.items.clone();
         let images = self.images.clone();
         let formulas = self.formulas.clone();
-        let zoom = self.zoom;
+        let zoom = self.across.scale;
+        let left = px(self.across.to_screen(0.));
         let spans = Arc::new(self.spans(Theme::for_window(window), cx));
         // Blocks where a noted mark starts get a dot in the margin.
         let noted: Arc<std::collections::HashSet<usize>> = Arc::new(
@@ -1780,15 +1792,13 @@ impl Render for PaperView {
                 paint.ends.push((to, end.clone()));
                 markers.push(ask::marker(id, end, &view, zoom, paint.links, theme));
             }
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .items_center()
+            let column = div()
+                .flex_none()
+                .w(px(COLUMN_WIDTH * zoom))
+                .relative()
+                .left(left)
                 .child(
                     div()
-                        .flex_none()
-                        .w(px(COLUMN_WIDTH * zoom))
                         .relative()
                         .when(
                             ix.checked_sub(1).is_some_and(|b| noted.contains(&b)),
@@ -1808,7 +1818,6 @@ impl Render for PaperView {
                             &items[ix], &images, &formulas, theme, metrics, &paint, window, cx,
                         ))
                         .children(markers)
-                        .children(step.filter(|step| step.item == ix).map(Step::place_row))
                         .children(
                             flash
                                 .filter(|(item, _)| *item == ix)
@@ -1816,7 +1825,9 @@ impl Render for PaperView {
                         ),
                 )
                 .children(cards.under(ix, &view, zoom, paint.links, theme, window))
-                .into_any_element()
+                .children(step.filter(|step| step.item == ix).map(Step::place_row));
+            let row = div().w_full().flex().flex_col().items_center();
+            row.child(column).into_any_element()
         })
         .size_full();
         let theme = Theme::for_window(window);
@@ -3219,6 +3230,67 @@ mod tests {
             assert!((now.offset - 0.5).abs() < 0.01, "{}", now.offset);
             assert_eq!(ViewState { offset: 0.5, ..now }, left);
         });
+    }
+
+    /// A paper with a lot of math in an 800 px wide view, scrolled down.
+    fn long_paper(
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<PaperView>, &mut gpui::VisualTestContext) {
+        let mut paper = crate::contents::tests::paper(0);
+        let html = include_str!("../../document/tests/fixtures/2006.11239v2.html");
+        paper.doc = document::parse_html(html).unwrap();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            PaperView::new(Arc::new(prepare(&paper)), Images::new(), cx)
+                .with_texts(block_texts(&paper))
+        });
+        cx.simulate_resize(gpui::size(px(800.), px(700.)));
+        cx.run_until_parked();
+        view.update(cx, |v, cx| v.go_to(30, cx));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn the_word_under_the_pointer_stays_put(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = long_paper(cx);
+        // Where it can stay put sideways, because the column is wider than the view.
+        view.update(cx, |v, cx| v.zoom_to(2., None, cx));
+        cx.run_until_parked();
+        let items = view.read_with(cx, |v, _| v.items.clone());
+        let words = items.iter().enumerate().skip(1).flat_map(|(item, body)| {
+            let pieces = match body {
+                Item::Paragraph(Body::Flow { pieces, .. }) => pieces.as_slice(),
+                _ => &[],
+            };
+            pieces.iter().filter_map(move |piece| match piece {
+                Piece::Word(word) => Some(format!("text-{}-{}", item - 1, word.start?)),
+                Piece::Math { .. } => None,
+            })
+        });
+        // A word in the lower right of the view.
+        let at = gpui::point(px(500.), px(400.));
+        let found = words.filter_map(|word| {
+            let word: &'static str = word.leak();
+            Some((word, cx.debug_bounds(word)?.center()))
+        });
+        let far = |place: Point<Pixels>| (place - at).magnitude();
+        let found: Vec<_> = found.collect();
+        let nearest = found.iter().min_by(|a, b| far(a.1).total_cmp(&far(b.1)));
+        let &(word, at) = nearest.expect("a word is in view");
+
+        // The second one comes before the first one is drawn.
+        for scales in [&[2.5, 4.][..], &[3.], &[0.67], &[1.]] {
+            for &scale in scales {
+                view.update(cx, |v, cx| v.zoom_to(scale, Some(at), cx));
+            }
+            cx.run_until_parked();
+            let now = cx.debug_bounds(word).expect("still in view").center();
+            let off = now - at;
+            assert!(off.y.abs() < px(2.), "{off:?} at {scales:?}");
+            if scales.last() > Some(&2.) {
+                assert!(off.x.abs() < px(2.), "{off:?} at {scales:?}");
+            }
+        }
     }
 
     #[gpui::test]

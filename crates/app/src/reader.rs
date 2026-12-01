@@ -25,6 +25,7 @@ use crate::{
     terminal::Terminal,
     theme::Theme,
     tokio_bridge,
+    viewport::next_step,
 };
 
 actions!(
@@ -941,9 +942,16 @@ impl Reader {
         }
     }
 
-    fn zoom(&mut self, step: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(view) = self.paper() {
-            view.update(cx, |view, cx| view.zoom(step, cx));
+    /// Zooms to the scale that `to` picks, if there is one. The middle of the paper stays put.
+    fn zoom(
+        &mut self,
+        to: impl Fn(f32) -> Option<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scale = self.paper().map(|view| view.read(cx).zoom_level());
+        if let (Some(view), Some(scale)) = (self.paper(), scale.and_then(to)) {
+            view.update(cx, |view, cx| view.zoom_to(scale, None, cx));
             // Rendered again at the new size, so formulas stay sharp.
             self.render_math(window, cx);
             cx.notify(); // The navbar shows the zoom.
@@ -1104,11 +1112,15 @@ impl Render for Reader {
             )
             .on_action(cx.listener(|this, _: &Save, _, cx| this.save(cx)))
             .on_action(cx.listener(|this, _: &ToggleContents, _, cx| this.toggle_contents(cx)))
-            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| this.zoom(Some(0.1), window, cx)))
+            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
+                this.zoom(|scale| next_step(scale, true), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, window, cx| {
+                this.zoom(|scale| next_step(scale, false), window, cx)
+            }))
             .on_action(
-                cx.listener(|this, _: &ZoomOut, window, cx| this.zoom(Some(-0.1), window, cx)),
+                cx.listener(|this, _: &ZoomReset, window, cx| this.zoom(|_| Some(1.), window, cx)),
             )
-            .on_action(cx.listener(|this, _: &ZoomReset, window, cx| this.zoom(None, window, cx)))
             .on_action(cx.listener(|this, _: &LineDown, _, cx| this.scroll(Scroll::Line(1.), cx)))
             .on_action(cx.listener(|this, _: &LineUp, _, cx| this.scroll(Scroll::Line(-1.), cx)))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| this.scroll(Scroll::Page(1.), cx)))

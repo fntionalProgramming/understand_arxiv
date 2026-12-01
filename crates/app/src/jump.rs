@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Bounds, Context, ListOffset, Pixels, Role, Size, Task, Window, canvas, div, point,
-    prelude::*, px,
+    AnyElement, Bounds, Context, ListOffset, Pixels, Role, Task, Window, canvas, div, point,
+    prelude::*, px, size,
 };
 use web_time::Instant;
 
@@ -31,6 +31,8 @@ pub struct Jumps {
     /// Where each jump started, the latest one last.
     places: Vec<ListOffset>,
     glide: Option<Glide>,
+    /// What has to stay where it is, until the next frame draws the new zoom level.
+    held: Option<Held>,
     /// The reference (list item) that flashes, and since when.
     flash: Option<(usize, Instant)>,
     /// The "Back to text" pill is shown, if there is somewhere to return to.
@@ -43,6 +45,15 @@ impl Jumps {
     /// The text is moving some other way: the scroll to the reference ends where it is.
     pub fn stop(&mut self) {
         self.glide = None;
+        self.held = None;
+    }
+
+    /// The zoom changed, and all the heights with it. `held` has to stay where it is.
+    pub fn zoomed(&mut self, held: Option<Held>, ratio: f32) {
+        self.held = held;
+        for place in &mut self.places {
+            place.offset_in_item *= ratio;
+        }
     }
 
     #[cfg(test)]
@@ -60,35 +71,57 @@ struct Glide {
     from: Pixels,
 }
 
-/// Where the view has to be in one frame of a [`Glide`].
+/// A point in the paper: a list item, how much of it is above the point (from 0 to 1), and how
+/// far the point is down the view.
+#[derive(Clone, Copy)]
+pub struct Held {
+    item: usize,
+    above: f32,
+    down: Pixels,
+}
+
+/// Where the view has to be in one frame.
 #[derive(Clone, Copy)]
 pub struct Step {
     pub item: usize,
-    from: Pixels,
     view: Bounds<Pixels>,
-    /// How much of the way is still ahead, from 1 to 0.
-    left: f32,
+    to: Place,
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    /// For a [`Glide`] that started at `from`. `left` is how much of the way is still ahead, from
+    /// 1 to 0.
+    Third { from: Pixels, left: f32 },
+    /// Where it was, for a new zoom level.
+    Held(Held),
 }
 
 impl Step {
-    /// Goes into the reference's row, which [`PaperView::jump_step`] has put at the top of the
-    /// list (or lower, if the paper ends). The list then measures the rows above it and moves
-    /// down to the right place before anything is painted, so no frame shows a wrong one.
+    /// Goes over the item's row, which [`PaperView::jump_step`] has put at the top of the list
+    /// (or lower, if the paper ends). The list then measures the rows above it and moves to the
+    /// right place before anything is painted, so no frame shows a wrong one.
     pub fn place_row(self) -> AnyElement {
         canvas(
             move |row, window, _| {
-                let third = self.view.size.height / 3.;
-                let rest = third.max(row.top() - self.view.top());
-                // From far below, only the last half view, so the reference is in sight at once.
-                let start = self.from.min(rest + self.view.size.height / 2.);
-                let top = rest + (start - rest) * self.left;
+                let height = self.view.size.height;
+                let top = match self.to {
+                    Place::Third { from, left } => {
+                        let rest = (height / 3.).max(row.top() - self.view.top());
+                        // From far below, only the last half view, so the reference is in sight
+                        // at once.
+                        let start = from.min(rest + height / 2.);
+                        rest + (start - rest) * left
+                    }
+                    Place::Held(held) => held.down - row.size.height * held.above,
+                };
                 let view_top = point(row.left(), row.top() - top);
-                window.request_autoscroll(Bounds::new(view_top, Size::default()));
+                window.request_autoscroll(Bounds::new(view_top, size(px(0.), height)));
             },
             |_, _, _, _| {},
         )
         .absolute()
-        .top_0()
+        .inset_0()
         .into_any_element()
     }
 }
@@ -162,6 +195,21 @@ impl PaperView {
         cx.notify();
     }
 
+    /// What's at a place down the window. Until a frame draws the new zoom level, that's still
+    /// what the zoom before it held.
+    pub fn hold(&self, y: Pixels) -> Option<Held> {
+        let area = self.list.viewport_bounds();
+        let rows = (self.top_item()..self.list.item_count())
+            .map_while(|item| Some((item, self.list.bounds_for_item(item)?)));
+        let row = rows.take_while(|(_, row)| row.top() <= y).last();
+        let held = row.map(|(item, row)| Held {
+            item,
+            above: ((y - row.top()) / row.size.height.max(px(1.))).min(1.),
+            down: y - area.top(),
+        });
+        self.jumps.held.or(held)
+    }
+
     /// Returns to where the latest jump started; false if there's no jump to return from.
     pub fn back_to_text(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(place) = self.jumps.places.pop() else {
@@ -176,25 +224,28 @@ impl PaperView {
 
     /// Called by each render, before it makes the list: the step to draw now, if any.
     pub fn jump_step(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Step> {
-        let glide = self.jumps.glide.as_ref()?;
-        let elapsed = cx.background_executor().now() - glide.started;
-        let step = Step {
-            item: glide.item,
-            from: glide.from,
-            view: self.list.viewport_bounds(),
-            left: if cx.reduce_motion() {
+        let (item, to) = if let Some(held) = self.jumps.held.take() {
+            (held.item, Place::Held(held))
+        } else {
+            let glide = self.jumps.glide.as_ref()?;
+            let (item, from) = (glide.item, glide.from);
+            let elapsed = cx.background_executor().now() - glide.started;
+            let left = if cx.reduce_motion() {
                 0.
             } else {
                 left(elapsed, GLIDE)
-            },
+            };
+            if left == 0. {
+                self.jumps.glide = None;
+            }
+            (item, Place::Third { from, left })
         };
+        let view = self.list.viewport_bounds();
+        let step = Step { item, view, to };
         self.list.scroll_to(ListOffset {
             item_ix: step.item,
             offset_in_item: px(0.),
         });
-        if step.left == 0. {
-            self.jumps.glide = None;
-        }
         // Also after the last step: the next frame draws the citations' link nodes again.
         window.request_animation_frame();
         Some(step)
@@ -334,6 +385,25 @@ mod tests {
         assert!(cx.debug_bounds("back-to-text").is_some());
         wait(cx, 1);
         assert!(cx.debug_bounds("back-to-text").is_none());
+    }
+
+    #[gpui::test]
+    fn after_a_zoom_the_way_back_still_leads_to_the_same_sentence(cx: &mut TestAppContext) {
+        let (view, item, cx) = llama(cx);
+        view.update(cx, |v, cx| {
+            v.scroll(crate::paper_view::Scroll::Line(1.), cx)
+        });
+        let top = |cx: &mut VisualTestContext| {
+            let top = view.read_with(cx, |v, _| v.list.logical_scroll_top());
+            (top.item_ix, f32::from(top.offset_in_item))
+        };
+        let start = top(cx);
+        view.update(cx, |v, cx| v.jump(item, cx));
+        cx.run_until_parked();
+        view.update(cx, |v, cx| v.zoom_to(2., None, cx));
+        cx.run_until_parked();
+        view.update(cx, |v, cx| v.back_to_text(cx));
+        assert_eq!(top(cx), (start.0, start.1 * 2.));
     }
 
     #[gpui::test]

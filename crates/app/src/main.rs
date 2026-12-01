@@ -30,6 +30,7 @@ mod terminal_keys;
 mod text_field;
 mod theme;
 mod tokio_bridge;
+mod viewport;
 #[cfg(target_family = "wasm")]
 mod web_shell;
 
