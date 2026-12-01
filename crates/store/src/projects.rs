@@ -316,12 +316,20 @@ impl Store {
     }
 
     async fn write_json(&self, key: &str, value: &impl Serialize) -> Result<Stamp, StoreError> {
-        let json = serde_json::to_vec_pretty(value).map_err(|source| StoreError::Project {
-            key: key.into(),
-            source,
-        })?;
-        self.cache.put_stamped(key, &json).await
+        self.cache.put_stamped(key, &to_json(key, value)?).await
     }
+}
+
+/// What `document.json` holds for this work, to export it.
+pub fn work_to_json(work: &Work) -> Result<Vec<u8>, StoreError> {
+    to_json(WORK, work)
+}
+
+fn to_json(key: &str, value: &impl Serialize) -> Result<Vec<u8>, StoreError> {
+    serde_json::to_vec_pretty(value).map_err(|source| StoreError::Project {
+        key: key.into(),
+        source,
+    })
 }
 
 /// Moves a folder to the Mac's Trash and returns where it is there.

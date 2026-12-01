@@ -13,7 +13,7 @@ use gpui::{
     Pixels, Point, SharedString, StyledImage, StyledText, Subscription, UnderlineStyle, Window,
     actions, div, img, list, prelude::*, px, relative,
 };
-use project::{ProjectDoc, Work};
+use project::{ProjectDoc, ViewState, Work};
 use store::Paper;
 
 use crate::{
@@ -831,6 +831,9 @@ pub struct PaperView {
     images: Arc<Images>,
     formulas: Arc<Formulas>,
     pub(crate) list: ListState,
+    /// The item that a reopened project was left at, and how much of it was above the view, until
+    /// that item has been measured.
+    restore: Option<(usize, f32)>,
     contents: Vec<Section>,
     contents_open: bool,
     pub(crate) cites: Cites,
@@ -866,10 +869,73 @@ impl PaperView {
             images: Arc::new(images),
             formulas: Arc::default(),
             list,
+            restore: None,
             contents: Vec::new(),
             contents_open: false,
             cites: Cites::default(),
             jumps: Jumps::default(),
+        }
+    }
+
+    /// The project whose marks are shown and changed.
+    pub fn with_doc(mut self, doc: Entity<ProjectDoc>, cx: &mut Context<Self>) -> Self {
+        self._doc_changed = cx.observe(&doc, |_, _, cx| cx.notify());
+        self.doc = doc;
+        self
+    }
+
+    /// Shows the paper as it was left. Goes after [`with_texts`](Self::with_texts).
+    pub fn with_view(mut self, view: &ViewState) -> Self {
+        self.zoom = view.zoom.clamp(0.6, 2.0);
+        self.contents_open = view.contents_open;
+        self.notes_open = view.notes_open;
+        let block = view.block.as_ref().and_then(|id| self.index.get(id));
+        // The title is the first item, before the blocks.
+        let item = block.map_or(0, |block| block + 1);
+        self.list.scroll_to(ListOffset {
+            item_ix: item,
+            offset_in_item: px(0.),
+        });
+        self.restore = Some((item, view.offset.clamp(0., 1.)));
+        self
+    }
+
+    /// How the paper looks now, for `view.json`. The caller knows about the bottom panel.
+    pub fn view_state(&self) -> ViewState {
+        let (item, offset) = self.restore.unwrap_or_else(|| {
+            let top = self.list.logical_scroll_top();
+            let row = self.list.bounds_for_item(top.item_ix);
+            let height = row.map_or(px(0.), |row| row.size.height);
+            let offset = if height > px(0.) {
+                (top.offset_in_item / height).clamp(0., 1.)
+            } else {
+                0.
+            };
+            (top.item_ix, offset)
+        });
+        ViewState {
+            zoom: self.zoom,
+            block: item.checked_sub(1).and_then(|b| self.ids.get(b).cloned()),
+            offset,
+            contents_open: self.contents_open,
+            notes_open: self.notes_open,
+            ..ViewState::default()
+        }
+    }
+
+    /// Finishes [`with_view`](Self::with_view) once a frame has measured the block it scrolled to.
+    fn restore_scroll(&mut self, window: &Window) {
+        let Some((item, offset)) = self.restore else {
+            return;
+        };
+        if let Some(row) = self.list.bounds_for_item(item) {
+            self.list.scroll_to(ListOffset {
+                item_ix: item,
+                offset_in_item: row.size.height * offset,
+            });
+            self.restore = None;
+        } else if item < self.items.len() {
+            window.request_animation_frame();
         }
     }
 
@@ -1546,6 +1612,7 @@ impl PaperView {
     /// The text is moving (the wheel, keys, zoom, a click that goes somewhere): this ends a jump
     /// on its way, the citation preview, and a click waiting to open.
     pub(crate) fn text_moved(&mut self, cx: &mut Context<Self>) {
+        self.restore = None;
         self.jumps.stop();
         self.cites.text_moved(cx);
     }
@@ -1626,6 +1693,7 @@ impl Focusable for PaperView {
 
 impl Render for PaperView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.restore_scroll(window);
         let items = self.items.clone();
         let images = self.images.clone();
         let formulas = self.formulas.clone();
@@ -2929,6 +2997,34 @@ mod tests {
                         .all(|a| a.from.offset != 0 || a.from.block != "S1.p1")
                 );
             })
+        });
+    }
+
+    #[gpui::test]
+    fn the_place_in_the_paper_survives_a_new_zoom(cx: &mut gpui::TestAppContext) {
+        let paper = crate::contents::tests::paper(40);
+        let left = ViewState {
+            zoom: 2.,
+            block: Some("S20.p1".into()),
+            offset: 0.5,
+            contents_open: false,
+            notes_open: true,
+            ..ViewState::default()
+        };
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            PaperView::new(Arc::new(prepare(&paper)), Images::new(), cx)
+                .with_texts(block_texts(&paper))
+                .with_view(&left)
+        });
+        for _ in 0..3 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        view.read_with(cx, |v, _| {
+            assert!(v.restore.is_none(), "the block was measured");
+            let now = v.view_state();
+            assert!((now.offset - 0.5).abs() < 0.01, "{}", now.offset);
+            assert_eq!(ViewState { offset: 0.5, ..now }, left);
         });
     }
 

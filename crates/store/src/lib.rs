@@ -21,7 +21,7 @@ use document::Document;
 
 pub use cache::Cache;
 pub use markdown::{FORMAT_VERSION, to_markdown};
-pub use projects::{Project, Trashed, WorkStamp};
+pub use projects::{Project, Trashed, WorkStamp, work_to_json};
 pub use read::{FormatError, from_markdown};
 
 /// Everything stored about one paper version.

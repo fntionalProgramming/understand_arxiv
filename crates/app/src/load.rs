@@ -4,7 +4,8 @@
 
 use arxiv::{ArxivError, ArxivId, Client, IdError, parse_id};
 use document::{ParseError, parse_html};
-use store::{FormatError, Paper, Store, StoreError};
+use store::{FormatError, Paper, Project, Store, StoreError};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
@@ -16,6 +17,8 @@ pub enum LoadError {
     Parse(#[from] ParseError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error("Can't open this project: its copy of {id} can't be read.")]
+    NoPaper { id: String },
     /// Only the browser build reads the version from the page.
     #[cfg(target_family = "wasm")]
     #[error("Couldn't tell which version of {id} arXiv sent.")]
@@ -28,6 +31,49 @@ pub enum Origin {
     Saved,
     /// Fetched from arXiv just now (and saved).
     Downloaded,
+}
+
+/// Milliseconds since 1970.
+fn now() -> u64 {
+    let time = SystemTime::now().duration_since(UNIX_EPOCH);
+    time.map_or(0, |time| time.as_millis() as u64)
+}
+
+/// The project for a link: the last opened one for exactly that version of the paper, or else a
+/// new one.
+pub async fn project_for(
+    client: &Client,
+    store: &Store,
+    input: &str,
+) -> Result<(String, Origin), LoadError> {
+    let id = parse_id(input)?;
+    if id.version().is_some()
+        && let Some(project) = store.latest_project(&id).await?
+    {
+        return Ok((project, Origin::Saved));
+    }
+    let (paper, origin) = open(client, store, input).await?;
+    let project = match store.latest_project(&paper.meta.id).await? {
+        Some(project) => project,
+        None => store.create_project(&paper.meta, "", "", now()).await?,
+    };
+    Ok((project, origin))
+}
+
+/// Opens a project and its own copy of the paper. Never uses the network.
+pub async fn open_project(store: &Store, id: &str) -> Result<(Project, Paper), LoadError> {
+    let project = store.read_project(id).await?;
+    let paper = parse_id(&project.info.arxiv_id)?;
+    let paper = read_saved(&store.project_papers(id), &paper)
+        .await?
+        .ok_or_else(|| LoadError::NoPaper {
+            id: paper.to_string(),
+        })?;
+    let opened = store.update_project(id, |info| info.last_opened = now());
+    if let Err(e) = opened.await {
+        eprintln!("the last opened date wasn't saved: {e}");
+    }
+    Ok((project, paper))
 }
 
 /// A versioned ID that is already saved opens with no network call. An unversioned one asks
@@ -197,6 +243,31 @@ mod tests {
             (paper.meta.title.as_str(), origin),
             ("Saved", Origin::Saved)
         );
+        std::fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[test]
+    fn a_saved_paper_gets_one_project_with_its_own_copy() {
+        // As above, any network call would fail.
+        let store = Arc::new(temp_store("project"));
+        save(&store, "2402.99999v1");
+        let open = || {
+            let store = store.clone();
+            block_on(spawn(async move {
+                let client = Client::new().unwrap();
+                let (id, _) = project_for(&client, &store, "2402.99999v1").await?;
+                open_project(&store, &id).await
+            }))
+            .unwrap()
+        };
+        let (project, paper) = open();
+        assert_eq!(project.info.arxiv_id, "2402.99999v1");
+        assert_eq!(project.info.name, "Saved");
+        // The second time there's no need for the shared copy.
+        std::fs::remove_dir_all(store.cache().root().join("v1/papers")).unwrap();
+        let (again, same_paper) = open();
+        assert_eq!((again.id, same_paper), (project.id, paper));
+        assert!(again.info.last_opened >= project.info.last_opened);
         std::fs::remove_dir_all(store.cache().root()).unwrap();
     }
 

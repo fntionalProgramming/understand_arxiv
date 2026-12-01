@@ -121,6 +121,26 @@
                 pointer-events: none;
                 z-index: 1;
             }
+            #saved {
+                color: var(--muted);
+            }
+            .choices {
+                display: flex;
+                gap: 6px;
+            }
+            dialog {
+                max-width: 420px;
+                color: var(--text);
+                background: var(--surface);
+                border: 1px solid var(--divider);
+                border-radius: 10px;
+            }
+            #unsaved-message {
+                margin-top: 0;
+                font-weight: 500;
+            }
+            #saved[data-state="Failed"],
+            #saved[data-state="Conflict"],
             body[data-state="error"] #status {
                 color: var(--error);
             }
@@ -133,6 +153,8 @@
         <header class="bar">
             <button id="back" type="button" hidden>‹ Back</button>
             <span id="title">aRxiv</span>
+            <span id="saved" role="status" aria-live="polite"></span>
+            <span id="save-choices" class="choices"></span>
             <form id="open" autocomplete="off">
                 <input
                     id="link"
@@ -147,6 +169,11 @@
         </header>
         <p id="hint" class="message">Paste or type a link above, then press Return</p>
         <p id="status" class="message" role="status" aria-live="polite"></p>
+        <dialog id="unsaved" aria-labelledby="unsaved-message" aria-describedby="unsaved-reason">
+            <p id="unsaved-message"></p>
+            <p id="unsaved-reason"></p>
+            <div id="unsaved-choices" class="choices"></div>
+        </dialog>
         <noscript><p class="message">aRxiv needs JavaScript and WebGPU.</p></noscript>
     </body>
 </html>

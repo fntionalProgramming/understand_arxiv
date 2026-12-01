@@ -9,6 +9,7 @@ use gpui::{
     App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseMoveEvent,
     Pixels, SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
 };
+use project::ViewState;
 use store::Store;
 
 use crate::{
@@ -17,6 +18,7 @@ use crate::{
     load,
     paper_view::{self, PaperView, Scroll},
     perf,
+    saving::{Closing, OpenProject, Status},
     text_field::{FieldEvent, TextField},
     theme::Theme,
     tokio_bridge,
@@ -26,6 +28,7 @@ actions!(
     reader,
     [
         Back,
+        Save,
         TogglePanel,
         ToggleContents,
         ZoomIn,
@@ -60,6 +63,24 @@ enum View {
     Error(SharedString),
 }
 
+/// What happens once the open project can close.
+pub enum Next {
+    Back,
+    Open(String),
+    CloseWindow,
+    Quit,
+}
+
+/// What the user can do about a project that isn't saved, in the bar and in the dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    Retry,
+    Export,
+    CloseWithoutSaving,
+    KeepMine,
+    LoadFromDisk,
+}
+
 pub struct Reader {
     /// The window's root focus: paper scrolling and shortcuts.
     focus: FocusHandle,
@@ -70,6 +91,13 @@ pub struct Reader {
     history: History,
     mode: Mode,
     view: View,
+    /// The project behind the paper on screen.
+    project: Option<Entity<OpenProject>>,
+    _project_changed: Option<[Subscription; 2]>,
+    /// Set while the project is closing.
+    next: Option<Next>,
+    /// The dialog about a project that can't be saved is open.
+    asking: bool,
     client: Arc<Client>,
     store: Arc<Store>,
     /// The paper being opened; replacing it drops (cancels) the previous one.
@@ -83,11 +111,12 @@ pub struct Reader {
     formula_list: Arc<Vec<paper_view::FormulaRef>>,
     /// The bottom panel, reserved for the prompt terminal (an empty placeholder in Phase 1).
     panel_open: bool,
-    /// The contents panel; kept from paper to paper.
+    /// The contents panel.
     contents_open: bool,
     panel_height: Pixels,
     resizing_panel: bool,
     _appearance: Subscription,
+    _activation: Subscription,
     _field_events: Subscription,
     /// The page's open/back requests (browser build).
     #[cfg(target_family = "wasm")]
@@ -119,6 +148,10 @@ impl Reader {
             history: History::default(),
             mode: Mode::Focus,
             view: View::Empty,
+            project: None,
+            _project_changed: None,
+            next: None,
+            asking: false,
             client,
             store,
             loading: None,
@@ -134,6 +167,13 @@ impl Reader {
                 // Formulas are pictures in the text colour, so they're drawn again.
                 this.render_math(window, cx);
                 cx.notify();
+            }),
+            _activation: cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.save(cx);
+                } else if let Some(project) = &this.project {
+                    project.update(cx, OpenProject::check_disk);
+                }
             }),
             _field_events,
             #[cfg(target_family = "wasm")]
@@ -155,6 +195,10 @@ impl Reader {
         {
             return;
         }
+        self.leave(Next::Back, window, cx);
+    }
+
+    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let showing_paper = matches!(self.view, View::Paper { .. });
         match self.history.back(showing_paper) {
             Some(id) => self.open_input(id.to_string(), window, cx),
@@ -197,6 +241,12 @@ impl Reader {
             return cx.notify();
         }
         self.field_error = None;
+        cx.notify();
+        self.leave(Next::Open(input), window, cx);
+    }
+
+    /// Opens the project for a link that [`open`](Self::open) has checked.
+    fn show(&mut self, input: String, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_paper(cx);
         window.focus(&self.focus, cx);
         self.view = View::Loading(format!("Opening {input}…").into());
@@ -209,7 +259,9 @@ impl Reader {
             let net_store = store.clone();
             let net_client = client.clone();
             let result = tokio_bridge::spawn(async move {
-                let (paper, origin) = load::open(&net_client, &net_store, &input).await?;
+                let (id, origin) = load::project_for(&net_client, &net_store, &input).await?;
+                let (project, paper) = load::open_project(&net_store, &id).await?;
+                let papers = net_store.project_papers(&id);
                 let sections = contents::sections(&paper.doc);
                 let cites = citations::resolve(&paper.doc);
                 for href in &cites.unresolved {
@@ -221,7 +273,7 @@ impl Reader {
                 let mut missing = Vec::new();
                 for src in paper_view::figure_srcs(&items) {
                     // A figure the cache can't read is simply fetched again.
-                    match net_store
+                    match papers
                         .read_figure(&paper.meta.id, &src)
                         .await
                         .ok()
@@ -236,13 +288,13 @@ impl Reader {
                     }
                 }
                 Ok::<_, load::LoadError>((
-                    paper, origin, items, images, missing, sections, cites.list,
+                    project, paper, origin, items, images, missing, sections, cites.list,
                 ))
             })
             .await;
             this.update_in(cx, |this, window, cx| {
                 this.view = match result {
-                    Ok((paper, origin, items, images, missing, sections, links)) => {
+                    Ok((project, paper, origin, items, images, missing, sections, links)) => {
                         eprintln!(
                             "opened {} ({origin:?}) in {:?}",
                             paper.meta.id,
@@ -250,14 +302,24 @@ impl Reader {
                         );
                         this.history.opened(paper.meta.id.clone());
                         let items_for_math = items.clone();
-                        let open = this.contents_open;
+                        let left = project.view.clone();
+                        this.contents_open = left.contents_open;
+                        this.panel_open = left.panel_open;
+                        this.set_panel_height(px(left.panel_height), window);
+                        let project_id = project.id.clone();
+                        let project =
+                            cx.new(|cx| OpenProject::new(project, this.store.clone(), cx));
+                        let doc = project.read(cx).doc().clone();
                         let texts = paper_view::block_texts(&paper);
                         let view = cx.new(|cx| {
                             PaperView::new(items, images, cx)
-                                .with_contents(sections, open)
+                                .with_contents(sections, left.contents_open)
                                 .with_texts(texts)
                                 .with_links(links)
+                                .with_doc(doc, cx)
+                                .with_view(&left)
                         });
+                        this.set_project(project, &view, window, cx);
                         // The paper takes the keyboard, so its keys (⌘/, ⇧⌘N, …) work before
                         // any click. In the browser the page's HTML owns focus.
                         if cfg!(not(target_family = "wasm")) {
@@ -269,6 +331,7 @@ impl Reader {
                         this.formula_list = Arc::new(paper_view::formulas(&items_for_math));
                         this.figures = Some(download_figures(
                             paper.meta.id,
+                            project_id,
                             missing,
                             view.clone(),
                             client,
@@ -290,6 +353,221 @@ impl Reader {
             })
             .ok();
         }));
+    }
+
+    fn set_project(
+        &mut self,
+        project: Entity<OpenProject>,
+        view: &Entity<PaperView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._project_changed = Some([
+            cx.observe_in(&project, window, |this, _, window, cx| {
+                this.close_if_saved(window, cx);
+                this.announce_save(cx);
+                cx.notify();
+            }),
+            // Scrolling, zooming and the panels all notify.
+            cx.observe(view, |this, _, cx| this.keep_view(cx)),
+        ]);
+        self.project = Some(project);
+    }
+
+    /// Tells the project how the paper looks now.
+    fn keep_view(&self, cx: &mut Context<Self>) {
+        if let (Some(project), Some(view)) = (&self.project, self.paper()) {
+            let state = ViewState {
+                panel_open: self.panel_open,
+                panel_height: self.panel_height.into(),
+                ..view.read(cx).view_state()
+            };
+            project.update(cx, |project, cx| project.set_view(state, cx));
+        }
+    }
+
+    /// Saves now: ⌘S, or the window is no longer in front.
+    fn save(&self, cx: &mut Context<Self>) {
+        self.keep_view(cx);
+        if let Some(project) = &self.project {
+            project.update(cx, OpenProject::save_now);
+        }
+    }
+
+    /// Whether the window can close now. If not, it closes once the project is saved.
+    pub fn can_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.keep_view(cx);
+        let project = self.project.as_ref();
+        if project.is_none_or(|p| p.read(cx).closing(cx) == Closing::Ready) {
+            return true;
+        }
+        self.leave(Next::CloseWindow, window, cx);
+        false
+    }
+
+    /// Saves and closes the open project, and then does `next`.
+    pub fn leave(&mut self, next: Next, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asking {
+            return; // The answer decides.
+        }
+        self.next = Some(next);
+        self.save(cx);
+        self.close_if_saved(window, cx);
+    }
+
+    /// Goes on with [`leave`](Self::leave) as soon as the project is saved, and asks the user if
+    /// it can't be.
+    fn close_if_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.next.is_none() || self.asking {
+            return;
+        }
+        let project = self.project.as_ref();
+        match project.map_or(Closing::Ready, |project| project.read(cx).closing(cx)) {
+            Closing::Ready => self.go_on(window, cx),
+            Closing::Wait => self.save(cx),
+            Closing::Blocked => {
+                let reason = project.map(|project| project.read(cx).error().to_string());
+                self.ask(reason.unwrap_or_default(), window, cx);
+            }
+        }
+    }
+
+    /// Closes the project, saved or not, and does what was waiting for that.
+    fn go_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(next) = self.next.take() else {
+            return;
+        };
+        self.project = None;
+        self._project_changed = None;
+        self.announce_save(cx);
+        match next {
+            Next::Back => self.go_back(window, cx),
+            Next::Open(input) => self.show(input, window, cx),
+            Next::CloseWindow => window.remove_window(),
+            Next::Quit => cx.quit(),
+        }
+    }
+
+    /// The dialog about a project that can't be saved. `choose` gets the answer.
+    fn ask(&mut self, reason: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.asking = true;
+        let status = self.project.as_ref().map(|p| p.read(cx).status(cx));
+        let (message, reason, choices) = if status == Some(Status::Conflict) {
+            (
+                "This project was changed by another program",
+                "Choose which version to keep.".to_string(),
+                vec![
+                    (Choice::KeepMine, "Keep mine"),
+                    (Choice::LoadFromDisk, "Load from disk"),
+                ],
+            )
+        } else {
+            let close = match self.next {
+                Some(Next::Quit) => "Quit without saving",
+                _ => "Close without saving",
+            };
+            (
+                "Your changes aren't saved",
+                reason,
+                vec![
+                    (Choice::Retry, "Retry"),
+                    (Choice::Export, "Export a copy…"),
+                    (Choice::CloseWithoutSaving, close),
+                ],
+            )
+        };
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = window;
+            crate::web_shell::ask(message, &reason, &choices);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let (choices, labels): (Vec<_>, Vec<_>) = choices.into_iter().unzip();
+            let level = gpui::PromptLevel::Warning;
+            let answer = window.prompt(level, message, Some(&reason), &labels, cx);
+            cx.spawn_in(window, async move |this, cx| {
+                let choice = answer.await.ok().and_then(|ix| choices.get(ix).copied());
+                this.update_in(cx, |this, window, cx| {
+                    this.asking = false;
+                    match choice {
+                        Some(choice) => this.choose(choice, window, cx),
+                        None => this.next = None,
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Carries out a choice made in the bar or in the dialog.
+    pub fn choose(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
+        self.asking = false;
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        match choice {
+            Choice::Retry => self.save(cx),
+            Choice::Export => return self.export(project, window, cx),
+            Choice::CloseWithoutSaving => return self.go_on(window, cx),
+            Choice::KeepMine => project.update(cx, OpenProject::keep_mine),
+            Choice::LoadFromDisk => project.update(cx, OpenProject::load_from_disk),
+        }
+        self.close_if_saved(window, cx);
+    }
+
+    /// Writes the user's work to a file of their choice, and then asks again.
+    fn export(
+        &mut self,
+        project: Entity<OpenProject>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = project.read(cx);
+        let name = format!("{}.json", project.name().replace(['/', ':'], "-"));
+        let work = match store::work_to_json(project.doc().read(cx).work()) {
+            Ok(work) => work,
+            Err(e) => return self.ask(e.to_string(), window, cx),
+        };
+        #[cfg(target_family = "wasm")]
+        {
+            crate::web_shell::download(&name, &String::from_utf8_lossy(&work));
+            self.exported("The copy is in your downloads.".into(), window, cx);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.asking = true;
+            let folder = std::env::home_dir().unwrap_or_default();
+            let path = cx.prompt_for_new_path(&folder, Some(&name));
+            cx.spawn_in(window, async move |this, cx| {
+                let result = match path.await {
+                    Ok(Ok(Some(path))) => {
+                        let write = cx.background_spawn(async move { std::fs::write(path, work) });
+                        match write.await {
+                            Ok(()) => "The copy is saved.".into(),
+                            Err(e) => format!("Couldn't save the copy: {e}"),
+                        }
+                    }
+                    Ok(Err(e)) => format!("Couldn't save the copy: {e}"),
+                    _ => "No copy was saved.".into(),
+                };
+                this.update_in(cx, |this, window, cx| this.exported(result, window, cx))
+                    .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Shows how the export went, unless the project could be saved in the meantime.
+    fn exported(&mut self, result: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.asking = false;
+        let project = self.project.as_ref();
+        if project.is_some_and(|p| p.read(cx).closing(cx) == Closing::Blocked) {
+            self.ask(result, window, cx);
+        } else {
+            self.close_if_saved(window, cx);
+        }
     }
 
     /// The paper on screen is about to go: a click on one of its citations must not open its
@@ -326,6 +604,15 @@ impl Reader {
         }
     }
 
+    /// The same for the save status.
+    fn announce_save(&self, _cx: &App) {
+        #[cfg(target_family = "wasm")]
+        crate::web_shell::save_status(match &self.project {
+            Some(project) => project.read(_cx).status(_cx),
+            None => Status::Idle,
+        });
+    }
+
     /// Carries out what the page's HTML bar asks for (browser build).
     #[cfg(target_family = "wasm")]
     fn listen_to_page(window: &Window, cx: &mut Context<Self>) -> Task<()> {
@@ -336,6 +623,8 @@ impl Reader {
                 let applied = this.update_in(cx, |this, window, cx| match command {
                     Command::Open(link) => this.open_input(link, window, cx),
                     Command::Back => this.back(&Back, window, cx),
+                    Command::Save => this.save(cx),
+                    Command::Choose(choice) => this.choose(choice, window, cx),
                 });
                 if applied.is_err() {
                     return; // The window is gone.
@@ -395,10 +684,47 @@ impl Reader {
                     .text_color(title_color)
                     .child(title),
             )
+            .children(self.save_status(theme, cx))
             // The empty state has its own, centered input: show only one.
             .when(!matches!(self.view, View::Empty), |bar| {
                 bar.child(self.input_field(theme, px(360.), window, cx))
             })
+    }
+
+    /// `status.saving`, `status.success`, `status.error` or `status.conflict`, with its choices.
+    fn save_status(&self, theme: Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (text, color, choices): (_, _, &[(Choice, &str)]) =
+            match self.project.as_ref()?.read(cx).status(cx) {
+                Status::Idle => return None,
+                Status::Edited => ("Edited", theme.muted, &[]),
+                Status::Saving => ("Saving…", theme.muted, &[]),
+                Status::Saved => ("Saved", theme.muted, &[]),
+                Status::Failed => ("Not saved", theme.error, &[(Choice::Retry, "Retry")]),
+                Status::Conflict => (
+                    "Changed by another program",
+                    theme.error,
+                    &[
+                        (Choice::KeepMine, "Keep mine"),
+                        (Choice::LoadFromDisk, "Load from disk"),
+                    ],
+                ),
+            };
+        let buttons = choices.iter().map(|&(choice, label)| {
+            div()
+                .id(label)
+                .px_2()
+                .py(px(2.))
+                .rounded_sm()
+                .text_color(theme.accent)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.divider))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| this.choose(choice, window, cx)))
+                .child(label)
+        });
+        let status = div().flex_none().flex().items_center().gap_1().text_sm();
+        let text = div().text_color(color).child(text);
+        Some(status.child(text).children(buttons))
     }
 
     /// The link field (`field.focus`: accent ring while focused). The Open paper button appears
@@ -542,10 +868,13 @@ fn render_formulas(
     })
 }
 
-/// Downloads each missing figure once (the client's rate limit spaces them) into the cache, and
-/// shows it from those bytes. A failed figure keeps its placeholder.
+/// Gets each figure the project doesn't have and shows it: from the shared copy of the paper, or
+/// else downloaded once (the client's rate limit spaces them) and kept in both. A failed figure
+/// keeps its placeholder. Then updates the project's size.
+#[allow(clippy::too_many_arguments)]
 fn download_figures(
     id: ArxivId,
+    project: String,
     missing: Vec<String>,
     view: Entity<PaperView>,
     client: Arc<Client>,
@@ -554,13 +883,25 @@ fn download_figures(
     cx: &mut Context<Reader>,
 ) -> Task<()> {
     cx.spawn_in(window, async move |_, cx| {
+        let papers = store.project_papers(&project);
         for src in missing {
-            let (client, store, id, key) = (client.clone(), store.clone(), id.clone(), src.clone());
+            let (client, id, key) = (client.clone(), id.clone(), src.clone());
+            let (store, papers) = (store.clone(), papers.clone());
             let fetched = tokio_bridge::spawn(async move {
-                let bytes = client.fetch_bytes(&key).await?;
-                // Still show a figure the cache failed to keep; it's fetched again next time.
-                if let Err(e) = store.write_figure(&id, &key, &bytes).await {
-                    eprintln!("figure not cached: {e}");
+                let shared = store.read_figure(&id, &key).await.ok().flatten();
+                let bytes = match shared {
+                    Some(bytes) => bytes,
+                    None => {
+                        let bytes = client.fetch_bytes(&key).await?;
+                        // Still show a figure that couldn't be kept; it's fetched again next time.
+                        if let Err(e) = store.write_figure(&id, &key, &bytes).await {
+                            eprintln!("figure not cached: {e}");
+                        }
+                        bytes
+                    }
+                };
+                if let Err(e) = papers.write_figure(&id, &key, &bytes).await {
+                    eprintln!("figure not kept in the project: {e}");
                 }
                 Ok::<_, load::LoadError>(bytes)
             })
@@ -570,6 +911,10 @@ fn download_figures(
                 Ok(None) => eprintln!("figure in a format that can't be shown: {src}"),
                 Err(e) => eprintln!("figure not downloaded: {e}"),
             }
+        }
+        let size = tokio_bridge::spawn(async move { store.refresh_size(&project).await });
+        if let Err(e) = size.await {
+            eprintln!("the project's size wasn't updated: {e}");
         }
     })
 }
@@ -657,10 +1002,14 @@ impl Reader {
         if !self.resizing_panel {
             return;
         }
-        let window_height = window.viewport_size().height;
-        let max = (window_height * 0.8).max(px(PANEL_MIN_HEIGHT));
-        self.panel_height = (window_height - event.position.y).clamp(px(PANEL_MIN_HEIGHT), max);
+        let height = window.viewport_size().height - event.position.y;
+        self.set_panel_height(height, window);
         cx.notify();
+    }
+
+    fn set_panel_height(&mut self, height: Pixels, window: &Window) {
+        let max = (window.viewport_size().height * 0.8).max(px(PANEL_MIN_HEIGHT));
+        self.panel_height = height.clamp(px(PANEL_MIN_HEIGHT), max);
     }
 }
 
@@ -680,8 +1029,10 @@ impl Render for Reader {
             .on_action(cx.listener(Self::back))
             .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
                 this.panel_open = !this.panel_open;
+                this.keep_view(cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &Save, _, cx| this.save(cx)))
             .on_action(cx.listener(|this, _: &ToggleContents, _, cx| this.toggle_contents(cx)))
             .on_action(cx.listener(|this, _: &ZoomIn, window, cx| this.zoom(Some(0.1), window, cx)))
             .on_action(
@@ -697,7 +1048,11 @@ impl Render for Reader {
             .on_mouse_move(cx.listener(Self::resize_panel))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.resizing_panel = false),
+                cx.listener(|this, _, _, cx| {
+                    if std::mem::take(&mut this.resizing_panel) {
+                        this.keep_view(cx);
+                    }
+                }),
             )
             .on_key_down(cx.listener(Self::key_down))
             .size_full()
@@ -859,6 +1214,83 @@ mod tests {
         assert!(reader.read_with(cx, |r, _| r.paper().is_some()));
         cx.simulate_keystrokes("cmd-[");
         assert!(reader.read_with(cx, |r, _| matches!(r.view, View::Empty)));
+    }
+
+    /// A reader with a new project open, which has one unsaved edit.
+    fn with_edited_project<'a>(
+        name: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<Reader>,
+        Arc<Store>,
+        String,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        let (store, project) = crate::saving::tests::new_project(name);
+        let (id, client) = (project.id.clone(), Arc::new(Client::new().unwrap()));
+        let (reader, cx) =
+            cx.add_window_view(|window, cx| Reader::new(client, store.clone(), window, cx));
+        let project = cx.new(|cx| OpenProject::new(project, store.clone(), cx));
+        cx.update(|window, cx| {
+            reader.update(cx, |reader, cx| {
+                let view =
+                    cx.new(|cx| PaperView::new(Arc::default(), paper_view::Images::new(), cx));
+                reader.set_project(project.clone(), &view, window, cx);
+            })
+        });
+        crate::saving::tests::edit(&project, cx);
+        (reader, store, id, cx)
+    }
+
+    fn marks_on_disk(store: &Store, id: &str) -> usize {
+        let (work, _) = crate::tokio_bridge::block_on(store.read_work(id)).unwrap();
+        work.annotations.len()
+    }
+
+    #[gpui::test]
+    fn a_failing_save_holds_back_closing_the_window(cx: &mut TestAppContext) {
+        let (reader, store, id, cx) = with_edited_project("closing", cx);
+        let blocked = crate::saving::tests::block_saves(&store, &id);
+        let close = cx.update(|window, cx| reader.update(cx, |r, cx| r.can_close(window, cx)));
+        assert!(!close);
+        cx.run_until_parked();
+        // Trying again fails too, and the question comes back.
+        cx.simulate_prompt_answer("Retry");
+        cx.run_until_parked();
+        let (message, _) = cx.pending_prompt().expect("there's a dialog");
+        assert_eq!(message, "Your changes aren't saved");
+        assert_eq!((marks_on_disk(&store, &id), cx.windows().len()), (0, 1));
+
+        std::fs::remove_dir(blocked).unwrap();
+        cx.simulate_prompt_answer("Retry");
+        cx.run_until_parked();
+        assert_eq!((marks_on_disk(&store, &id), cx.windows().len()), (1, 0));
+        std::fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[gpui::test]
+    fn back_can_close_a_project_without_saving(cx: &mut TestAppContext) {
+        let (reader, store, id, cx) = with_edited_project("discard", cx);
+        crate::saving::tests::block_saves(&store, &id);
+        cx.update(|window, cx| reader.update(cx, |r, cx| r.back(&Back, window, cx)));
+        cx.run_until_parked();
+        assert!(reader.read_with(cx, |r, _| r.project.is_some()));
+        cx.simulate_prompt_answer("Close without saving");
+        cx.run_until_parked();
+        assert!(reader.read_with(cx, |r, _| r.project.is_none()));
+        assert_eq!(marks_on_disk(&store, &id), 0);
+        std::fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[gpui::test]
+    fn leaving_the_window_saves_at_once(cx: &mut TestAppContext) {
+        let (_reader, store, id, cx) = with_edited_project("blur", cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert_eq!(marks_on_disk(&store, &id), 0);
+        cx.deactivate_window();
+        assert_eq!(marks_on_disk(&store, &id), 1);
+        std::fs::remove_dir_all(store.cache().root()).unwrap();
     }
 
     #[gpui::test]

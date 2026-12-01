@@ -9,6 +9,7 @@ mod load;
 mod paper_view;
 mod perf;
 mod reader;
+mod saving;
 mod system;
 mod text_field;
 mod theme;
@@ -24,8 +25,8 @@ use gpui::{
 };
 
 use reader::{
-    Back, Bottom, LineDown, LineUp, PageDown, PageUp, Reader, ToggleContents, TogglePanel, Top,
-    ZoomIn, ZoomOut, ZoomReset,
+    Back, Bottom, LineDown, LineUp, Next, PageDown, PageUp, Reader, Save, ToggleContents,
+    TogglePanel, Top, ZoomIn, ZoomOut, ZoomReset,
 };
 
 actions!(app, [Quit]);
@@ -79,6 +80,7 @@ fn run() {
         cx.bind_keys([
             KeyBinding::new("cmd-[", Back, None),
             KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-s", Save, None),
             KeyBinding::new("cmd-j", TogglePanel, None),
             KeyBinding::new("cmd-\\", ToggleContents, None),
             KeyBinding::new("cmd-=", ZoomIn, None),
@@ -94,8 +96,6 @@ fn run() {
             KeyBinding::new("end", Bottom, None),
             KeyBinding::new("home", Top, None),
         ]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
-
         let bounds = Bounds::centered(None, size(px(980.), px(760.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -117,6 +117,10 @@ fn run() {
                 })
                 .detach();
             });
+            let closing = reader.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                closing.update(cx, |reader, cx| reader.can_close(window, cx))
+            });
             // The browser page focuses its own link field (web/shell.js).
             if cfg!(not(target_family = "wasm")) {
                 window.focus(&reader.focus_handle(cx), cx);
@@ -127,9 +131,25 @@ fn run() {
             }
             reader
         });
-        if let Err(e) = opened {
-            log_error(&format!("Couldn't open the window: {e}"));
-            cx.quit();
+        match opened {
+            Ok(window) => {
+                cx.on_action(move |_: &Quit, cx| {
+                    // Deferred, because the key press may come from this window, which can't be
+                    // updated until that's done.
+                    cx.defer(move |cx| {
+                        let leave = window.update(cx, |reader, window, cx| {
+                            reader.leave(Next::Quit, window, cx);
+                        });
+                        if leave.is_err() {
+                            cx.quit(); // The window is closed, and its project with it.
+                        }
+                    });
+                });
+            }
+            Err(e) => {
+                log_error(&format!("Couldn't open the window: {e}"));
+                cx.quit();
+            }
         }
         cx.activate(true);
     });
