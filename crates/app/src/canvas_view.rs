@@ -1043,6 +1043,27 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    fn the_shortcut_sheet_closes_in_both_modes(cx: &mut TestAppContext) {
+        let (_, cx) = open_canvas(cx);
+        let toggle = cx.debug_bounds("tool-shortcuts").unwrap().center();
+        for mode in ["canvas", "paper"] {
+            for close in ["escape", "cmd-/", "click"] {
+                cx.simulate_click(toggle, Modifiers::none());
+                frame(cx);
+                assert!(cx.debug_bounds("shortcuts").is_some(), "{mode}");
+                match close {
+                    "click" => cx.simulate_click(toggle, Modifiers::none()),
+                    keys => cx.simulate_keystrokes(keys),
+                }
+                frame(cx);
+                assert!(cx.debug_bounds("shortcuts").is_none(), "{mode}, {close}");
+            }
+            cx.simulate_keystrokes("tab");
+            frame(cx);
+        }
+    }
+
+    #[gpui::test]
     fn the_fit_keys_show_everything_or_the_selection(cx: &mut TestAppContext) {
         let (view, cx) = open_canvas(cx);
         // Only the rows near the view are laid out.

@@ -18,7 +18,7 @@ use gpui::{
     ImageFormat, ImageSource, KeyBinding, KeyDownEvent, KeyUpEvent, ListAlignment, ListOffset,
     ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PinchEvent,
     Pixels, Point, RenderImage, ScrollEvent, SharedString, StyledImage, Subscription, TextStyle,
-    UnderlineStyle, Window, actions, canvas, div, img, list, prelude::*, px, relative,
+    UnderlineStyle, Window, actions, canvas, deferred, div, img, list, prelude::*, px, relative,
 };
 use project::{
     Mode, Object, ProjectDoc, Target, ViewState, Work,
@@ -2101,7 +2101,8 @@ impl Render for PaperView {
             .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::release))
             .relative()
             .when(self.shortcuts_open, |area| {
-                area.child(shortcut_sheet(theme))
+                // Over the paper or the canvas, which come after it.
+                area.child(deferred(shortcut_sheet(theme)))
             })
             .children(self.cites.preview(theme))
             .size_full()
@@ -2301,6 +2302,7 @@ fn shortcut_sheet(theme: Theme) -> AnyElement {
         .justify_center()
         .child(
             div()
+                .debug_selector(|| "shortcuts".into())
                 .flex()
                 .flex_col()
                 .gap_1()
