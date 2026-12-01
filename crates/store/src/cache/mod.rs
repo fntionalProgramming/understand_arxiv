@@ -98,6 +98,19 @@ impl Cache {
         }
     }
 
+    /// Removes everything under `prefix`, which ends in `/`.
+    pub(crate) async fn remove_all(&self, prefix: &str) -> Result<(), StoreError> {
+        let (base, key) = self.entry(prefix);
+        backend::remove_all(&base, &key)
+            .await
+            .map_err(|source| StoreError::Cache { key, source })
+    }
+
+    /// Where `key` is on the Mac.
+    pub(crate) fn path(&self, key: &str) -> PathBuf {
+        self.root.join(LAYOUT).join(key)
+    }
+
     /// Where `key` lives: natively in the layout folder; in the browser the database keeps the
     /// root name and the layout goes into the key.
     fn entry(&self, key: &str) -> (PathBuf, String) {

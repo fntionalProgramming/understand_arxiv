@@ -21,7 +21,7 @@ use document::Document;
 
 pub use cache::Cache;
 pub use markdown::{FORMAT_VERSION, to_markdown};
-pub use projects::{Project, WorkStamp};
+pub use projects::{Project, Trashed, WorkStamp};
 pub use read::{FormatError, from_markdown};
 
 /// Everything stored about one paper version.
@@ -61,6 +61,8 @@ pub struct Store {
     cache: Cache,
     /// Set if this reads and writes a project's own copy of its paper.
     project: Option<String>,
+    /// Deleted projects go to the Mac's Trash, not to `trash/`. Never in tests.
+    system_trash: bool,
     /// Held by everything that writes to a project.
     lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -78,13 +80,17 @@ impl Store {
             .join(CACHE_DIR);
         #[cfg(target_family = "wasm")]
         let root = PathBuf::from(CACHE_DIR);
-        Ok(Self::at(root))
+        Ok(Self {
+            system_trash: cfg!(not(target_family = "wasm")),
+            ..Self::at(root)
+        })
     }
 
     pub fn at(root: impl Into<PathBuf>) -> Self {
         Self {
             cache: Cache::at(root),
             project: None,
+            system_trash: false,
             lock: Arc::default(),
         }
     }

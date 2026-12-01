@@ -125,6 +125,15 @@ pub async fn keys(root: &Path, prefix: &str) -> io::Result<Vec<String>> {
     Ok(keys.iter().filter_map(|key| key.as_string()).collect())
 }
 
+/// Removes everything under `prefix`, which ends in `/`, or nothing if it fails.
+pub async fn remove_all(root: &Path, prefix: &str) -> io::Result<()> {
+    let request = entries(root, IdbTransactionMode::Readwrite)
+        .await?
+        .delete(&under(prefix)?.into())
+        .map_err(js_error("writing the cache"))?;
+    committed(request).await
+}
+
 /// A single `put` is its own transaction, so an entry is written whole or not at all.
 pub async fn put(root: &Path, key: &str, bytes: &[u8]) -> io::Result<Stamp> {
     let request = entries(root, IdbTransactionMode::Readwrite)

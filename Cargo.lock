@@ -6233,6 +6233,7 @@ dependencies = [
  "arxiv",
  "document",
  "js-sys",
+ "objc2-foundation 0.3.2",
  "pollster 0.4.0",
  "project",
  "serde",

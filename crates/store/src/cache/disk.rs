@@ -48,6 +48,11 @@ pub async fn keys(root: &Path, prefix: &str) -> io::Result<Vec<String>> {
     Ok(keys)
 }
 
+/// Removes everything under `prefix`, which ends in `/`.
+pub async fn remove_all(root: &Path, prefix: &str) -> io::Result<()> {
+    fs::remove_dir_all(root.join(prefix))
+}
+
 /// Write to `<path>.tmp`, flush to disk, then rename: a crash leaves the old entry or the new
 /// one, never half of one.
 pub async fn put(root: &Path, key: &str, bytes: &[u8]) -> io::Result<Stamp> {

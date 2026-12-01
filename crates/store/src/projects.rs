@@ -10,7 +10,7 @@
 //!
 //! A project whose files can't be read is never written to.
 
-use std::io;
+use std::{fs, io, path::PathBuf};
 
 use arxiv::{ArxivId, Metadata};
 use project::{Info, ViewState, Work};
@@ -37,6 +37,14 @@ pub struct Project {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkStamp(Stamp);
 
+/// A project that was moved to the Trash, for Undo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trashed {
+    id: String,
+    /// Where it is in the Mac's Trash; `None` if it's under `trash/`.
+    place: Option<PathBuf>,
+}
+
 /// The folder of a project, or the file `name` in it.
 fn key(id: &str, name: &str) -> String {
     format!("projects/{id}/{name}")
@@ -49,6 +57,11 @@ impl Store {
             project: Some(id.into()),
             ..self.clone()
         }
+    }
+
+    /// Where the project is on the Mac.
+    pub fn project_folder(&self, id: &str) -> PathBuf {
+        self.cache.path(&key(id, ""))
     }
 
     /// Every project's id, with its details or why it can't be opened; the last opened first.
@@ -198,6 +211,54 @@ impl Store {
         Ok(copy)
     }
 
+    /// Moves a project to the Mac's Trash, or to `trash/` in the browser and in tests.
+    pub async fn trash_project(&self, id: &str) -> Result<Trashed, StoreError> {
+        let _lock = self.lock.lock().await;
+        self.check_exists(id).await?;
+        let place = if self.system_trash {
+            let moved = move_to_trash(self.project_folder(id));
+            Some(moved.map_err(|source| StoreError::Cache {
+                key: key(id, ""),
+                source,
+            })?)
+        } else {
+            self.move_all(&key(id, ""), &format!("trash/{id}/")).await?;
+            None
+        };
+        let id = id.into();
+        Ok(Trashed { id, place })
+    }
+
+    /// Undoes [`trash_project`](Self::trash_project).
+    pub async fn restore_project(&self, trashed: &Trashed) -> Result<(), StoreError> {
+        let _lock = self.lock.lock().await;
+        let folder = key(&trashed.id, "");
+        match &trashed.place {
+            // Fails if the folder is there again.
+            Some(place) => {
+                fs::rename(place, self.cache.path(&folder)).map_err(|source| StoreError::Cache {
+                    key: folder,
+                    source,
+                })
+            }
+            None => {
+                self.move_all(&format!("trash/{}/", trashed.id), &folder)
+                    .await
+            }
+        }
+    }
+
+    /// Copies everything, `project.json` last, and only then removes the originals.
+    async fn move_all(&self, from: &str, to: &str) -> Result<(), StoreError> {
+        let mut files = self.cache.keys(from).await?;
+        files.sort_by_key(|file| file[from.len()..] == *INFO);
+        for file in files {
+            let copy = format!("{to}{}", &file[from.len()..]);
+            self.cache.copy(&file, &copy).await?;
+        }
+        self.cache.remove_all(from).await
+    }
+
     /// The project's work, and which file it came from.
     pub async fn read_work(&self, id: &str) -> Result<(Work, WorkStamp), StoreError> {
         let key = key(id, WORK);
@@ -263,12 +324,31 @@ impl Store {
     }
 }
 
+/// Moves a folder to the Mac's Trash and returns where it is there.
+#[cfg(not(target_family = "wasm"))]
+fn move_to_trash(folder: PathBuf) -> io::Result<PathBuf> {
+    use objc2_foundation::{NSFileManager, NSURL};
+    let url = NSURL::from_directory_path(folder).ok_or(io::ErrorKind::InvalidInput)?;
+    let mut place = None;
+    NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&url, Some(&mut place))
+        .map_err(|e| io::Error::other(e.localizedDescription().to_string()))?;
+    place
+        .and_then(|url| url.to_file_path())
+        .ok_or_else(|| io::Error::other("it's in the Trash, but macOS didn't say where"))
+}
+
+/// The browser has no Trash, so `system_trash` is off there.
+#[cfg(target_family = "wasm")]
+fn move_to_trash(_: PathBuf) -> io::Result<PathBuf> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use document::{Anchor, Annotation, Color, Document, Mark};
     use pollster::block_on;
-    use std::fs;
 
     const FIGURE: &str = "https://arxiv.org/html/a.png";
 
@@ -401,6 +481,43 @@ mod tests {
             assert_eq!(store.cache.get(&key(&id, INFO)).await.unwrap(), before);
             let listed = store.projects().await.unwrap();
             assert!(listed.len() == 1 && listed[0].0 == id && listed[0].1.is_err());
+        });
+        fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[test]
+    fn a_trashed_project_comes_back_whole() {
+        let (store, meta) = with_paper("trash");
+        block_on(async {
+            let id = store.create_project(&meta, "", "", 5).await.unwrap();
+            store.write_work(&id, &work()).await.unwrap();
+            let before = store.read_project(&id).await.unwrap();
+            let folder = store.project_folder(&id);
+
+            // Once through `trash/`, as in the browser, and once as from the Mac's Trash.
+            for mac in [false, true] {
+                let trashed = if mac {
+                    let place = store.cache.path("a-trash");
+                    fs::rename(&folder, &place).unwrap();
+                    Trashed {
+                        id: id.clone(),
+                        place: Some(place),
+                    }
+                } else {
+                    store.trash_project(&id).await.unwrap()
+                };
+                assert!(store.projects().await.unwrap().is_empty());
+                assert!(!folder.exists());
+                // A late write doesn't bring back part of the folder.
+                let papers = store.project_papers(&id);
+                assert!(store.write_work(&id, &work()).await.is_err());
+                assert!(papers.write_source(&meta.id, "").await.is_err());
+
+                store.restore_project(&trashed).await.unwrap();
+                let after = store.read_project(&id).await.unwrap();
+                assert_eq!((&after.info, &after.work), (&before.info, &before.work));
+                assert!(papers.has(&meta.id).await);
+            }
         });
         fs::remove_dir_all(store.cache().root()).unwrap();
     }
