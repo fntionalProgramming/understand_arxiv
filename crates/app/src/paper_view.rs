@@ -1120,6 +1120,10 @@ impl PaperView {
             };
             let question = a.question.as_ref();
             let long = question.is_some_and(|question| question.length == Length::Long);
+            let delete = match question {
+                Some(_) => "Delete question",
+                None => "Delete mark",
+            };
             let note: AnyElement = match (&self.note_field, self.editing == Some(id)) {
                 (Some((field, _)), true) => div()
                     .px_2()
@@ -1198,7 +1202,7 @@ impl PaperView {
                                 },
                             ))
                         }))
-                        .child(button("Delete mark", "delete-mark").on_click(cx.listener(
+                        .child(button(delete, "delete-mark").on_click(cx.listener(
                             move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.edit(cx, |doc| doc.delete(id));
