@@ -3,6 +3,16 @@
 Choices made without asking, for you to review. Newest first. Each entry says what was chosen,
 what else was considered, why, and how to undo it.
 
+## 2026-12-01: zoom (Phase 1 Task 7, unfinished)
+
+| | Choice | Alternatives | Undo |
+|---|---|---|---|
+| Z1 | Text is laid out at 100 %, and then its line breaks, letter positions and other lengths are multiplied by the zoom. Letters are drawn at their real size, so they stay sharp. In a measurement with the Mac's fonts, laying text out again at the new size moved the breaks in all or almost all paragraphs, because the system font gets up to 10 % wider or narrower. At 400 %, letters are a little further apart than in text laid out at that size | Keeping only the breaks: lines would be up to 10 % too wide or too narrow, and words would move sideways. A different font for the paper: it changes the look, and rounding could still move the breaks | Lay text out with gpui's `StyledText` again instead of `ScaledText` |
+| Z2 | Table cells with math stay on one line, as cells without math already did. A table that's too wide scrolls sideways | Wrapping them: the column widths aren't known before layout | Give the cells a width in `render_table` |
+| Z3 | Positions across the paper are measured from the middle of the view and of the column. While the column fits the view, it's centred, so a point away from the middle moves sideways. Once it's wider than the view, the point stays put unless the column reaches its edge. `view.json` has `across`, or a zoomed project would reopen in a different place | Measuring from the left edges: the column would move for a frame when the view changes size | Remove `ViewState::across` (files that have it would then be refused) |
+| Z4 | Zooming multiplies the saved jump places by the change in zoom, so Back still returns to the same sentence. Task 5 didn't handle zoom | Clearing them, as in the plan: after a zoom, Back would go Home | Clear `places` in `Jumps::zoomed` |
+| Z5 | A formula keeps its old picture until gpui has decoded the new one. The old picture is then removed from memory | Switching at once: the formula is blank until the new one is decoded. Decoding all of them first: uses too much memory at 400 % | Draw `Formula::image` directly |
+
 ## Status of branches (all merged into `main`)
 
 Everything below is in `main`, merged after you tried it and said so. The "Checked" column says

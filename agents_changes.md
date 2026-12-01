@@ -387,3 +387,11 @@ Agents and branches (all start from `try/math`):
 - Tests never run the real `claude`: `ask::tests::fake_asker` uses a script in a temporary folder.
 - Choices: C12 to C21 in `decisions.md`. No crates were added.
 - Not verified: the real Claude Code, and anything on screen or in a browser.
+
+## coder · try/zoom · zoom (Phase 1 Task 7, stopped early at the user's request)
+
+- Zooming never moves line breaks. The zoom keys, pinching and Ctrl + scroll zoom from 25 to 400 % and keep the point under the pointer (or the middle of the view, for keys) still. The paper scrolls sideways. Formulas are redrawn 100 ms after the last change, and are only cached at the zoom keys' levels.
+- New: `scaled_text.rs` (text laid out at 100 % and scaled) and `viewport.rs` (the transform and the zoom steps, without gpui types). `Jumps::held` is the point that a zoom keeps in place. `ViewState` has `across`.
+- Choices: Z1 to Z5 in `decisions.md`. No crates were added.
+- Not built yet: the clickable zoom % in the navbar, the web page's zoom keys and Safari's pinch, the three small fixes, and the README.
+- Not verified: anything on screen or in a browser, and the web release build.
