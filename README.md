@@ -86,7 +86,7 @@ notes are saved in the paper's project a second after each change. ⌘/ shows th
 | ⌃⌘1 … ⌃⌘5 | Yellow, green, blue, pink, purple (the selected mark and the next one) |
 | ⌃⌘N, N or A | Write a note on the selection (highlighted first) or the selected mark |
 | Return or ⌘↩ / Esc | Save / cancel the note |
-| Click a mark, then ⌫ | Delete it |
+| Select highlighted text or click a mark, then ⌫ or **Unhighlight** | Remove the highlight or underline (⌘Z brings it back) |
 | ⇧⌘N | Show or hide the Notes panel (every mark, in reading order; click one to go there) |
 | ⌃⇧H | Show or hide all marks |
 | Esc | Close the sheet, stop the tool, then clear the selection |

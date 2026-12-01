@@ -246,6 +246,11 @@ Each phase updates its rows if the build shows something different.
 - **Why:** deleting a mark is routine and redoing it takes one drag (`ui-ux-active`: routine
   actions skip the confirmation). Undo was ruled out for this round (A2).
 - **Undo:** add a confirmation in `delete_annotation`.
+- **Update (2026-11-30, you asked for a way to unhighlight):** selecting any part of a mark's text
+  also works, with ⌫ or the toolbar's Unhighlight button ("Remove underline" if there are only
+  underlines). Every mark the selection touches is removed whole, with its note, and each ⌘Z brings
+  one back. Splitting a mark to clear only part of it was left out to keep this simple. To undo
+  this, make `marks_to_delete` return only the selected mark.
 
 ### A4. Selection hit-tests the text under the pointer
 - **Chose:** each piece of selectable text hit-tests its own gpui text layout on every mouse move

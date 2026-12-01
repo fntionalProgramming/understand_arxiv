@@ -687,7 +687,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("⌃⌘1 … ⌃⌘5", "Yellow, green, blue, pink, purple"),
     ("⌃⌘N, N or A", "Write a note on the selection or mark"),
     ("Return or ⌘↩ / Esc", "Finish the note / undo its changes"),
-    ("Click a mark, then ⌫", "Delete the mark"),
+    ("⌫", "Unhighlight the selected text or mark"),
     ("⌘Z / ⇧⌘Z", "Undo / redo"),
     ("⇧⌘N", "Show or hide notes"),
     ("⌃⇧H", "Show or hide all marks"),
@@ -1368,10 +1368,29 @@ impl PaperView {
         cx.notify();
     }
 
+    /// The marks that ⌫ and Unhighlight remove: those the selected text touches, or else the
+    /// selected one.
+    fn marks_to_delete<'a>(&self, cx: &'a App) -> Vec<&'a Annotation> {
+        let selection = self.selection.map(|(a, b)| (a.min(b), a.max(b)));
+        let removed = |a: &&Annotation| match selection {
+            Some((from, to)) => match (self.position(&a.from), self.position(&a.to)) {
+                (Some(start), Some(end)) => start < to && from < end,
+                _ => false,
+            },
+            None => self.selected == Some(a.id),
+        };
+        let annotations = self.doc.read(cx).annotations();
+        annotations.iter().filter(removed).collect()
+    }
+
     fn delete_annotation(&mut self, _: &DeleteAnnotation, _: &mut Window, cx: &mut Context<Self>) {
         // Deleting a mark is routine and can be undone, so no confirmation.
-        if let Some(id) = self.selected.take() {
+        let ids: Vec<u64> = self.marks_to_delete(cx).iter().map(|a| a.id).collect();
+        for &id in &ids {
             self.edit(cx, |doc| doc.delete(id));
+        }
+        if !ids.is_empty() {
+            self.selected = None;
             cx.notify();
         }
     }
@@ -1400,6 +1419,12 @@ impl PaperView {
     /// selected mark and the next one. Outside the paper's own press area, so a click here
     /// keeps the selection.
     fn toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let to_delete = self.marks_to_delete(cx);
+        let delete = if to_delete.iter().any(|a| a.mark == Mark::Highlight) {
+            Some("Unhighlight")
+        } else {
+            (!to_delete.is_empty()).then_some("Remove underline")
+        };
         let button = move |id: &'static str, label: &'static str, keys: &'static str, on: bool| {
             div()
                 .id(id)
@@ -1508,9 +1533,9 @@ impl PaperView {
                     },
                 )),
             )
-            .when(self.selected.is_some(), |bar| {
+            .when_some(delete, |bar, label| {
                 bar.child(
-                    button("tool-delete", "Delete mark", "⌫", false).on_click(cx.listener(
+                    button("tool-delete", label, "⌫", false).on_click(cx.listener(
                         move |this, _, window, cx| {
                             this.delete_annotation(&DeleteAnnotation, window, cx);
                             window.focus(&this.focus, cx);
@@ -2833,7 +2858,7 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.tool, Some(Mark::Highlight)));
         cx.simulate_click(highlight, none);
         view.read_with(cx, |v, _| assert_eq!(v.tool, None));
-        // The selected mark gets a Delete mark button.
+        // The selected mark gets an Unhighlight button.
         let delete = button(cx, "tool-delete");
         cx.simulate_click(delete, none);
         view.read_with(cx, |v, cx| assert!(marks(v, cx).is_empty()));
@@ -2986,8 +3011,17 @@ mod tests {
                 v.delete_annotation(&DeleteAnnotation, window, cx);
                 assert_eq!(marks(v, cx).len(), 2);
 
-                // With the shortcut sheet open, Esc only closes the sheet.
+                // Selecting any of a highlight's text, in either direction, also unhighlights
+                // it. Marks that the selection doesn't touch stay.
+                v.selection = Some(((0, 20), (0, 15)));
+                v.delete_annotation(&DeleteAnnotation, window, cx);
+                assert_eq!(marks(v, cx).len(), 1);
+                assert_eq!(marks(v, cx)[0].mark, Mark::Underline);
                 v.selection = Some(((0, 0), (0, 4)));
+                v.delete_annotation(&DeleteAnnotation, window, cx);
+                assert_eq!(marks(v, cx).len(), 1);
+
+                // With the shortcut sheet open, Esc only closes the sheet.
                 v.shortcuts_open = true;
                 v.clear_selection(&ClearSelection, window, cx);
                 assert!(!v.shortcuts_open && v.selection.is_some());
