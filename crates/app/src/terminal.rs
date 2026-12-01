@@ -2,12 +2,13 @@
 //! the user opens the panel, and stops when the project closes. `terminal_web.rs` stands in for
 //! it in the browser.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{ops::Range, path::PathBuf, sync::Arc};
 
 use alacritty_terminal::{grid::Scroll, term::TermMode, vte::ansi::Rgb};
 use gpui::{
-    App, Bounds, Context, FocusHandle, Focusable, KeyBinding, KeyDownEvent, Pixels, Role,
-    SharedString, Task, Window, actions, canvas, div, prelude::*,
+    App, Bounds, Context, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable,
+    KeyBinding, KeyDownEvent, Pixels, Point, Role, SharedString, Task, UTF16Selection, Window,
+    actions, canvas, div, prelude::*,
 };
 use store::Store;
 
@@ -52,6 +53,8 @@ pub struct Terminal {
     running: Option<Task<()>>,
     /// Where the grid was last drawn.
     bounds: Bounds<Pixels>,
+    /// What an input method hasn't finished yet. The program gets it when it's finished.
+    composing: String,
 }
 
 fn palette(theme: Theme) -> Palette {
@@ -78,6 +81,7 @@ impl Terminal {
             session: None,
             running: None,
             bounds: Bounds::default(),
+            composing: String::new(),
         }
     }
 
@@ -230,8 +234,12 @@ impl Terminal {
                 let this = drawn.read(cx);
                 let Some(session) = &this.session else { return };
                 let (term, focused) = (session.term.clone(), this.focus.is_focused(window));
+                let (composing, focus) = (this.composing.clone(), this.focus.clone());
+                let input = ElementInputHandler::new(bounds, drawn.clone());
+                window.handle_input(&focus, input, cx);
                 let palette = palette(Theme::for_window(window));
-                terminal_grid::paint(&term.lock(), palette, "", focused, bounds, window, cx);
+                let term = term.lock();
+                terminal_grid::paint(&term, palette, &composing, focused, bounds, window, cx);
             },
         )
         .size_full()
@@ -274,6 +282,85 @@ impl Terminal {
             .child(text);
         let row = div().flex_none().px_2().pb_1().flex().items_center();
         Some(row.gap_3().text_sm().child(status).children(button))
+    }
+}
+
+/// For input methods, dead keys and dictation. Everything else comes as key presses.
+impl EntityInputHandler for Terminal {
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        let length = self.composing.encode_utf16().count();
+        (length > 0).then_some(0..length)
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.composing.clear();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composing.clear();
+        self.type_text(text, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composing = text.into();
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: Bounds<Pixels>,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let session = self.session.as_ref()?;
+        let origin = self.bounds.origin;
+        Some(terminal_grid::cursor(&session.term.lock(), origin, window))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
     }
 }
 
@@ -362,13 +449,32 @@ pub mod tests {
         click("Restart", cx);
         wait_until(&terminal, cx, |terminal| exited(terminal, 3));
         terminal.read_with(cx, |terminal, _| {
-            let shown = text(&terminal.session.as_ref().unwrap().term);
-            assert!(shown.starts_with("hello "), "{shown}");
+            assert!(shown(terminal).starts_with("hello "));
             let read = terminal.store.read_project(&terminal.project);
             let project = crate::tokio_bridge::block_on(read).unwrap();
             assert!(project.info.claude_started);
             std::fs::remove_dir_all(terminal.store.cache().root()).unwrap();
         });
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// What the terminal shows.
+    pub fn shown(terminal: &Terminal) -> String {
+        let session = terminal.session.as_ref();
+        session.map_or(String::new(), |session| text(&session.term))
+    }
+
+    #[gpui::test]
+    fn an_input_method_sends_only_finished_text(cx: &mut TestAppContext) {
+        let (terminal, folder, cx) = running("cat", "terminal-ime", cx);
+        wait_until(&terminal, cx, |terminal| terminal.session.is_some());
+        terminal.update_in(cx, |terminal, window, cx| {
+            terminal.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            terminal.replace_text_in_range(None, "に", window, cx);
+        });
+        wait_until(&terminal, cx, |terminal| shown(terminal).starts_with("に"));
+        let cache = terminal.read_with(cx, |terminal, _| terminal.store.cache().root().to_owned());
+        std::fs::remove_dir_all(cache).unwrap();
         std::fs::remove_dir_all(folder).unwrap();
     }
 
