@@ -10,6 +10,7 @@ mod camera;
 mod canvas;
 mod doc;
 mod geometry;
+mod index;
 pub mod viewport;
 
 pub use arrows::{hits, midpoint};
@@ -17,6 +18,7 @@ pub use camera::{Camera, area, canvas_zoom, limits};
 pub use canvas::{Arrow, Content, End, Item, Object, Shape, Side, Target};
 pub use doc::ProjectDoc;
 pub use geometry::{Point, Rect, Size};
+pub use index::Index;
 
 use document::Annotation;
 use serde::{Deserialize, Serialize};
