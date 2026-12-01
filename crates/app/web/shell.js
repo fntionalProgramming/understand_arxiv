@@ -1,72 +1,44 @@
-// The page's HTML bar: a real <input> for the link (native editing, shortcuts and paste) and
-// buttons that talk to the app through the calls it exports (open_paper, go_back, save, choose). The
-// app reports back through the window.arxiv… functions below. See crates/app/src/web_shell.rs.
+// Everything on the page but the paper: the navbar, Home, its dialogs and its menu. The app holds
+// the state and sends the parts that changed through window.arxivShell. The page draws them, and
+// sends what the user does through the app's `shell`. See crates/app/src/web_shell.rs.
+
+import { drawCards, drawMenu } from "./home.js";
 
 const byId = (id) => document.getElementById(id);
-const form = byId("open");
-const link = byId("link");
-const submit = byId("submit");
-const back = byId("back");
-const title = byId("title");
-const status = byId("status");
-const hint = byId("hint");
+const grid = byId("grid");
+const menu = byId("menu");
+const form = byId("form");
+const formDialog = byId("form-dialog");
+const unsaved = byId("unsaved");
+const inputs = { link: byId("link"), name: byId("name"), description: byId("description") };
+
+// The last fields the app sent for each part.
+const parts = {
+    bar: ["home", "", "", "", "Idle"],
+    cards: ["Loading", ""],
+    current: [""],
+    menu: [],
+    form: [],
+    notice: ["", ""],
+};
 
 // The wasm exports, once the module has started. Trunk's start script may run before or after
 // this module, so take them now if they're already there, and listen for the event if not.
 let app = window.wasmBindings ?? null;
-let pending = null; // a link submitted before that
-
 window.addEventListener("TrunkApplicationStarted", () => {
     app = window.wasmBindings;
-    if (pending !== null) {
-        app.open_paper(pending);
-        pending = null;
-    }
 });
 
-// "Open paper" appears only once there is something to open.
-const updateSubmit = () => {
-    submit.hidden = link.value.trim() === "";
-};
-link.addEventListener("input", updateSubmit);
-
-form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const value = link.value.trim();
-    if (value === "") return;
-    if (app) app.open_paper(value);
-    else pending = value;
-});
-
-back.addEventListener("click", () => app?.go_back());
-
-window.arxivStatus = (state, message, paperTitle) => {
-    document.body.dataset.state = state;
-    status.textContent = state === "loading" || state === "error" ? message : "";
-    hint.hidden = state !== "empty";
-    back.hidden = state === "empty";
-    title.textContent = paperTitle || "aRxiv";
-    document.title = paperTitle ? `${paperTitle} · aRxiv` : "aRxiv";
-    if (state === "empty") {
-        link.value = "";
-        updateSubmit();
-        link.focus();
-    }
-};
+const send = (action, ...values) => app?.shell(action, values.map(String));
 
 // The save status, and the buttons that go with it. The names come from the app: saving::Status
 // and reader::Choice.
 const saveStates = {
-    Edited: ["Edited"],
     Saving: ["Saving…"],
     Saved: ["Saved"],
     Failed: ["Not saved", "Retry", "Retry"],
     Conflict: ["Changed by another program", "KeepMine", "Keep mine", "LoadFromDisk", "Load from disk"],
 };
-const saved = byId("saved");
-const saveChoices = byId("save-choices");
-const dialog = byId("unsaved");
-let saveState = "Idle";
 
 // Fills `parent` with one button for each name and label in `choices`.
 const showChoices = (parent, choices) => {
@@ -76,59 +48,233 @@ const showChoices = (parent, choices) => {
         button.type = "button";
         button.textContent = choices[i + 1];
         button.addEventListener("click", () => {
-            dialog.close();
-            app.choose(choices[i]);
+            unsaved.close();
+            send("answer", choices[i]);
         });
         buttons.push(button);
     }
     parent.replaceChildren(...buttons);
 };
 
-window.arxivSave = (state) => {
-    if (state === saveState) return;
-    saveState = state;
-    const [text, ...choices] = saveStates[state] ?? [""];
-    saved.textContent = text;
-    saved.dataset.state = state;
-    showChoices(saveChoices, choices);
+const markCurrent = () => {
+    const [current] = parts.current;
+    for (const card of grid.querySelectorAll("[data-id]")) {
+        for (const button of card.querySelectorAll("button")) {
+            button.tabIndex = card.dataset.id === current ? 0 : -1;
+        }
+    }
 };
 
-window.arxivAsk = (message, reason, choices) => {
-    byId("unsaved-message").textContent = message;
-    byId("unsaved-reason").textContent = reason;
-    showChoices(byId("unsaved-choices"), choices);
-    if (!dialog.open) dialog.showModal();
+const showCards = () => {
+    const [state, message, ...cards] = parts.cards;
+    const [kind, id, , , name] = parts.form;
+    const rename = kind === "Rename" ? { id, name } : null;
+    grid.replaceChildren(...drawCards(document, state, cards, rename));
+    grid.ariaBusy = state === "Loading";
+    byId("help").textContent = message;
+    byId("help").classList.toggle("error", state === "Failed");
+    markCurrent();
 };
+
+const show = {
+    bar([view, message, title, zoom, save], [oldView, , , , oldSave]) {
+        document.body.dataset.view = view;
+        byId("status").textContent = message;
+        byId("home-button").hidden = view === "home";
+        byId("title").textContent = title || "aRxiv";
+        document.title = title ? `${title} · aRxiv` : "aRxiv";
+        byId("zoom").textContent = zoom;
+        byId("edited").hidden = save !== "Edited";
+        if (save !== oldSave) {
+            const [text, ...choices] = saveStates[save] ?? [""];
+            byId("saved").textContent = text;
+            byId("saved").dataset.state = save;
+            showChoices(byId("save-choices"), choices);
+        }
+        // gpui reads the keyboard from its own text area.
+        if (view === "paper" && view !== oldView) document.querySelector("body > textarea")?.focus();
+    },
+    cards: showCards,
+    current: markCurrent,
+    menu([x, y, current, ...items]) {
+        menu.replaceChildren(...drawMenu(document, items));
+        byId("menu-layer").hidden = items.length === 0;
+        if (items.length === 0) return;
+        menu.children[current].classList.add("current");
+        menu.style.left = `${Math.max(8, Math.min(x, innerWidth - menu.offsetWidth - 8))}px`;
+        menu.style.top = `${Math.max(8, Math.min(y, innerHeight - menu.offsetHeight - 8))}px`;
+    },
+    form([kind, id, state, message, name, description], [oldKind, oldId]) {
+        const opened = kind !== oldKind || id !== oldId;
+        // The name being edited is part of a card.
+        if (opened && [kind, oldKind].includes("Rename")) showCards();
+        if (kind !== "Create" && kind !== "Details") return formDialog.close();
+        const create = kind === "Create";
+        if (opened) {
+            byId("form-title").textContent = create ? "New project" : "Edit details";
+            byId("link-field").hidden = !create;
+            inputs.link.value = "";
+            inputs.name.value = name;
+            inputs.description.value = description;
+            formDialog.showModal();
+            (create ? inputs.link : inputs.name).focus();
+        }
+        const invalid = state === "Invalid";
+        const busy = state === "Fetching";
+        inputs.link.readOnly = busy;
+        inputs.link.ariaInvalid = invalid;
+        byId("link-error").textContent = invalid ? message : "";
+        byId("form-message").textContent = invalid ? "" : message;
+        byId("form-message").classList.toggle("error", state === "Error");
+        const retry = create && state === "Error";
+        byId("submit").textContent = retry ? "Try again" : create ? "Import paper" : "Save changes";
+        byId("submit").ariaDisabled = busy;
+    },
+    notice([failed, trashed]) {
+        byId("toast").hidden = !failed && !trashed;
+        byId("failed").textContent = failed;
+        byId("trashed").textContent = trashed && `Moved “${trashed}” to the Trash`;
+        byId("undo").hidden = !trashed;
+    },
+    ask([message, reason, ...choices]) {
+        byId("unsaved-message").textContent = message;
+        byId("unsaved-reason").textContent = reason;
+        showChoices(byId("unsaved-choices"), choices);
+        if (!unsaved.open) unsaved.showModal();
+    },
+    download([name, text]) {
+        const file = document.createElement("a");
+        file.href = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+        file.download = name;
+        file.click();
+        setTimeout(() => URL.revokeObjectURL(file.href), 60_000);
+    },
+};
+
+// Puts the keyboard where the app says it is on Home: the menu, the name being edited, or the
+// current cell. A dialog looks after itself.
+const moveFocus = () => {
+    if (parts.bar[0] !== "home" || document.querySelector("dialog[open]")) return;
+    const special = menu.querySelector(".current") ?? byId("rename");
+    if (!special && document.activeElement?.matches(".more, #undo:not([hidden])")) return;
+    (special ?? grid.querySelector(".cell[tabindex='0']"))?.focus();
+};
+
+window.arxivShell = (part, fields) => {
+    const old = parts[part] ?? [];
+    parts[part] = fields;
+    show[part](fields, old);
+    moveFocus();
+};
+
+byId("home-button").addEventListener("click", () => send("home"));
+
+const idOf = (element) => element.closest("[data-id]")?.dataset.id;
+
+grid.addEventListener("click", ({ target }) => {
+    const id = idOf(target);
+    if (target.closest(".more")) {
+        const { left, bottom } = target.getBoundingClientRect();
+        send("menu", id, left, bottom);
+    } else if (target.closest("button.cell")) {
+        send("open", id);
+    }
+});
+
+grid.addEventListener("focusin", ({ target }) => {
+    const id = idOf(target);
+    // Not when the app put it there: that could be an older cell by now.
+    if (id !== undefined && id !== parts.current[0]) send("focus", id);
+});
+
+grid.addEventListener("contextmenu", (event) => {
+    const id = idOf(event.target);
+    if (!id || event.target.id === "rename") return;
+    event.preventDefault();
+    send("menu", id, event.clientX, event.clientY);
+});
+
+grid.addEventListener("input", ({ target }) => send("type", "name", target.value));
+
+grid.addEventListener("keydown", (event) => {
+    if (event.target.id === "rename") {
+        if (event.isComposing) return;
+        if (event.key === "Enter") send("submit");
+        if (event.key === "Escape") send("cancel");
+    } else if (event.key.startsWith("Arrow")) {
+        event.preventDefault();
+        event.target.closest(".card").querySelector(".cell").focus();
+        send("step", event.key, getComputedStyle(grid).gridTemplateColumns.split(" ").length);
+    } else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+        event.preventDefault();
+        const { left, top } = event.target.getBoundingClientRect();
+        send("menu", idOf(event.target), left, top);
+    }
+});
+
+byId("menu-layer").addEventListener("click", ({ target }) => {
+    const item = target.closest(".item");
+    if (item) send("choose", item.dataset.item);
+    else send("cancel");
+});
+
+byId("menu-layer").addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    send("cancel");
+});
+
+menu.addEventListener("keydown", (event) => {
+    if (event.key.startsWith("Arrow")) send("step", event.key, 1);
+    else if (event.key === "Escape" || event.key === "Tab") send("cancel");
+    else return; // Return clicks the item.
+    event.preventDefault();
+});
+
+for (const [name, input] of Object.entries(inputs)) {
+    input.addEventListener("input", () => send("type", name, input.value));
+}
+inputs.link.addEventListener("blur", () => send("blur"));
+
+form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    send("submit");
+});
+byId("cancel").addEventListener("click", () => send("cancel"));
+// Esc closes the dialog before the app knows.
+formDialog.addEventListener("close", () => {
+    if (["Create", "Details"].includes(parts.form[0])) send("cancel");
+});
+
+byId("undo").addEventListener("click", () => send("undo"));
 
 // One of the buttons has to be chosen, so Esc doesn't close it.
-dialog.addEventListener("cancel", (event) => event.preventDefault());
+unsaved.addEventListener("cancel", (event) => event.preventDefault());
 
-window.arxivDownload = (name, text) => {
-    const file = document.createElement("a");
-    file.href = URL.createObjectURL(new Blob([text], { type: "application/json" }));
-    file.download = name;
-    file.click();
-    setTimeout(() => URL.revokeObjectURL(file.href), 60_000);
-};
-
-// ⌘S saves the project, not the page, wherever the keyboard is.
+// ⌘S saves the project, not the page, wherever the keyboard is. Some browsers keep ⌘N.
 window.addEventListener(
     "keydown",
     (event) => {
-        if (!event.metaKey || event.shiftKey || event.altKey || event.key !== "s") return;
+        if (!event.metaKey || event.shiftKey || event.altKey) return;
+        const home = parts.bar[0] === "home";
+        if (event.key === "s") {
+            if (!unsaved.open) send("save");
+        } else if (event.key === "n" && home) {
+            send("open", "");
+        } else {
+            return;
+        }
         event.preventDefault();
         event.stopPropagation();
-        if (!dialog.open) app?.save();
     },
     { capture: true },
 );
 
 document.addEventListener("visibilitychange", () => {
-    if (document.hidden) app?.save();
+    if (document.hidden) send("save");
 });
 
 window.addEventListener("beforeunload", (event) => {
-    if (saveState !== "Idle" && saveState !== "Saved") event.preventDefault();
+    if (!["Idle", "Saved"].includes(parts.bar[4])) event.preventDefault();
 });
 
-link.focus();
+showCards();

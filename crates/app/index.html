@@ -6,6 +6,7 @@
         <title>aRxiv</title>
         <link data-trunk rel="rust" data-bin="arxiv-reader" data-bindgen-target="web" />
         <script data-trunk src="web/shell.js" type="module"></script>
+        <link data-trunk rel="copy-file" href="web/home.js" />
         <style>
             :root {
                 --bar: 48px;
@@ -43,29 +44,32 @@
                 inset: 0 0 auto 0;
                 height: var(--bar);
                 box-sizing: border-box;
-                display: flex;
+                display: grid;
+                grid-template-columns: 1fr minmax(0, auto) 1fr;
                 align-items: center;
                 gap: 12px;
                 padding: 0 12px;
                 background: var(--surface);
                 border-bottom: 1px solid var(--divider);
             }
-            #title {
-                flex: 1;
+            .row {
+                display: flex;
+                align-items: center;
+                gap: 8px;
                 min-width: 0;
+            }
+            .end {
+                justify-content: flex-end;
+            }
+            #title {
                 overflow: hidden;
                 white-space: nowrap;
                 text-overflow: ellipsis;
                 font-weight: 500;
             }
-            form {
-                display: flex;
-                gap: 6px;
-                width: min(460px, 60vw);
-            }
-            #link {
-                flex: 1;
-                min-width: 0;
+            input {
+                box-sizing: border-box;
+                width: 100%;
                 height: 30px;
                 padding: 0 10px;
                 font: inherit;
@@ -74,10 +78,12 @@
                 border: 1px solid var(--divider);
                 border-radius: 6px;
             }
-            #link:focus-visible {
+            input[aria-invalid="true"] {
+                border-color: var(--error);
+            }
+            input:focus-visible {
                 outline: 2px solid var(--accent);
                 outline-offset: -1px;
-                border-color: transparent;
             }
             button {
                 height: 30px;
@@ -108,6 +114,128 @@
                 display: block;
                 outline: none;
             }
+            /* Only a project uses them. Hidden this way, the canvas keeps its size: with
+               display: none, gpui would lay the paper out at 0 × 0. */
+            body:not([data-view="paper"]) > :is(canvas, textarea) {
+                visibility: hidden;
+            }
+            #home {
+                position: fixed;
+                inset: var(--bar) 0 0 0;
+                overflow-y: auto;
+            }
+            body:not([data-view="home"]) :is(#home, #toast) {
+                display: none;
+            }
+            #grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fill, 240px);
+                gap: 16px;
+                margin: 0;
+                padding: 24px 24px 16px;
+                list-style: none;
+            }
+            .card {
+                position: relative;
+                height: 136px;
+            }
+            .cell {
+                box-sizing: border-box;
+                display: flex;
+                flex-direction: column;
+                gap: 4px;
+                width: 100%;
+                height: 100%;
+                padding: 12px;
+                text-align: left;
+                color: var(--text);
+                background: var(--surface);
+                border: 1px solid var(--divider);
+                border-radius: 6px;
+            }
+            .name,
+            .line {
+                width: 100%;
+                overflow: hidden;
+                white-space: nowrap;
+                text-overflow: ellipsis;
+            }
+            .name {
+                box-sizing: border-box;
+                padding-right: 24px;
+                font-weight: 500;
+            }
+            .line,
+            #help {
+                color: var(--muted);
+            }
+            .new {
+                align-items: center;
+                justify-content: center;
+                color: var(--accent);
+            }
+            .more {
+                position: absolute;
+                top: 6px;
+                right: 6px;
+                padding: 0 8px;
+                opacity: 0;
+            }
+            .card:hover .more,
+            .card:focus-within .more {
+                opacity: 1;
+            }
+            #help {
+                margin: 0 24px 24px;
+            }
+            #menu-layer {
+                position: fixed;
+                inset: 0;
+                z-index: 2;
+            }
+            #menu {
+                position: fixed;
+                width: 180px;
+                padding: 4px;
+                background: var(--surface);
+                border: 1px solid var(--divider);
+                border-radius: 6px;
+            }
+            .item {
+                width: 100%;
+                text-align: left;
+                color: var(--text);
+                background: none;
+                border: none;
+            }
+            .item:focus {
+                background: var(--divider);
+                outline: none;
+            }
+            #toast {
+                position: fixed;
+                bottom: 16px;
+                left: 50%;
+                transform: translateX(-50%);
+                box-sizing: border-box;
+                max-width: min(520px, calc(100% - 32px));
+                padding: 8px 16px;
+                background: var(--surface);
+                border: 1px solid var(--divider);
+                border-radius: 6px;
+            }
+            #toast p {
+                margin: 0;
+            }
+            #form {
+                display: flex;
+                flex-direction: column;
+                gap: 12px;
+                width: min(400px, 100%);
+            }
+            #form p {
+                margin: 0;
+            }
             .message {
                 position: fixed;
                 inset: var(--bar) 0 0 0;
@@ -121,7 +249,10 @@
                 pointer-events: none;
                 z-index: 1;
             }
-            #saved {
+            #saved,
+            #edited,
+            #zoom {
+                flex: none;
                 color: var(--muted);
             }
             .choices {
@@ -141,34 +272,73 @@
             }
             #saved[data-state="Failed"],
             #saved[data-state="Conflict"],
-            body[data-state="error"] #status {
+            #link-error,
+            #failed,
+            .broken,
+            .error,
+            #help.error,
+            body[data-view="error"] #status {
                 color: var(--error);
-            }
-            body[data-state="ready"] .message {
-                display: none;
             }
         </style>
     </head>
-    <body data-state="empty">
+    <body data-view="home">
         <header class="bar">
-            <button id="back" type="button" hidden>‹ Back</button>
-            <span id="title">aRxiv</span>
-            <span id="saved" role="status" aria-live="polite"></span>
-            <span id="save-choices" class="choices"></span>
-            <form id="open" autocomplete="off">
-                <input
-                    id="link"
-                    type="text"
-                    inputmode="url"
-                    spellcheck="false"
-                    placeholder="Paste an arXiv link or ID"
-                    aria-label="arXiv link or ID"
-                />
-                <button id="submit" type="submit" hidden>Open paper</button>
-            </form>
+            <div class="row"><button id="home-button" type="button" hidden>Home</button></div>
+            <div class="row">
+                <span id="title">aRxiv</span>
+                <span id="edited" hidden>Edited</span>
+            </div>
+            <div class="row end">
+                <span id="saved" role="status" aria-live="polite"></span>
+                <span id="save-choices" class="choices"></span>
+                <span id="zoom"></span>
+            </div>
         </header>
-        <p id="hint" class="message">Paste or type a link above, then press Return</p>
+        <main id="home">
+            <ul id="grid" aria-label="Projects"></ul>
+            <p id="help" role="status"></p>
+        </main>
         <p id="status" class="message" role="status" aria-live="polite"></p>
+        <div id="toast" hidden>
+            <p id="failed" role="alert"></p>
+            <div class="row">
+                <span id="trashed" role="status"></span>
+                <button id="undo" type="button" hidden>Undo</button>
+            </div>
+        </div>
+        <div id="menu-layer" hidden><div id="menu" role="menu" aria-label="Actions"></div></div>
+        <dialog id="form-dialog" aria-labelledby="form-title">
+            <form id="form" autocomplete="off">
+                <p id="form-title" class="name"></p>
+                <div id="link-field">
+                    <label for="link">arXiv link or ID</label>
+                    <input
+                        id="link"
+                        type="text"
+                        inputmode="url"
+                        spellcheck="false"
+                        placeholder="Paste an arXiv link or ID"
+                        aria-required="true"
+                        aria-describedby="link-error"
+                    />
+                    <p id="link-error" role="alert"></p>
+                </div>
+                <div>
+                    <label for="name">Name (optional)</label>
+                    <input id="name" type="text" />
+                </div>
+                <div>
+                    <label for="description">Description (optional)</label>
+                    <input id="description" type="text" />
+                </div>
+                <p id="form-message" role="status"></p>
+                <div class="row end">
+                    <button id="cancel" type="button">Cancel</button>
+                    <button id="submit" type="submit"></button>
+                </div>
+            </form>
+        </dialog>
         <dialog id="unsaved" aria-labelledby="unsaved-message" aria-describedby="unsaved-reason">
             <p id="unsaved-message"></p>
             <p id="unsaved-reason"></p>

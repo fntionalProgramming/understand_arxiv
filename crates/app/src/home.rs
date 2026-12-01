@@ -88,7 +88,7 @@ pub struct Menu {
 /// What the user does on Home. A cell is a project's id, or [`NEW`].
 pub enum Command {
     /// The page's keyboard is on this cell.
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     Focus(String),
     /// Moves by one cell, in a grid with this many columns.
     Step(Step, usize),
@@ -301,8 +301,11 @@ impl Home {
         }
     }
 
-    /// Opens the create dialog.
+    /// Opens the create dialog, unless one is open.
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_dialog() {
+            return;
+        }
         let link = cx.new(|cx| ArxivImportField::new(window, cx));
         let field = link.read(cx).field().clone();
         let mut form = self.new_form(Kind::Create(link.clone()), ["", ""], window, cx);

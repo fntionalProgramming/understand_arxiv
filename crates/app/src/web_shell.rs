@@ -1,61 +1,89 @@
-//! The browser's HTML shell ↔ the app: the one place they meet.
+//! The browser's page ↔ the app: the one place they meet.
 //!
-//! In the browser the top bar (back, title, link field, Open paper, status) is plain HTML
-//! (`index.html`, `web/shell.js`) and gpui draws only the paper. The page calls [`open_paper`],
-//! [`go_back`], [`save`] and [`choose`]; the app reports back through `window.arxivStatus(state,
-//! message, title)`, `arxivSave(state)`, `arxivAsk(message, reason, choices)` and
-//! `arxivDownload(name, text)`.
+//! In the browser, everything but the paper is plain HTML (`index.html`, `web/`). The app holds
+//! the state and sends each part of it that changed with `window.arxivShell(part, fields)`. The
+//! page sends what the user does with [`shell`].
 
+use std::{cell::RefCell, collections::HashMap};
+
+use gpui::{App, Context, point, px};
 use wasm_bindgen::prelude::*;
 
-use crate::{reader::Choice, saving};
+use crate::{
+    home::{Command, HELP, Home, Item, Kind, List, NEW, Step},
+    import_field::{ArxivImportField, INVALID, State},
+    reader::Choice,
+};
 
-pub enum Command {
-    Open(String),
-    Back,
+/// What the user does on the page.
+pub enum Action {
+    /// The "Home" button.
+    Home,
     Save,
-    Choose(Choice),
+    Answer(Choice),
+    OnHome(Command),
+    /// Typing in the field with this name.
+    Type(String, String),
+    /// The keyboard left the link field.
+    Blur,
 }
 
 thread_local! {
-    /// Commands wait here until the app's listener (started with the window) picks them up, so a
-    /// link submitted while the module is still starting isn't lost.
-    static CHANNEL: (async_channel::Sender<Command>, async_channel::Receiver<Command>) =
+    /// Actions wait here until the app's listener (started with the window) picks them up.
+    static CHANNEL: (async_channel::Sender<Action>, async_channel::Receiver<Action>) =
         async_channel::unbounded();
+    /// What the page shows, by part.
+    static SHOWN: RefCell<HashMap<&'static str, Vec<String>>> = RefCell::default();
 }
 
-fn send(command: Command) {
-    CHANNEL.with(|(tx, _)| {
-        // Only fails if the receiver is gone, i.e. the app has shut down.
-        let _ = tx.try_send(command);
-    });
-}
-
-pub fn commands() -> async_channel::Receiver<Command> {
+pub fn actions() -> async_channel::Receiver<Action> {
     CHANNEL.with(|(_, rx)| rx.clone())
 }
 
-/// Called by the page when the user submits a link.
+/// Called by the page for everything the user does.
 #[wasm_bindgen]
-pub fn open_paper(link: String) {
-    send(Command::Open(link));
+pub fn shell(action: &str, values: Vec<String>) {
+    match parse(action, values) {
+        // Only fails if the receiver is gone, i.e. the app has shut down.
+        Some(action) => CHANNEL.with(|(tx, _)| drop(tx.try_send(action))),
+        None => web_sys::console::warn_1(&format!("the page sent a wrong {action}").into()),
+    }
 }
 
-/// Called by the page's Back button.
-#[wasm_bindgen]
-pub fn go_back() {
-    send(Command::Back);
+fn parse(action: &str, values: Vec<String>) -> Option<Action> {
+    let mut values = values.into_iter();
+    let mut value = || values.next();
+    let command = match action {
+        "home" => return Some(Action::Home),
+        "save" => return Some(Action::Save),
+        "answer" => return Some(Action::Answer(choice(&value()?)?)),
+        "type" => return Some(Action::Type(value()?, value()?)),
+        "blur" => return Some(Action::Blur),
+        "focus" => Command::Focus(value()?),
+        "step" => Command::Step(step(&value()?)?, value()?.parse().ok()?),
+        "open" => Command::Open(value()?),
+        "menu" => {
+            let id = value()?;
+            let mut length = || Some(px(value()?.parse().ok()?));
+            Command::Menu(id, Some(point(length()?, length()?)))
+        }
+        "choose" => {
+            let name = value()?;
+            Command::Choose(
+                Item::ALL
+                    .into_iter()
+                    .find(|item| format!("{item:?}") == name)?,
+            )
+        }
+        "undo" => Command::Undo,
+        "submit" => Command::Submit,
+        "cancel" => Command::Cancel,
+        _ => return None,
+    };
+    Some(Action::OnHome(command))
 }
 
-/// Called by the page for ⌘S.
-#[wasm_bindgen]
-pub fn save() {
-    send(Command::Save);
-}
-
-/// Called by the page's buttons about a project that isn't saved, with the name of a [`Choice`].
-#[wasm_bindgen]
-pub fn choose(choice: &str) {
+fn choice(name: &str) -> Option<Choice> {
     let all = [
         Choice::Retry,
         Choice::Export,
@@ -63,62 +91,131 @@ pub fn choose(choice: &str) {
         Choice::KeepMine,
         Choice::LoadFromDisk,
     ];
-    if let Some(choice) = all.into_iter().find(|c| format!("{c:?}") == choice) {
-        send(Command::Choose(choice));
-    }
+    all.into_iter().find(|c| format!("{c:?}") == name)
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum Status {
-    Empty,
-    Loading,
-    Ready,
-    Error,
+fn step(key: &str) -> Option<Step> {
+    match key {
+        "ArrowLeft" => Some(Step::Left),
+        "ArrowRight" => Some(Step::Right),
+        "ArrowUp" => Some(Step::Up),
+        "ArrowDown" => Some(Step::Down),
+        _ => None,
+    }
 }
 
 #[wasm_bindgen]
 extern "C" {
-    #[wasm_bindgen(catch, js_namespace = window, js_name = arxivStatus)]
-    fn arxiv_status(state: &str, message: &str, title: &str) -> Result<(), JsValue>;
-    #[wasm_bindgen(catch, js_namespace = window, js_name = arxivSave)]
-    fn arxiv_save(state: &str) -> Result<(), JsValue>;
-    #[wasm_bindgen(catch, js_namespace = window, js_name = arxivAsk)]
-    fn arxiv_ask(message: &str, reason: &str, choices: Vec<String>) -> Result<(), JsValue>;
-    #[wasm_bindgen(catch, js_namespace = window, js_name = arxivDownload)]
-    fn arxiv_download(name: &str, text: &str) -> Result<(), JsValue>;
+    #[wasm_bindgen(catch, js_namespace = window, js_name = arxivShell)]
+    fn arxiv_shell(part: &str, fields: Vec<String>) -> Result<(), JsValue>;
 }
 
-fn told(result: Result<(), JsValue>) {
-    if let Err(e) = result {
+fn tell(part: &str, fields: Vec<String>) {
+    if let Err(e) = arxiv_shell(part, fields) {
         web_sys::console::warn_1(&format!("the page couldn't show this: {e:?}").into());
     }
 }
 
-/// Tells the page whether the project is saved, so it can also warn before the page is left.
-pub fn save_status(status: saving::Status) {
-    told(arxiv_save(&format!("{status:?}")));
+/// Shows a part of the state, unless the page shows it already.
+pub fn show(part: &'static str, fields: Vec<String>) {
+    let old = SHOWN.with_borrow_mut(|shown| shown.insert(part, fields.clone()));
+    if old.as_ref() != Some(&fields) {
+        tell(part, fields);
+    }
 }
 
-/// Opens the page's dialog. Its buttons call [`choose`]; they're sent as name, label, name, …
+/// Opens the dialog about a project that isn't saved.
 pub fn ask(message: &str, reason: &str, choices: &[(Choice, &str)]) {
-    let choices = choices
-        .iter()
-        .flat_map(|(choice, label)| [format!("{choice:?}"), label.to_string()]);
-    told(arxiv_ask(message, reason, choices.collect()));
+    let mut fields = vec![message.to_string(), reason.to_string()];
+    for (choice, label) in choices {
+        fields.extend([format!("{choice:?}"), label.to_string()]);
+    }
+    tell("ask", fields);
 }
 
 /// Downloads a text file.
 pub fn download(name: &str, text: &str) {
-    told(arxiv_download(name, text));
+    tell("download", vec![name.to_string(), text.to_string()]);
 }
 
-/// Tells the page what the app is showing; the page updates its bar and status line.
-pub fn status(status: Status, message: &str, title: &str) {
-    let state = match status {
-        Status::Empty => "empty",
-        Status::Loading => "loading",
-        Status::Ready => "ready",
-        Status::Error => "error",
+pub fn show_home(home: &Home, cx: &App) {
+    let (state, message) = match home.list() {
+        List::Loading => ("Loading", ""),
+        List::Failed(reason) => ("Failed", reason.as_str()),
+        List::Ready(projects) if projects.is_empty() => ("Ready", HELP),
+        List::Ready(_) => ("Ready", ""),
     };
-    told(arxiv_status(state, message, title));
+    // Before the cards: the name being edited is drawn with them.
+    show("form", form(home, cx));
+    let mut cards = vec![state.to_string(), message.to_string()];
+    for card in home.cards() {
+        let broken = if card.broken { "broken" } else { "" };
+        cards.extend([card.id, broken.into(), card.name, card.lines.join("\n")]);
+    }
+    show("cards", cards);
+    show("current", vec![home.current().to_string()]);
+
+    let mut menu = Vec::new();
+    if let Some(open) = home.menu() {
+        let at = open.at.unwrap_or_default();
+        menu.extend([at.x, at.y].map(|length| f32::from(length).to_string()));
+        menu.push(open.current.to_string());
+        for item in &open.items {
+            menu.extend([format!("{item:?}"), item.label().to_string()]);
+        }
+    }
+    show("menu", menu);
+
+    let failed = home.failed().filter(|_| !home.has_dialog());
+    let failed = failed.map(|reason| reason.to_string());
+    let trashed = home.trashed().map(str::to_string);
+    show(
+        "notice",
+        vec![failed.unwrap_or_default(), trashed.unwrap_or_default()],
+    );
+}
+
+/// The form's kind, project, state, message, name and description.
+fn form(home: &Home, cx: &App) -> Vec<String> {
+    let Some(form) = home.form() else {
+        return Vec::new();
+    };
+    let failed = home.failed().map(|reason| reason.as_str());
+    let edited = if failed.is_some() { "Error" } else { "Idle" };
+    let (kind, id, state, message) = match &form.kind {
+        Kind::Create(link) => {
+            let (state, message) = match link.read(cx).state() {
+                State::Idle => ("Idle", ""),
+                State::Invalid => ("Invalid", INVALID),
+                State::Fetching => ("Fetching", "Fetching paper…"),
+                State::Error(reason) => ("Error", reason.as_str()),
+                State::Done => ("Done", ""),
+            };
+            ("Create", NEW, state, message)
+        }
+        Kind::Details(id) => ("Details", id.as_str(), edited, failed.unwrap_or_default()),
+        Kind::Rename(id) => ("Rename", id.as_str(), "Idle", ""),
+    };
+    let texts = [&form.name, &form.description].map(|field| field.read(cx).text());
+    [kind, id, state, message, texts[0], texts[1]]
+        .map(str::to_string)
+        .into()
+}
+
+/// Puts what was typed on the page into the app's field.
+pub fn typed(home: &Home, name: &str, text: String, cx: &mut Context<Home>) {
+    let Some(form) = home.form() else { return };
+    let field = match (name, &form.kind) {
+        ("link", Kind::Create(link)) => link.read(cx).field().clone(),
+        ("name", _) => form.name.clone(),
+        ("description", _) => form.description.clone(),
+        _ => return,
+    };
+    field.update(cx, |field, cx| field.set_text(text, cx));
+}
+
+pub fn blurred(home: &Home, cx: &mut Context<Home>) {
+    if let Some(Kind::Create(link)) = home.form().map(|form| &form.kind) {
+        link.update(cx, ArxivImportField::blurred);
+    }
 }

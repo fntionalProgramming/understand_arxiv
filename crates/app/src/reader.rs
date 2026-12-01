@@ -124,7 +124,7 @@ pub struct Reader {
     _activation: Subscription,
     /// The page's requests (browser build).
     #[cfg(target_family = "wasm")]
-    _page: Task<()>,
+    _page: (Task<()>, [Subscription; 2]),
 }
 
 impl Reader {
@@ -140,7 +140,7 @@ impl Reader {
         });
         Self {
             focus: cx.focus_handle(),
-            home,
+            home: home.clone(),
             _open,
             mode: Mode::Focus,
             view: View::Home,
@@ -172,7 +172,13 @@ impl Reader {
                 }
             }),
             #[cfg(target_family = "wasm")]
-            _page: Self::listen_to_page(window, cx),
+            _page: (
+                Self::listen_to_page(window, cx),
+                [
+                    cx.observe_self(|this, cx| this.tell_page(cx)),
+                    cx.observe(&home, |this, _, cx| this.tell_page(cx)),
+                ],
+            ),
         }
     }
 
@@ -195,7 +201,6 @@ impl Reader {
         self.figures = None;
         self.math = None;
         self.home.update(cx, |home, cx| home.show(window, cx));
-        self.announce();
         cx.notify();
     }
 
@@ -222,7 +227,6 @@ impl Reader {
         self.leave_paper(cx);
         window.focus(&self.focus, cx);
         self.view = View::Loading("Opening paper…".into());
-        self.announce();
         cx.notify();
         let (client, store) = (self.client.clone(), self.store.clone());
         let started = Instant::now();
@@ -295,10 +299,8 @@ impl Reader {
                         });
                         this.set_project(project, &view, window, cx);
                         // The paper takes the keyboard, so its keys (⌘/, ⇧⌘N, …) work before
-                        // any click. In the browser the page's HTML owns focus.
-                        if cfg!(not(target_family = "wasm")) {
-                            window.focus(&view.focus_handle(cx), cx);
-                        }
+                        // any click. In the browser the page puts its own focus there too.
+                        window.focus(&view.focus_handle(cx), cx);
                         if perf::enabled() {
                             perf::after_open(view.clone(), started, window);
                         }
@@ -322,7 +324,6 @@ impl Reader {
                 };
                 this.loading = None;
                 this.render_math(window, cx);
-                this.announce();
                 cx.notify();
             })
             .ok();
@@ -339,7 +340,6 @@ impl Reader {
         self._project_changed = Some([
             cx.observe_in(&project, window, |this, _, window, cx| {
                 this.close_if_saved(window, cx);
-                this.announce_save(cx);
                 cx.notify();
             }),
             // Scrolling, zooming and the panels all notify.
@@ -413,7 +413,6 @@ impl Reader {
         };
         self.project = None;
         self._project_changed = None;
-        self.announce_save(cx);
         match next {
             Next::Home => self.show_home(window, cx),
             Next::Open(target) => self.show(target, window, cx),
@@ -553,44 +552,53 @@ impl Reader {
         }
     }
 
-    /// In the browser the page's HTML bar shows the state, so tell it; natively the gpui top bar
-    /// reads the same state when it renders.
-    fn announce(&self) {
-        #[cfg(target_family = "wasm")]
-        {
-            use crate::web_shell::{Status, status};
-            match &self.view {
-                View::Home => status(Status::Empty, "", ""),
-                View::Loading(message) => status(Status::Loading, message, ""),
-                View::Error(message) => status(Status::Error, message, ""),
-                View::Paper { title, .. } => status(Status::Ready, "", title),
-            }
-        }
+    /// Shows the page what changed (browser build). On the Mac, rendering does that.
+    #[cfg(target_family = "wasm")]
+    fn tell_page(&self, cx: &App) {
+        use crate::web_shell::{show, show_home};
+        let (view, message, title) = match &self.view {
+            View::Home => ("home", "", ""),
+            View::Loading(message) => ("loading", message.as_str(), ""),
+            View::Error(message) => ("error", message.as_str(), ""),
+            View::Paper { title, .. } => ("paper", "", title.as_str()),
+        };
+        let zoom = self
+            .paper()
+            .map(|view| zoom_text(view.read(cx).zoom_level()));
+        let project = self.project.as_ref();
+        let status = project.map_or(Status::Idle, |project| project.read(cx).status(cx));
+        let status = format!("{status:?}");
+        let bar = [
+            view,
+            message,
+            title,
+            zoom.as_deref().unwrap_or_default(),
+            &status,
+        ];
+        show("bar", bar.map(str::to_string).into());
+        show_home(self.home.read(cx), cx);
     }
 
-    /// The same for the save status.
-    fn announce_save(&self, _cx: &App) {
-        #[cfg(target_family = "wasm")]
-        crate::web_shell::save_status(match &self.project {
-            Some(project) => project.read(_cx).status(_cx),
-            None => Status::Idle,
-        });
-    }
-
-    /// Carries out what the page's HTML bar asks for (browser build).
+    /// Carries out what the user does on the page (browser build).
     #[cfg(target_family = "wasm")]
     fn listen_to_page(window: &Window, cx: &mut Context<Self>) -> Task<()> {
-        use crate::web_shell::{Command, commands};
-        let commands = commands();
+        use crate::web_shell::{self, Action};
+        let actions = web_shell::actions();
         cx.spawn_in(window, async move |this, cx| {
-            while let Ok(command) = commands.recv().await {
-                let applied = this.update_in(cx, |this, window, cx| match command {
-                    Command::Open(link) => {
-                        this.leave(Next::Open(Target::Link(link)), window, cx);
+            while let Ok(action) = actions.recv().await {
+                let applied = this.update_in(cx, |this, window, cx| match action {
+                    Action::Home => this.leave(Next::Home, window, cx),
+                    Action::Save => this.save(cx),
+                    Action::Answer(choice) => this.choose(choice, window, cx),
+                    Action::OnHome(command) => {
+                        (this.home).update(cx, |home, cx| home.run(command, window, cx));
                     }
-                    Command::Back => this.back(&Back, window, cx),
-                    Command::Save => this.save(cx),
-                    Command::Choose(choice) => this.choose(choice, window, cx),
+                    Action::Type(field, text) => {
+                        (this.home).update(cx, |home, cx| web_shell::typed(home, &field, text, cx))
+                    }
+                    Action::Blur => this
+                        .home
+                        .update(cx, |home, cx| web_shell::blurred(home, cx)),
                 });
                 if applied.is_err() {
                     return; // The window is gone.
