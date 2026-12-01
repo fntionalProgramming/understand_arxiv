@@ -362,6 +362,7 @@ pub(crate) mod tests {
     use super::*;
     use document::{Anchor, Annotation, Color, Document, Mark};
     use pollster::block_on;
+    use project::{Arrow, Content, End, Item, Rect, Shape, Side, Target};
 
     const FIGURE: &str = "https://arxiv.org/html/a.png";
 
@@ -406,6 +407,7 @@ pub(crate) mod tests {
                 note: Some("why".into()),
                 question: None,
             }],
+            ..Work::default()
         }
     }
 
@@ -439,10 +441,57 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn work_without_questions_is_saved_as_before() {
+    fn work_without_questions_or_a_canvas_is_saved_as_before() {
         let json = work_to_json(&work()).unwrap();
-        assert!(!String::from_utf8_lossy(&json).contains("question"));
+        let text = String::from_utf8_lossy(&json);
+        for new in ["question", "items", "arrows"] {
+            assert!(!text.contains(new));
+        }
         assert_eq!(serde_json::from_slice::<Work>(&json).unwrap(), work());
+    }
+
+    #[test]
+    fn the_canvas_is_saved_and_impossible_numbers_are_refused() {
+        let text = |offset| Anchor {
+            block: "S1.p1".into(),
+            offset,
+        };
+        let bounds = Rect {
+            x: -20.5,
+            y: 0.1,
+            width: 200.,
+            height: 80.,
+        };
+        let canvas = Work {
+            items: vec![Item {
+                id: 1,
+                bounds,
+                content: Content::Sticky("Why?".into()),
+            }],
+            arrows: vec![Arrow {
+                id: 2,
+                from: End::Bound(Target::Side {
+                    item: 1,
+                    side: Side::Right,
+                }),
+                to: End::Bound(Target::Text {
+                    from: text(2),
+                    to: text(9),
+                }),
+                shape: Shape::Elbow,
+                label: None,
+            }],
+            ..work()
+        };
+        let json = String::from_utf8(work_to_json(&canvas).unwrap()).unwrap();
+        assert_eq!(serde_json::from_str::<Work>(&json).unwrap(), canvas);
+        // As an f32, 1e300 would be infinite, and it would be saved as null.
+        for bad in ["1e300", "-1e8", "null"] {
+            let json = json.replace("-20.5", bad);
+            assert!(serde_json::from_str::<Work>(&json).is_err(), "{bad}");
+        }
+        let negative = json.replace("200.0", "-200.0");
+        assert!(serde_json::from_str::<Work>(&negative).is_err());
     }
 
     #[test]
@@ -498,7 +547,7 @@ pub(crate) mod tests {
         let (store, meta) = with_paper("newer");
         block_on(async {
             let id = store.create_project(&meta, "", "", 5).await.unwrap();
-            let newer = br#"{"annotations": [], "arrows": []}"#;
+            let newer = br#"{"annotations": [], "slides": []}"#;
             store.cache.put(&key(&id, WORK), newer).await.unwrap();
             let before = store.cache.get(&key(&id, INFO)).await.unwrap();
 

@@ -5,19 +5,30 @@
 //! The files refuse fields they don't know, so data from a newer app version counts as unreadable
 //! instead of losing what this version doesn't understand.
 
+mod canvas;
 mod doc;
+mod geometry;
 pub mod viewport;
 
-pub use doc::{Change, ProjectDoc};
+pub use canvas::{Arrow, Content, End, Item, Shape, Side, Target};
+pub use doc::ProjectDoc;
+pub use geometry::{Point, Rect, Size};
 
 use document::Annotation;
 use serde::{Deserialize, Serialize};
 
 /// `document.json`: the user's work.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+///
+/// Files from before the canvas have no items or arrows, and files without any can be opened by
+/// older versions of the app.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Work {
     pub annotations: Vec<Annotation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arrows: Vec<Arrow>,
 }
 
 /// `project.json`.
