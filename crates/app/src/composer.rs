@@ -50,13 +50,13 @@ impl Composer {
 }
 
 impl PaperView {
-    /// What C asks about: the selected text, or else the selected highlight, if it's shown and
-    /// isn't a question already.
+    /// What C asks about: the selected text, or else the selected highlight, if it's shown.
+    /// That can be a question's, because a click picks the newest mark.
     pub fn passage_to_ask(&self, cx: &App) -> Option<(Position, Position)> {
         self.selection.or_else(|| {
             let mut marks = self.marks_shown(cx).iter();
             let mark = marks.find(|a| self.selected == Some(a.id))?;
-            let ask = mark.mark == Mark::Highlight && mark.question.is_none();
+            let ask = mark.mark == Mark::Highlight;
             ask.then_some((self.position(&mark.from)?, self.position(&mark.to)?))
         })
     }

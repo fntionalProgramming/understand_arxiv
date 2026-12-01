@@ -1783,10 +1783,12 @@ mod tests {
         assert_eq!((&all[1].from, &all[1].to), (&all[0].from, &all[0].to));
         assert_eq!(all[1].question.as_ref().unwrap().text, "Why?");
 
-        // C does nothing on the question, or on the highlight while it's hidden.
+        // A click there picks the question, which can be asked about again.
         paper.update(cx, |paper, _| paper.selected = Some(all[1].id));
         cx.simulate_keystrokes("c");
-        assert!(cx.debug_bounds("composer").is_none());
+        assert!(cx.debug_bounds("composer").is_some());
+        cx.simulate_keystrokes("escape");
+        // C does nothing on a hidden highlight.
         paper.update(cx, |paper, _| paper.selected = Some(all[0].id));
         cx.simulate_keystrokes("ctrl-shift-h c");
         assert!(cx.debug_bounds("composer").is_none());
