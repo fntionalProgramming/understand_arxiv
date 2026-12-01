@@ -105,13 +105,13 @@ fn flash_opacity(elapsed: Duration) -> f32 {
 }
 
 /// The flash over a reference's row. It takes no mouse input, so the text under it works as usual.
-pub fn flash_overlay(opacity: f32, theme: Theme) -> AnyElement {
+pub fn flash_overlay(opacity: f32, zoom: f32, theme: Theme) -> AnyElement {
     div()
         .debug_selector(|| "reference-flash".into())
         .absolute()
         .inset_0()
-        .bottom(px(ROW_GAP))
-        .rounded_sm()
+        .bottom(px(ROW_GAP * zoom))
+        .rounded(px(4. * zoom))
         .bg(theme.accent.opacity(opacity))
         .into_any_element()
 }

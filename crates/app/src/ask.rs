@@ -8,20 +8,26 @@ use std::{
 use document::{Length, Question};
 use gpui::{
     AnyElement, App, AvailableSpace, Context, Entity, EventEmitter, Pixels, Point, Role,
-    SharedString, Task, Window, canvas, div, point, prelude::*, px,
+    SharedString, Task, TextStyle, Window, canvas, div, point, prelude::*, px,
 };
 
 #[cfg(not(target_family = "wasm"))]
 use crate::claude;
 use crate::{
     composer::{Composer, TextEnd},
-    paper_view::{PaperView, ROW_GAP},
+    paper_view::{COLUMN_WIDTH, PaperView, ROW_GAP},
+    scaled_text::ScaledText,
     system,
     theme::Theme,
 };
 
 pub const NOT_INSTALLED: &str = "Claude Code isn't installed";
 pub const INSTALL_STEPS: &str = "https://code.claude.com/docs/en/setup";
+
+/// Lengths of a card at 100 %.
+const CARD_TEXT: f32 = 13.;
+const CARD_PADDING: f32 = 8.;
+const CARD_BORDER: f32 = 1.;
 
 /// What the paper needs from the window.
 pub enum AskEvent {
@@ -221,17 +227,28 @@ impl Cards {
         zoom: f32,
         names: bool,
         theme: Theme,
+        window: &Window,
     ) -> Option<impl IntoElement + use<>> {
         let cards = self.0.get(&item)?.iter();
-        let cards = cards.map(|card| card.draw(view, zoom, names, theme));
-        let column = div().w_full().flex().flex_col().gap_2().pb(px(ROW_GAP));
-        Some(column.text_size(px(13. * zoom)).children(cards))
+        let cards = cards.map(|card| card.draw(view, zoom, names, theme, window));
+        let column = div().flex_none().w(px(COLUMN_WIDTH * zoom));
+        let column = column.flex().flex_col().gap(px(8. * zoom));
+        let column = column.pb(px(ROW_GAP * zoom));
+        Some(column.text_size(px(CARD_TEXT * zoom)).children(cards))
     }
 }
 
 impl Card {
-    fn draw(&self, view: &Entity<PaperView>, zoom: f32, names: bool, theme: Theme) -> AnyElement {
+    fn draw(
+        &self,
+        view: &Entity<PaperView>,
+        zoom: f32,
+        names: bool,
+        theme: Theme,
+        window: &Window,
+    ) -> AnyElement {
         let id = self.id;
+        let z = |length: f32| px(length * zoom);
         let button = |label: &'static str, click: fn(&mut PaperView, u64, &mut Context<_>)| {
             let view = view.clone();
             div()
@@ -248,7 +265,7 @@ impl Card {
         } else {
             "Show answer"
         };
-        let title = div().flex().gap_2().child(
+        let title = div().flex().gap(z(8.)).child(
             div()
                 .flex_1()
                 .min_w_0()
@@ -273,26 +290,33 @@ impl Card {
                 (NOT_INSTALLED.into(), theme.error, vec![install, retry()])
             }
         };
-        let status = div().id(("reply", id as usize)).text_color(color);
+        let status = div().id(("reply", id as usize));
         let status = status.when(names, |status| {
             status.role(Role::Status).aria_label(text.clone())
         });
         div()
             .debug_selector(|| format!("card-{id}"))
             .block_mouse_except_scroll()
-            .p(px(8. * zoom))
+            .p(z(CARD_PADDING))
             .flex()
             .flex_col()
-            .gap_1()
-            .rounded_md()
-            .border_1()
+            .gap(z(4.))
+            .rounded(z(6.))
+            .border(z(CARD_BORDER))
             .border_color(theme.divider)
             .bg(theme.surface)
             .text_color(theme.muted)
             .child(title)
             .when(self.open, |card| {
-                let actions = div().flex().gap_3().children(actions);
-                card.child(status.child(text)).child(actions)
+                let style = TextStyle {
+                    font_size: px(CARD_TEXT).into(),
+                    color,
+                    ..window.text_style()
+                };
+                let width = COLUMN_WIDTH - 2. * (CARD_PADDING + CARD_BORDER);
+                let text = ScaledText::new(&text, &[], &style, Some(width), zoom, window);
+                let actions = div().flex().gap(z(12.)).children(actions);
+                card.child(status.child(text.draw())).child(actions)
             })
             .into_any_element()
     }
@@ -303,6 +327,7 @@ pub fn marker(
     id: u64,
     end: TextEnd,
     view: &Entity<PaperView>,
+    zoom: f32,
     names: bool,
     theme: Theme,
 ) -> impl IntoElement + use<> {
@@ -313,18 +338,18 @@ pub fn marker(
         .debug_selector(|| format!("marker-{id}"))
         .when(names, |marker| marker.role(Role::Button).aria_label(label))
         .block_mouse_except_scroll()
-        .px_1()
-        .rounded_sm()
+        .px(px(4. * zoom))
+        .rounded(px(4. * zoom))
         .bg(theme.accent)
         .text_color(theme.background)
-        .text_size(px(9.))
-        .line_height(px(12.))
+        .text_size(px(9. * zoom))
+        .line_height(px(12. * zoom))
         .cursor_pointer()
         .on_click(move |_, _, cx| view.update(cx, |_, cx| cx.emit(AskEvent::Terminal(None))))
         .child(">_");
     let place = move |_, window: &mut Window, cx: &mut App| {
         // The text, which comes first, has noted where it ends. The marker hangs below it.
-        let at = end.get()? - point(px(0.), px(4.));
+        let at = end.get()? - point(px(0.), px(4. * zoom));
         let mut marker = marker.into_any_element();
         marker.prepaint_as_root(at, AvailableSpace::min_size(), window, cx);
         Some(marker)

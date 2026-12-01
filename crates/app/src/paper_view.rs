@@ -27,7 +27,7 @@ use crate::{
     theme::Theme,
 };
 
-const COLUMN_WIDTH: f32 = 680.;
+pub const COLUMN_WIDTH: f32 = 680.;
 /// The space under each block.
 pub const ROW_GAP: f32 = 14.;
 #[cfg(not(target_family = "wasm"))]
@@ -1778,7 +1778,7 @@ impl Render for PaperView {
             for &(id, to) in here {
                 let end = TextEnd::default();
                 paint.ends.push((to, end.clone()));
-                markers.push(ask::marker(id, end, &view, paint.links, theme));
+                markers.push(ask::marker(id, end, &view, zoom, paint.links, theme));
             }
             div()
                 .w_full()
@@ -1812,14 +1812,10 @@ impl Render for PaperView {
                         .children(
                             flash
                                 .filter(|(item, _)| *item == ix)
-                                .map(|(_, opacity)| flash_overlay(opacity, theme)),
+                                .map(|(_, opacity)| flash_overlay(opacity, zoom, theme)),
                         ),
                 )
-                .children(
-                    cards
-                        .under(ix, &view, zoom, paint.links, theme)
-                        .map(|cards| div().flex_none().w(px(COLUMN_WIDTH * zoom)).child(cards)),
-                )
+                .children(cards.under(ix, &view, zoom, paint.links, theme, window))
                 .into_any_element()
         })
         .size_full();
