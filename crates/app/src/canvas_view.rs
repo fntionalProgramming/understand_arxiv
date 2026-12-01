@@ -3,6 +3,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
     time::Duration,
 };
@@ -12,10 +13,12 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Role, ScrollEvent, Task,
     Window, canvas, div, prelude::*, px, size,
 };
-use project::{Camera, Mode, Point, Rect, Rows, Size};
+use project::{Camera, Index, Mode, Object, Point, Rect, Rows, Size};
 use web_time::Instant;
 
 use crate::{
+    canvas_notes::Drawn,
+    composer::TextEnd,
     jump::{Above, Held, left},
     paper_view::{COLUMN_WIDTH, FitAll, FitSelection, PaperView},
     theme::Theme,
@@ -24,13 +27,13 @@ use crate::{
 /// How long the rows are measured in one frame. The last row can take longer than that.
 const SLICE: Duration = Duration::from_millis(4);
 /// How far the frame's edges are from the paper's text.
-const MARGIN: f32 = 32.;
+pub const MARGIN: f32 = 32.;
 const MARGIN_AROUND: Size = Size {
     width: MARGIN,
     height: MARGIN,
 };
 /// Below this scale, text is drawn as grey bars.
-const BARS_BELOW: f32 = 0.3;
+pub const BARS_BELOW: f32 = 0.3;
 
 /// How long the canvas has to rest past its edge before it goes back there, and how long that
 /// takes.
@@ -48,6 +51,11 @@ pub struct Board {
     heights: Rc<RefCell<Vec<f32>>>,
     /// Where the rows are. `None` until all of them are measured.
     rows: Option<Rows>,
+    /// Everything else on the canvas. It's made again, with the notes' places, after `moved`.
+    index: Option<Index>,
+    notes: HashMap<u64, Rect>,
+    pub moved: bool,
+    pub drawn: Drawn,
     camera: Camera,
     /// Where the camera has to go before anything is shown.
     start: Option<Start>,
@@ -91,6 +99,10 @@ impl Default for Board {
             settled: false,
             heights: Rc::default(),
             rows: None,
+            index: None,
+            notes: HashMap::new(),
+            moved: true,
+            drawn: Drawn::default(),
             camera: Camera {
                 offset: Point { x: 0., y: 0. },
                 scale: 1.,
@@ -186,7 +198,20 @@ impl Board {
 
     /// How far the camera can go.
     fn area(&self) -> Option<Rect> {
-        Some(project::area(self.paper()?, None, self.view_size()))
+        let others = self.index.as_ref().and_then(Index::bounds);
+        Some(project::area(self.paper()?, others, self.view_size()))
+    }
+
+    /// The same box, inside the canvas's limits.
+    pub fn kept(&self, rect: Rect) -> Rect {
+        match self.paper() {
+            Some(paper) => rect.kept_in(project::limits(paper)),
+            None => rect,
+        }
+    }
+
+    pub fn row_top(&self, row: usize) -> Option<f32> {
+        self.rows.as_ref()?.y(row, 0.)
     }
 
     /// Where a point in the window is in the view.
@@ -392,8 +417,7 @@ impl PaperView {
 
     /// Puts list item `item` a third of the way down the canvas's view.
     pub fn show_row(&mut self, item: usize, cx: &mut Context<Self>) {
-        let y = self.board.rows.as_ref().and_then(|rows| rows.y(item, 0.));
-        if let Some(y) = y {
+        if let Some(y) = self.board.row_top(item) {
             let (view, scale) = (self.board.view_size(), self.board.camera.scale);
             let at = Point {
                 x: COLUMN_WIDTH / 2.,
@@ -406,10 +430,12 @@ impl PaperView {
 
     /// ⇧1
     pub fn fit_all(&mut self, _: &FitAll, _: &mut Window, cx: &mut Context<Self>) {
-        self.fit(self.board.paper(), cx);
+        let others = self.board.index.as_ref().and_then(Index::bounds);
+        let all = (self.board.paper()).map(|paper| others.map_or(paper, |o| paper.union(o)));
+        self.fit(all, cx);
     }
 
-    /// ⇧2: the selected text or mark.
+    /// ⇧2: the selected text, or the selected mark with its note.
     pub fn fit_selection(&mut self, _: &FitSelection, _: &mut Window, cx: &mut Context<Self>) {
         let selected = self.selection_bounds(cx);
         self.fit(selected, cx);
@@ -436,11 +462,24 @@ impl PaperView {
         // The title is the first row, before the blocks.
         let top = rows.y(from.0.min(to.0) + 1, 0.)?;
         let bottom = rows.y(from.0.max(to.0) + 1, 1.)?;
-        Some(Rect {
+        let text = Rect {
             y: top,
             height: bottom - top,
             ..self.board.paper()?
-        })
+        };
+        let note = self.selected.filter(|_| self.selection.is_none());
+        let note = note.and_then(|id| self.board.notes.get(&id));
+        Some(note.map_or(text, |note| text.union(*note)))
+    }
+
+    /// Places everything again, if something moved.
+    fn place_objects(&mut self, cx: &App) {
+        if self.board.rows.is_some() && std::mem::take(&mut self.board.moved) {
+            self.board.notes = self.note_rects(cx);
+            let notes = self.board.notes.iter();
+            let notes = notes.map(|(id, rect)| (Object::Annotation(*id), *rect));
+            self.board.index = Some(Index::new(notes));
+        }
     }
 
     /// All formulas were rendered, or can't be, so the rows can be measured.
@@ -489,6 +528,7 @@ impl PaperView {
     /// The canvas, or its loading state.
     pub fn board(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::for_window(window);
+        self.place_objects(cx);
         self.board.place_camera();
         // The release isn't heard once the keyboard is somewhere else.
         let here = self.focus_handle(cx).is_focused(window) && window.is_window_active();
@@ -519,8 +559,12 @@ impl PaperView {
             .border_color(theme.divider)
             .bg(theme.background);
         let shown = camera.render_rect(view);
-        let painter = self.row_painter(window, cx);
-        let rows = rows.between(shown.y, shown.bottom()).map(|row| {
+        let between = rows.between(shown.y, shown.bottom());
+        let mut painter = self.row_painter(window, cx);
+        let spots = self.spots_to_note(&between, cx).into_iter();
+        let spots: Vec<_> = spots.map(|at| (at, TextEnd::default())).collect();
+        painter.ends.extend(spots.clone());
+        let rows = between.map(|row| {
             let y = rows.y(row, 0.).unwrap_or(0.);
             let place = place(Rect { y, ..paper });
             if camera.scale >= BARS_BELOW {
@@ -530,7 +574,24 @@ impl PaperView {
             place.child(painter.draw_bars(row, z(height), window, cx))
         });
         let rows: Vec<_> = rows.collect();
-        board.child(frame).children(rows).into_any_element()
+        let objects = self.board.index.as_ref().map(|index| index.query(shown));
+        let objects = objects
+            .into_iter()
+            .flatten()
+            .filter_map(|object| match object {
+                Object::Annotation(id) => {
+                    let rect = *self.board.notes.get(&id)?;
+                    self.draw_note(id, place(rect), rect.height, window, cx)
+                }
+                Object::Item(_) | Object::Arrow(_) => None,
+            });
+        let objects: Vec<_> = objects.collect();
+        board
+            .child(frame)
+            .children(rows)
+            .child(self.note_spots(spots, camera, cx))
+            .children(objects)
+            .into_any_element()
     }
 }
 
@@ -703,7 +764,7 @@ pub(crate) mod tests {
     }
 
     /// DDPM's canvas.
-    fn open_canvas(cx: &mut TestAppContext) -> (Entity<PaperView>, &mut VisualTestContext) {
+    pub fn open_canvas(cx: &mut TestAppContext) -> (Entity<PaperView>, &mut VisualTestContext) {
         let (view, cx) = open(None, cx);
         measure(&view, cx);
         cx.simulate_keystrokes("tab");

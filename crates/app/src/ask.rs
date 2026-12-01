@@ -66,7 +66,7 @@ enum Reply {
 }
 
 #[derive(Clone, PartialEq)]
-struct Card {
+pub struct Card {
     id: u64,
     question: SharedString,
     reply: Reply,
@@ -206,6 +206,7 @@ impl PaperView {
             // The title is the first item, before the blocks.
             cards.entry(block + 1).or_default().push(card);
         }
+        self.board.moved = true;
         let old = std::mem::replace(&mut self.asks.cards.0, Rc::new(cards));
         let new = &self.asks.cards.0;
         for &row in old.keys().chain(new.keys()) {
@@ -218,6 +219,10 @@ impl PaperView {
 }
 
 impl Cards {
+    pub fn card(&self, id: u64) -> Option<&Card> {
+        self.0.values().flatten().find(|card| card.id == id)
+    }
+
     /// Whether list item `item` has any.
     pub fn has(&self, item: usize) -> bool {
         self.0.contains_key(&item)
@@ -235,7 +240,7 @@ impl Cards {
         window: &Window,
     ) -> Option<impl IntoElement + use<>> {
         let cards = self.0.get(&item)?.iter();
-        let cards = cards.map(|card| card.draw(view, zoom, names, theme, window));
+        let cards = cards.map(|card| card.draw(COLUMN_WIDTH, view, zoom, names, theme, window));
         let column = div().flex().flex_col().gap(px(8. * zoom));
         let column = column.pb(px(ROW_GAP * zoom));
         Some(column.text_size(px(CARD_TEXT * zoom)).children(cards))
@@ -243,8 +248,10 @@ impl Cards {
 }
 
 impl Card {
-    fn draw(
+    /// Draws it. `width` is at 100 %.
+    pub fn draw(
         &self,
+        width: f32,
         view: &Entity<PaperView>,
         zoom: f32,
         names: bool,
@@ -317,7 +324,7 @@ impl Card {
                     color,
                     ..window.text_style()
                 };
-                let width = COLUMN_WIDTH - 2. * (CARD_PADDING + CARD_BORDER);
+                let width = width - 2. * (CARD_PADDING + CARD_BORDER);
                 let text = ScaledText::new(&text, &[], &style, Some(width), zoom, window);
                 let actions = div().flex().gap(z(12.)).children(actions);
                 card.child(status.child(text.draw())).child(actions)

@@ -1069,7 +1069,7 @@ impl PaperView {
         }
     }
 
-    fn edit_note(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn edit_note(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let note = self.doc.read(cx).annotation(id).map(|a| a.note.clone());
         let existing = note.flatten();
         self.note_before = existing.clone();
