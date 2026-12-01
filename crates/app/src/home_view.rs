@@ -149,18 +149,19 @@ impl Home {
         let current = self.current() == card.id;
         let id = card.id.clone();
         let menu = self.menu().filter(|menu| menu.id == id);
-        let name = match self.form() {
-            Some(Form {
-                kind: Kind::Rename(renaming),
-                name,
-                ..
-            }) if *renaming == id => div()
+        let renamed = self.form().filter(|form| match &form.kind {
+            Kind::Rename(renaming) => *renaming == id,
+            _ => false,
+        });
+        let renaming = renamed.is_some();
+        let name = match renamed {
+            Some(Form { name, .. }) => div()
                 .debug_selector(|| "rename".into())
                 // A click in the name isn't a click on the card.
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(text_field::boxed(name, false, window, cx))
                 .into_any_element(),
-            _ => div()
+            None => div()
                 .truncate()
                 .font_weight(FontWeight::MEDIUM)
                 .child(card.name.clone())
@@ -191,11 +192,15 @@ impl Home {
             .when(card.broken, |cell| cell.text_color(theme.error))
             .when(!card.broken, |cell| cell.cursor_pointer())
             .on_mouse_down(MouseButton::Right, on_menu(id.clone()))
-            .on_click({
+            // While it's renamed, a click next to the name leaves the keyboard there.
+            .when(renaming, |cell| {
+                cell.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            })
+            .when(!renaming, |cell| {
                 let id = id.clone();
-                cx.listener(move |this, _, window, cx| {
+                cell.on_click(cx.listener(move |this, _, window, cx| {
                     this.run(Command::Open(id.clone()), window, cx);
-                })
+                }))
             })
             .child(div().pr(px(24.)).child(name))
             .children(lines)

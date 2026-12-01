@@ -1541,6 +1541,17 @@ mod tests {
             let form = r.home.read(cx).form().expect("the name is still edited");
             assert_eq!(form.name.read(cx).text(), "Saved again");
         });
+        // Nor does a click next to it.
+        let card = cx.debug_bounds("card-2402.99999v1-1").unwrap();
+        let next_to_it = gpui::point(card.center().x, card.bottom() - px(4.));
+        assert!(!cx.debug_bounds("rename").unwrap().contains(&next_to_it));
+        cx.simulate_click(next_to_it, gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_input(" and again");
+        reader.read_with(cx, |r, cx| {
+            let form = r.home.read(cx).form().expect("the name is still edited");
+            assert!(form.name.read(cx).text().contains(" and again"));
+        });
         std::fs::remove_dir_all(store.cache().root()).unwrap();
     }
 
