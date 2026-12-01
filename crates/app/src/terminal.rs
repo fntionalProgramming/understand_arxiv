@@ -58,6 +58,8 @@ pub struct Terminal {
     /// Whether the next start goes on with the last conversation.
     resume: bool,
     status: Status,
+    /// Questions to paste once Claude Code is ready for a paste.
+    questions: Vec<String>,
     /// The one that is running, or the one that ended last.
     session: Option<Session>,
     /// Starts the session, and then follows it until it ends.
@@ -94,6 +96,7 @@ impl Terminal {
             folders: claude::search_path(),
             resume,
             status: Status::Idle,
+            questions: Vec::new(),
             session: None,
             running: None,
             bounds: Bounds::default(),
@@ -108,11 +111,27 @@ impl Terminal {
         self
     }
 
-    /// Starts Claude Code, unless it has been started before. `prompt` is what it's asked first.
-    pub fn open(&mut self, prompt: Option<String>, window: &Window, cx: &mut Context<Self>) {
-        // It may have been installed since.
-        if matches!(self.status, Status::Idle | Status::NotInstalled) {
-            self.start(prompt, window, cx);
+    /// Starts Claude Code, unless it has been started before. A question is what it's asked
+    /// first. If it's running, the question is pasted, and the user sends it: Return could also
+    /// answer one of Claude Code's own questions. If it has ended, a question starts it again.
+    pub fn open(&mut self, question: Option<String>, window: &Window, cx: &mut Context<Self>) {
+        match self.status {
+            // It may have been installed since.
+            Status::Idle | Status::NotInstalled => self.start(question, window, cx),
+            Status::Exited(_) if question.is_some() => self.start(question, window, cx),
+            Status::Exited(_) => {}
+            Status::Starting | Status::Ready => {
+                self.questions.extend(question);
+                self.paste_questions(cx);
+            }
+        }
+    }
+
+    fn paste_questions(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session {
+            self.questions
+                .retain(|question| !session.paste_whole(question));
+            cx.notify();
         }
     }
 
@@ -176,7 +195,7 @@ impl Terminal {
             while events.changed.recv().await.is_ok() {
                 let shown = this.update(cx, |this, cx| {
                     this.status = Status::Ready;
-                    cx.notify();
+                    this.paste_questions(cx);
                 });
                 if shown.is_err() {
                     return; // The project is closed.
@@ -576,6 +595,45 @@ pub mod tests {
         click("Restart", cx);
         wait_until(&terminal, cx, |terminal| {
             ended(terminal) && shown(terminal).contains("[]")
+        });
+        let cache = terminal.read_with(cx, |terminal, _| terminal.store.cache().root().to_owned());
+        std::fs::remove_dir_all(cache).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_question_waits_until_it_can_be_pasted_and_isnt_sent(cx: &mut TestAppContext) {
+        // It shows its first prompt, and after an "x", it.s ready for a paste and shows every
+        // byte it gets.
+        let script = "stty raw -echo; printf \"[$5] starting\"
+            [ \"$(head -c 1)\" = x ]; printf ' \\033[?2004hready:'; exec cat -vtu";
+        let (terminal, folder, cx) = running(script, "terminal-question", cx);
+        let ask = |text: &str, cx: &mut VisualTestContext| {
+            let question = Some(text.to_string());
+            terminal.update_in(cx, |terminal, window, cx| {
+                terminal.open(question, window, cx)
+            });
+        };
+        ask("a\x1b[201~\rb", cx);
+        wait_until(&terminal, cx, |terminal| {
+            shown(terminal).contains("starting")
+        });
+        ask("second", cx);
+        terminal.read_with(cx, |terminal, _| assert_eq!(terminal.questions.len(), 2));
+        terminal.update(cx, |terminal, cx| terminal.type_text("x", cx));
+        let pasted = "ready:^[[200~a[201~b^[[201~^[[200~second^[[201~";
+        wait_until(&terminal, cx, |terminal| {
+            shown(terminal).trim_end().ends_with(pasted)
+        });
+        terminal.read_with(cx, |terminal, _| assert!(terminal.questions.is_empty()));
+
+        // Once it has ended, the next question starts it.
+        terminal.update(cx, |terminal, _| {
+            terminal.status = Status::Exited("".into())
+        });
+        ask("third", cx);
+        wait_until(&terminal, cx, |terminal| {
+            shown(terminal).starts_with("[third]")
         });
         let cache = terminal.read_with(cx, |terminal, _| terminal.store.cache().root().to_owned());
         std::fs::remove_dir_all(cache).unwrap();

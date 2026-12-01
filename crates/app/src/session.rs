@@ -226,6 +226,15 @@ impl Session {
         self.write(paste(text, bracketed));
     }
 
+    /// Pastes text only if the program has asked to get it as one paste; false if it hasn't.
+    pub fn paste_whole(&self, text: &str) -> bool {
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        if bracketed {
+            self.write(paste(text, true));
+        }
+        bracketed
+    }
+
     pub fn resize(&mut self, size: Size) {
         if size != self.size {
             self.size = size;
