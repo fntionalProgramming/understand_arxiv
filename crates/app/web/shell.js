@@ -254,6 +254,8 @@ unsaved.addEventListener("cancel", (event) => event.preventDefault());
 window.addEventListener(
     "keydown",
     (event) => {
+        // A second Esc could otherwise close it, even though its `cancel` is prevented.
+        if (unsaved.open && event.key === "Escape") event.preventDefault();
         if (!event.metaKey || event.shiftKey || event.altKey) return;
         const home = parts.bar[0] === "home";
         if (event.key === "s") {
