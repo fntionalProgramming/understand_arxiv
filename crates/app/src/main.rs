@@ -76,6 +76,32 @@ fn load_fonts(cx: &App) {
     }
 }
 
+fn bind_keys(cx: &mut App) {
+    text_field::bind_keys(cx);
+    home_view::bind_keys(cx);
+    paper_view::bind_keys(cx);
+    cx.bind_keys([
+        KeyBinding::new("cmd-[", Back, None),
+        KeyBinding::new("cmd-n", NewProject, None),
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-s", Save, None),
+        KeyBinding::new("cmd-j", TogglePanel, None),
+        KeyBinding::new("cmd-\\", ToggleContents, None),
+        KeyBinding::new("cmd-=", ZoomIn, None),
+        KeyBinding::new("cmd-+", ZoomIn, None),
+        KeyBinding::new("cmd--", ZoomOut, None),
+        KeyBinding::new("cmd-0", ZoomReset, None),
+        KeyBinding::new("down", LineDown, None),
+        KeyBinding::new("up", LineUp, None),
+        KeyBinding::new("pagedown", PageDown, None),
+        KeyBinding::new("pageup", PageUp, None),
+        KeyBinding::new("cmd-down", Bottom, None),
+        KeyBinding::new("cmd-up", Top, None),
+        KeyBinding::new("end", Bottom, None),
+        KeyBinding::new("home", Top, None),
+    ]);
+}
+
 fn run() {
     let client = match arxiv::Client::new() {
         Ok(client) => Arc::new(client),
@@ -92,29 +118,7 @@ fn run() {
         #[cfg(target_family = "wasm")]
         load_fonts(cx);
         cx.set_reduce_motion(system::reduce_motion());
-        text_field::bind_keys(cx);
-        home_view::bind_keys(cx);
-        paper_view::bind_keys(cx);
-        cx.bind_keys([
-            KeyBinding::new("cmd-[", Back, None),
-            KeyBinding::new("cmd-n", NewProject, None),
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-s", Save, None),
-            KeyBinding::new("cmd-j", TogglePanel, None),
-            KeyBinding::new("cmd-\\", ToggleContents, None),
-            KeyBinding::new("cmd-=", ZoomIn, None),
-            KeyBinding::new("cmd-+", ZoomIn, None),
-            KeyBinding::new("cmd--", ZoomOut, None),
-            KeyBinding::new("cmd-0", ZoomReset, None),
-            KeyBinding::new("down", LineDown, None),
-            KeyBinding::new("up", LineUp, None),
-            KeyBinding::new("pagedown", PageDown, None),
-            KeyBinding::new("pageup", PageUp, None),
-            KeyBinding::new("cmd-down", Bottom, None),
-            KeyBinding::new("cmd-up", Top, None),
-            KeyBinding::new("end", Bottom, None),
-            KeyBinding::new("home", Top, None),
-        ]);
+        bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(980.), px(760.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
