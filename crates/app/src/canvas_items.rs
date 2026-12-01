@@ -1,12 +1,12 @@
 //! The text blocks and sticky notes on the canvas: placing, selecting, moving, resizing, editing
-//! and deleting them.
+//! and deleting them. Selecting, editing and deleting are the same for arrows.
 
 use document::Color;
 use gpui::{
     AnyElement, App, Context, Div, Entity, Focusable, MouseButton, MouseDownEvent, Role,
     SharedString, Subscription, TextStyle, Window, div, prelude::*, px, relative,
 };
-use project::{Content, Item, Point, ProjectDoc, Rect};
+use project::{Content, Item, Object, Point, ProjectDoc, Rect, Shape};
 
 use crate::{
     canvas_view::{BARS_BELOW, Gesture},
@@ -30,9 +30,10 @@ pub enum Tool {
     Sticky,
 }
 
-/// The text being written in an item. Every key changes the item, so autosave keeps it.
+/// The text being written in an item or an arrow's label. Every key changes it, so autosave
+/// keeps it.
 pub struct Editor {
-    id: u64,
+    object: Object,
     field: Entity<TextField>,
     _events: Subscription,
 }
@@ -98,7 +99,7 @@ impl PaperView {
             },
             cx,
         );
-        self.edit_item(id, window, cx);
+        self.edit_text(Object::Item(id), window, cx);
     }
 
     /// Adds an item and selects it. It's moved inside the canvas's limits.
@@ -110,14 +111,14 @@ impl PaperView {
             content,
         };
         let id = self.edit(cx, |doc| doc.add_item(item));
-        self.select_item(id, cx);
+        self.select_object(Object::Item(id), cx);
         id
     }
 
-    fn select_item(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub fn select_object(&mut self, object: Object, cx: &mut Context<Self>) {
         self.selection = None;
         self.selected = None;
-        self.board.item = Some(id);
+        self.board.selected = Some(object);
         cx.notify();
     }
 
@@ -133,9 +134,9 @@ impl PaperView {
     ) {
         cx.stop_propagation();
         window.focus(&self.focus_handle(cx), cx);
-        self.select_item(id, cx);
+        self.select_object(Object::Item(id), cx);
         if event.click_count == 2 && !resize {
-            return self.edit_item(id, window, cx);
+            return self.edit_text(Object::Item(id), window, cx);
         }
         let Some(bounds) = self.doc.read(cx).item(id).map(|item| item.bounds) else {
             return;
@@ -189,23 +190,32 @@ impl PaperView {
         self.edit(cx, |doc| doc.edit_item(id, |item| item.bounds = bounds));
     }
 
-    /// ⌫: deletes the selected item, if there is one.
-    pub fn delete_selected_item(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(id) = self.board.item.take() else {
+    /// ⌫: deletes the selected item or arrow, if there is one.
+    pub fn delete_object(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(object) = self.board.selected.take() else {
             return false;
         };
-        self.edit(cx, |doc| doc.delete_item(id));
+        self.edit(cx, |doc| match object {
+            Object::Item(id) => doc.delete_item(id),
+            Object::Arrow(id) => doc.delete_arrow(id),
+            Object::Annotation(id) => doc.delete(id),
+        });
         cx.notify();
         true
     }
 
-    /// Starts writing in an item, unless it's an image. Esc, ⌘↩ or a click somewhere else ends
-    /// it, and the text is kept.
-    fn edit_item(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let item = self.doc.read(cx).item(id);
-        let Some(text) = item.and_then(|item| text_of(&item.content)).cloned() else {
-            return;
+    /// Starts writing in an item, unless it's an image, or in an arrow's label. Esc, ⌘↩ or a
+    /// click somewhere else ends it, and the text is kept.
+    pub fn edit_text(&mut self, object: Object, window: &mut Window, cx: &mut Context<Self>) {
+        let doc = self.doc.read(cx);
+        let text = match object {
+            Object::Item(id) => doc
+                .item(id)
+                .and_then(|item| text_of(&item.content).cloned()),
+            Object::Arrow(id) => doc.arrow(id).map(|a| a.label.clone().unwrap_or_default()),
+            Object::Annotation(_) => None,
         };
+        let Some(text) = text else { return };
         self.edit(cx, ProjectDoc::note_done);
         let field = cx.new(|cx| TextField::new("Write something", cx).named("Text"));
         field.update(cx, |field, cx| field.set_text(text, cx));
@@ -216,13 +226,25 @@ impl PaperView {
                 move |this, field, event, window, cx| match event {
                     FieldEvent::Changed => {
                         let text = field.read(cx).text().to_string();
-                        this.type_in_item(id, text, window, cx);
+                        match object {
+                            Object::Arrow(id) => {
+                                let label = (!text.trim().is_empty()).then_some(text);
+                                this.edit(cx, |doc| doc.type_arrow(id, |a| a.label = label));
+                            }
+                            Object::Item(id) | Object::Annotation(id) => {
+                                this.type_in_item(id, text, window, cx);
+                            }
+                        }
                     }
                     FieldEvent::Submitted | FieldEvent::Cancelled => this.stop_editing(window, cx),
                 },
             );
         window.focus(&field.focus_handle(cx), cx);
-        self.board.editor = Some(Editor { id, field, _events });
+        self.board.editor = Some(Editor {
+            object,
+            field,
+            _events,
+        });
         cx.notify();
     }
 
@@ -249,8 +271,8 @@ impl PaperView {
         }
     }
 
-    /// Whether an item's text has the keyboard.
-    pub fn is_editing_item(&self, window: &Window, cx: &App) -> bool {
+    /// Whether a text on the canvas has the keyboard.
+    pub fn is_editing_text(&self, window: &Window, cx: &App) -> bool {
         let editor = self.board.editor.as_ref();
         editor.is_some_and(|editor| editor.field.focus_handle(cx).is_focused(window))
     }
@@ -265,13 +287,15 @@ impl PaperView {
         let item = self.doc.read(cx).item(id)?;
         let (theme, zoom) = (Theme::for_window(window), self.board.scale());
         let z = |length: f32| px(length * zoom);
-        let (bounds, selected) = (self.board.bounds(item), self.board.item == Some(id));
+        let bounds = self.board.bounds(item);
+        let selected = self.board.selected == Some(Object::Item(id));
         let (name, role) = match text_of(&item.content) {
             Some(text) if text.is_empty() => ("Empty text".into(), Role::Note),
             Some(text) => (SharedString::from(text), Role::Note),
             None => ("Image".into(), Role::Image),
         };
-        let editing = self.board.editor.as_ref().is_some_and(|e| e.id == id);
+        let editor = self.board.editor.as_ref();
+        let editing = editor.is_some_and(|editor| editor.object == Object::Item(id));
         let text = text_of(&item.content).filter(|_| !editing);
         let text = text.map(|text| match zoom < BARS_BELOW {
             true => div().size_full().bg(theme.divider).into_any_element(),
@@ -366,15 +390,40 @@ impl PaperView {
                 .text_color(theme.error)
                 .child(error)
         });
-        let delete = self.board.item.map(|_| {
-            button("Delete item", false).on_click(cx.listener(|this, _, window, cx| {
-                this.delete_selected_item(cx);
+        let selected = self.board.selected;
+        let arrow = match selected {
+            Some(Object::Arrow(id)) => self.doc.read(cx).arrow(id),
+            _ => None,
+        };
+        let arrow = arrow.map(|arrow| {
+            let (id, shape) = (arrow.id, arrow.shape);
+            let shapes = [("Straight", Shape::Straight), ("Elbow", Shape::Elbow)];
+            let shapes = shapes.map(|(label, new)| {
+                button(label, shape == new).on_click(cx.listener(move |this, _, window, cx| {
+                    this.edit(cx, |doc| doc.edit_arrow(id, |arrow| arrow.shape = new));
+                    window.focus(&this.focus_handle(cx), cx);
+                }))
+            });
+            let label = button("Edit label", false);
+            let label = label.on_click(cx.listener(move |this, _, window, cx| {
+                this.edit_text(Object::Arrow(id), window, cx);
+            }));
+            shapes.into_iter().chain([label])
+        });
+        let delete = selected.map(|object| {
+            let label = match object {
+                Object::Arrow(_) => "Delete arrow",
+                _ => "Delete item",
+            };
+            button(label, false).on_click(cx.listener(|this, _, window, cx| {
+                this.delete_object(cx);
                 window.focus(&this.focus_handle(cx), cx);
             }))
         });
         let tools = div()
             .occlude()
             .flex()
+            .flex_wrap()
             .gap_1()
             .p_1()
             .rounded_md()
@@ -387,34 +436,42 @@ impl PaperView {
             .items_center()
             .children(tools)
             .child(image)
+            .children(arrow.into_iter().flatten())
             .children(delete)
             .children(error);
         let row = div().absolute().top_2().left_0().right_0();
         row.flex().justify_center().child(tools)
     }
 
-    /// The text being written, over its item. It must not be in the paper's key context, or the
-    /// paper would get its keys.
-    pub fn item_editor(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+    /// The text being written, over its item or in the middle of its arrow. It must not be in the
+    /// paper's key context, or the paper would get its keys.
+    pub fn text_editor(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let editor = self.board.editor.as_ref()?;
-        let item = self.doc.read(cx).item(editor.id).cloned();
-        let Some(item) = item.filter(|_| self.board.is_open()) else {
+        let (theme, zoom) = (Theme::for_window(window), self.board.scale());
+        let place = match editor.object {
+            Object::Item(id) => self.doc.read(cx).item(id).map(|item| {
+                let (bounds, style) = (item.bounds, style(theme, window));
+                let place = framed(&item.content, self.board.place(bounds), true, zoom, theme);
+                (place, bounds, PADDING, style)
+            }),
+            Object::Arrow(id) => self.label_editor(id, theme, window, cx),
+            Object::Annotation(_) => None,
+        };
+        let Some((place, bounds, padding, style)) = place.filter(|_| self.board.is_open()) else {
             cx.defer_in(window, Self::stop_editing);
             return None;
         };
-        let (theme, zoom) = (Theme::for_window(window), self.board.scale());
-        let bounds = item.bounds;
         let lines = Lines {
-            style: style(theme, window),
-            width: bounds.width - 2. * PADDING,
+            style,
+            width: bounds.width - 2. * padding,
             zoom,
         };
         editor.field.update(cx, |field, _| field.set_lines(lines));
-        let text = framed(&item.content, self.board.place(bounds), true, zoom, theme)
+        let text = place
             .debug_selector(|| "item-editor".into())
             .key_context("CanvasText")
             .min_h(px(bounds.height * zoom))
-            .p(px(PADDING * zoom))
+            .p(px(padding * zoom))
             .block_mouse_except_scroll()
             .on_mouse_down_out(cx.listener(|this, _, window, cx| this.stop_editing(window, cx)))
             .on_action(cx.listener(|this, _: &Undo, window, cx| {

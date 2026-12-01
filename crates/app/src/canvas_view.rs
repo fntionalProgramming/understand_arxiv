@@ -17,6 +17,7 @@ use project::{Camera, Index, Item, Mode, Object, Point, Rect, Rows, Size};
 use web_time::Instant;
 
 use crate::{
+    canvas_arrows::arrow_presses,
     canvas_images::Gallery,
     canvas_items::{Editor, Tool},
     canvas_notes::Drawn,
@@ -58,7 +59,7 @@ pub struct Board {
     index: Option<Index>,
     notes: HashMap<u64, Rect>,
     /// Where the arrows go, except those with an end that's nowhere.
-    paths: HashMap<u64, Vec<Point>>,
+    pub paths: HashMap<u64, Vec<Point>>,
     pub moved: bool,
     pub drawn: Drawn,
     camera: Camera,
@@ -73,8 +74,8 @@ pub struct Board {
     pub gesture: Option<Gesture>,
     /// What the next click places.
     pub tool: Option<Tool>,
-    /// The selected item.
-    pub item: Option<u64>,
+    /// The selected item or arrow.
+    pub selected: Option<Object>,
     pub editor: Option<Editor>,
     pub gallery: Gallery,
     /// Where each jump to a reference started, the latest one last.
@@ -136,7 +137,7 @@ impl Default for Board {
             space: false,
             gesture: None,
             tool: None,
-            item: None,
+            selected: None,
             editor: None,
             gallery: Gallery::default(),
             places: Vec::new(),
@@ -479,7 +480,7 @@ impl PaperView {
         self.fit(all, cx);
     }
 
-    /// ⇧2: the selected item or text, or the selected mark with its note.
+    /// ⇧2: the selected item, arrow or text, or the selected mark with its note.
     pub fn fit_selection(&mut self, _: &FitSelection, _: &mut Window, cx: &mut Context<Self>) {
         let selected = self.selection_bounds(cx);
         self.fit(selected, cx);
@@ -497,9 +498,19 @@ impl PaperView {
 
     /// Where what's selected is. For text, that's its blocks.
     fn selection_bounds(&self, cx: &App) -> Option<Rect> {
-        let item = self.board.item.and_then(|id| self.doc.read(cx).item(id));
-        if let Some(item) = item {
-            return Some(item.bounds);
+        let doc = self.doc.read(cx);
+        let object = match self.board.selected {
+            Some(Object::Item(id)) => doc.item(id).map(|item| item.bounds),
+            Some(Object::Arrow(id)) => {
+                let path = self.board.paths.get(&id);
+                doc.arrow(id)
+                    .zip(path)
+                    .and_then(|(a, p)| self.arrow_rect(a, p))
+            }
+            _ => None,
+        };
+        if object.is_some() {
+            return object;
         }
         let mark = self
             .selected
@@ -645,6 +656,7 @@ impl PaperView {
             .children(rows)
             .child(self.note_spots(spots, camera, cx))
             .children(objects)
+            .child(arrow_presses(cx.entity()))
             .into_any_element()
     }
 }

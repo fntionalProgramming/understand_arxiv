@@ -21,7 +21,7 @@ use gpui::{
     UnderlineStyle, Window, actions, canvas, div, img, list, prelude::*, px, relative,
 };
 use project::{
-    Mode, ProjectDoc, ViewState, Work,
+    Mode, Object, ProjectDoc, ViewState, Work,
     viewport::{self, Axis, Zoom, clamp_scale},
 };
 use store::Paper;
@@ -1127,7 +1127,7 @@ impl PaperView {
         let field = self.note_field.as_ref();
         field.is_some_and(|(field, _)| field.focus_handle(cx).is_focused(window))
             || self.is_composing(window, cx)
-            || self.is_editing_item(window, cx)
+            || self.is_editing_text(window, cx)
     }
 
     /// Selects a mark and scrolls its text into view.
@@ -1324,7 +1324,7 @@ impl PaperView {
     /// The text position under a mouse press, if the press is on selectable text.
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        self.board.item = None;
+        self.board.selected = None;
         let jump = self
             .cites
             .pressed(event.button, event.click_count, event.position, cx);
@@ -1438,7 +1438,7 @@ impl PaperView {
         {
             self.selection = None;
             self.selected = None;
-            self.board.item = None;
+            self.board.selected = None;
         }
         cx.notify();
     }
@@ -1458,7 +1458,7 @@ impl PaperView {
     }
 
     fn delete_annotation(&mut self, _: &DeleteAnnotation, _: &mut Window, cx: &mut Context<Self>) {
-        if self.board.is_open() && self.delete_selected_item(cx) {
+        if self.board.is_open() && self.delete_object(cx) {
             return;
         }
         // Deleting a mark is routine and can be undone, so no confirmation.
@@ -1484,8 +1484,11 @@ impl PaperView {
     fn hint(&self) -> &'static str {
         if self.board.is_open() && self.board.tool.is_some() {
             return "Click where it goes · Esc to stop";
-        } else if self.board.is_open() && self.board.item.is_some() {
-            return "Drag to move · Double-click text to edit it";
+        }
+        match self.board.selected.filter(|_| self.board.is_open()) {
+            Some(Object::Arrow(_)) => return "Drag an end to move it · Double-click for a label",
+            Some(_) => return "Drag to move · Double-click text to edit it",
+            None => {}
         }
         match (self.tool, self.selection.is_some(), self.selected.is_some()) {
             (Some(Mark::Highlight), ..) => "Highlighter on · Esc to stop",
@@ -2050,7 +2053,7 @@ impl Render for PaperView {
             .min_h_0()
             .w_full()
             .child(area)
-            .children(self.item_editor(window, cx))
+            .children(self.text_editor(window, cx))
             .children(ready.then(|| Self::drop_area(cx)))
             .children(ready.then(|| self.canvas_tools(theme, cx)));
         let column = div().flex_1().min_w_0().h_full().flex().flex_col();

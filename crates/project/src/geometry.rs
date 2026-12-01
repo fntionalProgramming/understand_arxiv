@@ -113,6 +113,10 @@ impl Rect {
         self.y + self.height
     }
 
+    pub fn contains(self, point: Point) -> bool {
+        (self.x..=self.right()).contains(&point.x) && (self.y..=self.bottom()).contains(&point.y)
+    }
+
     pub fn center(self) -> Point {
         Point {
             x: self.x + self.width / 2.,
