@@ -1715,7 +1715,7 @@ impl PaperView {
         cx.notify();
     }
 
-    /// Keeps the view on the column. Returns how wide the view was when it was last drawn.
+    /// Keeps the column in the view. Returns how wide the view was when it was last drawn.
     fn clamp_across(&mut self) -> Pixels {
         let width = self.list.viewport_bounds().size.width;
         self.across = self.across.clamped(COLUMN_WIDTH, width.into());
@@ -1729,9 +1729,11 @@ impl PaperView {
         self.text_moved(cx);
         self.jumps.held = held;
         let old = self.across;
-        let distance = event.delta.pixel_delta(px(20.)).x;
-        self.across.offset = old.to_doc(-f32::from(distance));
-        self.clamp_across();
+        if px(COLUMN_WIDTH * old.scale) > self.clamp_across() {
+            let distance = event.delta.pixel_delta(px(20.)).x;
+            self.across.offset = old.to_doc(-f32::from(distance));
+            self.clamp_across();
+        }
         if self.across != old {
             cx.notify();
         }
@@ -3363,8 +3365,7 @@ mod tests {
     #[gpui::test]
     fn the_word_under_the_pointer_stays_put(cx: &mut gpui::TestAppContext) {
         let (view, cx) = long_paper(cx);
-        // Where it can stay put sideways, because the column is wider than the view.
-        view.update(cx, |v, cx| v.zoom_to(2., None, cx));
+        cx.simulate_resize(gpui::size(px(1400.), px(700.)));
         cx.run_until_parked();
         let items = view.read_with(cx, |v, _| v.items.clone());
         let words = items.iter().enumerate().skip(1).flat_map(|(item, body)| {
@@ -3377,8 +3378,8 @@ mod tests {
                 Piece::Math { .. } => None,
             })
         });
-        // A word in the lower right of the view.
-        let at = gpui::point(px(500.), px(400.));
+        // A word near the right edge of the column, which goes from 360 to 1040 px.
+        let at = gpui::point(px(980.), px(400.));
         let found = words.filter_map(|word| {
             let word: &'static str = word.leak();
             Some((word, cx.debug_bounds(word)?.center()))
@@ -3387,9 +3388,10 @@ mod tests {
         let found: Vec<_> = found.collect();
         let nearest = found.iter().min_by(|a, b| far(a.1).total_cmp(&far(b.1)));
         let &(word, at) = nearest.expect("a word is in view");
+        assert!(at.x > px(900.), "{at:?}");
 
-        // The second one comes before the first one is drawn.
-        for scales in [&[2.5, 4.][..], &[3.], &[0.67], &[1.]] {
+        // The column fits up to 205 %. In the first one, 110 % isn't drawn before 150 % comes.
+        for scales in [&[1.1, 1.5][..], &[4.], &[3.], &[1.25], &[0.67], &[1.]] {
             for &scale in scales {
                 view.update(cx, |v, cx| v.zoom_to(scale, Some(at), cx));
             }
@@ -3397,14 +3399,15 @@ mod tests {
             let now = cx.debug_bounds(word).expect("still in view").center();
             let off = now - at;
             assert!(off.y.abs() < px(2.), "{off:?} at {scales:?}");
-            if scales.last() > Some(&2.) {
+            // Below 100 %, the column is centred.
+            if scales != [0.67] {
                 assert!(off.x.abs() < px(2.), "{off:?} at {scales:?}");
             }
         }
     }
 
     #[gpui::test]
-    fn scrolling_sideways_stops_at_the_columns_edges(cx: &mut gpui::TestAppContext) {
+    fn scrolling_sideways_reaches_the_columns_edges(cx: &mut gpui::TestAppContext) {
         let (view, cx) = long_paper(cx);
         let scroll = |distance: f32, cx: &mut gpui::VisualTestContext| {
             cx.simulate_event(ScrollEvent {
@@ -3416,13 +3419,24 @@ mod tests {
         };
         // The view is 800 px wide, so the whole column fits.
         assert_eq!(scroll(-90., cx), 0.);
-        // At 200 %, the column is 1360 px wide, so each side has 280 px more.
+        // At 110 %, it still fits. It stays where zooming put it, and doesn't scroll.
+        view.update(cx, |v, cx| {
+            v.zoom_to(1.1, Some(gpui::point(px(600.), px(400.))), cx)
+        });
+        cx.run_until_parked();
+        let zoomed = scroll(0., cx);
+        assert!((zoomed + 20.).abs() < 0.01, "{zoomed}");
+        assert_eq!(scroll(-90., cx), zoomed);
+        view.update(cx, |v, cx| v.zoom_to(1., None, cx));
+        cx.run_until_parked();
+        // At 200 %, the column is 1360 px wide, so each side has 280 px more, and then the same
+        // 60 px gap as at 100 %.
         view.update(cx, |v, cx| v.zoom_to(2., None, cx));
         cx.run_until_parked();
         assert_eq!(scroll(-90., cx), -90.);
-        assert_eq!(scroll(-900., cx), -280.);
-        assert_eq!(scroll(900., cx), 280.);
-        // The Notes panel makes the view 280 px narrower, so there's more to scroll.
+        assert_eq!(scroll(-900., cx), -340.);
+        assert_eq!(scroll(900., cx), 340.);
+        // The Notes panel makes the view 280 px narrower, so there's more to scroll, but no gap.
         view.update(cx, |v, cx| {
             v.notes_open = true;
             cx.notify();
@@ -3436,7 +3450,7 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.simulate_next_frame(cx));
         cx.run_until_parked();
-        assert_eq!(view.read_with(cx, |v, _| v.across.to_screen(0.)), 280.);
+        assert_eq!(view.read_with(cx, |v, _| v.across.to_screen(0.)), 340.);
     }
 
     #[gpui::test]

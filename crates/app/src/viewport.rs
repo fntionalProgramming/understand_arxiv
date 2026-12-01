@@ -50,10 +50,12 @@ impl Axis {
         Self { offset, scale }
     }
 
-    /// Doesn't let the view (in screen space) go past the edges of the content (in document
-    /// space). Content that fits is centred. Both spaces start in the middle.
+    /// Keeps the gap on each side of the content (in document space) at most as wide as at
+    /// 100 %, when it's centred in the view (in screen space). Zooming in from there only makes
+    /// the gaps smaller, so this never moves a point that has to stay put. Up to 100 %, content
+    /// that fits is centred. Both spaces start in the middle.
     pub fn clamped(self, content: f32, view: f32) -> Self {
-        let most = ((content - view / self.scale) / 2.).max(0.);
+        let most = ((content - view.min(content) / self.scale) / 2.).max(0.);
         let offset = self.offset.clamp(-most, most);
         Self { offset, ..self }
     }
@@ -88,12 +90,16 @@ mod tests {
         let zoomed = axis.zoomed(2.5, 120.);
         assert!((zoomed.to_screen(doc) - 120.).abs() < 0.01);
 
-        // At 250 %, 680 is 1700 wide, so an 800 wide view can be 450 from the middle.
+        // At 250 %, 680 is 1700 wide. In an 800 wide view, each gap can be 60, as at 100 %.
         let far = Axis {
             offset: 999.,
             ..zoomed
         };
-        assert_eq!(far.clamped(680., 800.).to_screen(0.), -450.);
-        assert_eq!(far.clamped(680., 1800.).offset, 0.);
+        assert_eq!(far.clamped(680., 800.).to_screen(0.), -510.);
+        // A narrower view has no gaps at 100 %.
+        assert_eq!(far.clamped(680., 500.).to_screen(0.), -600.);
+        for scale in [0.5, 1.] {
+            assert_eq!(Axis { scale, ..far }.clamped(680., 800.).offset, 0.);
+        }
     }
 }
