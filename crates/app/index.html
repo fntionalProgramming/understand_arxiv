@@ -98,6 +98,20 @@
             button:hover {
                 background: var(--divider);
             }
+            #modes {
+                flex: none;
+            }
+            #modes button:first-child {
+                border-radius: 6px 0 0 6px;
+            }
+            #modes button:last-child {
+                border-left: none;
+                border-radius: 0 6px 6px 0;
+            }
+            #modes button[aria-pressed="true"] {
+                background: var(--divider);
+                font-weight: 600;
+            }
             button:focus-visible {
                 outline: 2px solid var(--accent);
             }
@@ -283,7 +297,13 @@
     </head>
     <body data-view="home">
         <header class="bar">
-            <div class="row"><button id="home-button" type="button" hidden>Home</button></div>
+            <div class="row">
+                <button id="home-button" type="button" hidden>Home</button>
+                <div id="modes" role="group" aria-label="Mode" hidden>
+                    <button type="button" data-mode="Focus">Focus</button
+                    ><button type="button" data-mode="Canvas">Canvas</button>
+                </div>
+            </div>
             <div class="row">
                 <span id="title">aRxiv</span>
                 <span id="edited" hidden>Edited</span>

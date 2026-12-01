@@ -1,6 +1,7 @@
 #![cfg_attr(target_family = "wasm", no_main)]
 
 mod ask;
+mod canvas_view;
 mod card;
 mod citations;
 #[cfg(not(target_family = "wasm"))]

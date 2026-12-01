@@ -14,7 +14,7 @@ const inputs = { link: byId("link"), name: byId("name"), description: byId("desc
 
 // The last fields the app sent for each part.
 const parts = {
-    bar: ["home", "", "", "", "Idle"],
+    bar: ["home", "", "", "", "Idle", ""],
     cards: ["Loading", ""],
     current: [""],
     menu: [],
@@ -85,7 +85,7 @@ const showCards = () => {
 };
 
 const show = {
-    bar([view, message, title, zoom, save], [oldView, , , , oldSave]) {
+    bar([view, message, title, zoom, save, mode], [oldView, , , , oldSave]) {
         document.body.dataset.view = view;
         byId("status").textContent = message;
         byId("home-button").hidden = view === "home";
@@ -94,6 +94,10 @@ const show = {
         byId("zoom").textContent = zoom;
         byId("zoom").ariaLabel = `${zoom}, reset zoom`;
         byId("zoom").hidden = !zoom;
+        byId("modes").hidden = !mode;
+        for (const button of byId("modes").children) {
+            button.ariaPressed = button.dataset.mode === mode;
+        }
         byId("edited").hidden = save !== "Edited";
         if (save !== oldSave) {
             const [text, ...choices] = saveStates[save] ?? [""];
@@ -178,6 +182,11 @@ window.arxivShell = (part, fields) => {
 };
 
 byId("home-button").addEventListener("click", () => send("home"));
+byId("modes").addEventListener("click", ({ target }) => {
+    if (!target.dataset.mode) return;
+    send("mode", target.dataset.mode);
+    focusApp();
+});
 byId("panel-button").addEventListener("click", togglePanel);
 byId("zoom").addEventListener("click", () => {
     send("zoom", "Reset");

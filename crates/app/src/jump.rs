@@ -72,13 +72,21 @@ struct Glide {
     from: Pixels,
 }
 
-/// A point in the paper: a list item, how much of it is above the point (from 0 to 1), and how
-/// far the point is down the view.
+/// A point in the paper: a list item, how much of it is above the point, and how far the point
+/// is down the view.
 #[derive(Clone, Copy)]
 pub struct Held {
-    item: usize,
-    above: f32,
-    down: Pixels,
+    pub item: usize,
+    pub above: Above,
+    pub down: Pixels,
+}
+
+#[derive(Clone, Copy)]
+pub enum Above {
+    /// From 0 to 1.
+    Part(f32),
+    /// At 100 %.
+    Length(f32),
 }
 
 /// Where the view has to be in one frame.
@@ -102,7 +110,7 @@ impl Step {
     /// Goes over the item's row, which [`PaperView::jump_step`] has put at the top of the list
     /// (or lower, if the paper ends). The list then measures the rows above it and moves to the
     /// right place before anything is painted, so no frame shows a wrong one.
-    pub fn place_row(self) -> AnyElement {
+    pub fn place_row(self, zoom: f32) -> AnyElement {
         canvas(
             move |row, window, _| {
                 let height = self.view.size.height;
@@ -114,7 +122,10 @@ impl Step {
                         let start = from.min(rest + height / 2.);
                         rest + (start - rest) * left
                     }
-                    Place::Held(held) => held.down - row.size.height * held.above,
+                    Place::Held(held) => match held.above {
+                        Above::Part(part) => held.down - row.size.height * part,
+                        Above::Length(length) => held.down - px(length * zoom),
+                    },
                 };
                 let view_top = point(row.left(), row.top() - top);
                 window.request_autoscroll(Bounds::new(view_top, size(px(0.), height)));
@@ -206,7 +217,7 @@ impl PaperView {
         let row = rows.take_while(|(_, row)| row.top() <= y).last();
         let held = row.map(|(item, row)| Held {
             item,
-            above: ((y - row.top()) / row.size.height.max(px(1.))).min(1.),
+            above: Above::Part(((y - row.top()) / row.size.height.max(px(1.))).min(1.)),
             down: y - area.top(),
         });
         self.jumps.held.or(held)
@@ -244,7 +255,11 @@ impl PaperView {
             }
             (item, Place::Third { from, left })
         };
-        let view = self.list.viewport_bounds();
+        // The list doesn't know its place yet if the project was reopened on the canvas.
+        let view = match self.list.viewport_bounds() {
+            list if list.size.height > px(0.) => list,
+            _ => self.board.view.get(),
+        };
         let step = Step { item, view, to };
         self.list.scroll_to(ListOffset {
             item_ix: step.item,

@@ -218,6 +218,11 @@ impl PaperView {
 }
 
 impl Cards {
+    /// Whether list item `item` has any.
+    pub fn has(&self, item: usize) -> bool {
+        self.0.contains_key(&item)
+    }
+
     /// The cards under list item `item`. `names` is whether screen readers get them, because
     /// that must be only once per frame.
     pub fn under(

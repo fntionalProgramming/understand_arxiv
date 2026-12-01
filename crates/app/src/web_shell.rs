@@ -7,7 +7,7 @@
 use std::{cell::RefCell, collections::HashMap};
 
 use gpui::{App, Context, Pixels, Point, point, px};
-use project::viewport::Zoom;
+use project::{Mode, viewport::Zoom};
 use wasm_bindgen::prelude::*;
 
 use crate::{
@@ -26,6 +26,7 @@ pub enum Action {
     Answer(Choice),
     /// The zoom button or a zoom key.
     Zoom(Zoom),
+    Mode(Mode),
     /// Safari's pinch: where in the app, and the change, like a `PinchEvent`'s.
     Pinch(Point<Pixels>, f32),
     OnHome(Command),
@@ -70,6 +71,11 @@ fn parse(action: &str, values: Vec<String>) -> Option<Action> {
             let all = [Zoom::In, Zoom::Out, Zoom::Reset];
             let zoom = all.into_iter().find(|zoom| format!("{zoom:?}") == name);
             return zoom.map(Action::Zoom);
+        }
+        "mode" => {
+            let name = value()?;
+            let mut all = [Mode::Focus, Mode::Canvas].into_iter();
+            return all.find(|m| format!("{m:?}") == name).map(Action::Mode);
         }
         "pinch" => {
             let mut number = || value()?.parse().ok().filter(|n: &f32| n.is_finite());

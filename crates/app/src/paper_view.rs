@@ -21,17 +21,18 @@ use gpui::{
     Window, actions, canvas, div, img, list, prelude::*, px, relative,
 };
 use project::{
-    ProjectDoc, ViewState, Work,
+    Mode, ProjectDoc, ViewState, Work,
     viewport::{Axis, clamp_scale},
 };
 use store::Paper;
 
 use crate::{
     ask::{self, Asks},
+    canvas_view::Board,
     citations::{Citation, Citations, Cites, Hit, Marker, Seen, Spot, link_node},
     composer::{Composer, TextEnd, text_end},
     contents::{self, Section},
-    jump::{Jumps, Step, flash_overlay},
+    jump::{Jumps, flash_overlay},
     scaled_text::{ScaledText, Styles},
     text_field::{FieldEvent, TextField},
     theme::Theme,
@@ -678,7 +679,8 @@ actions!(
         AddNote,
         AskClaude,
         ToggleNotes,
-        ToggleShortcuts
+        ToggleShortcuts,
+        ToggleMode
     ]
 );
 
@@ -699,6 +701,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Return or ⌘↩ / Esc", "Finish the note / undo its changes"),
     ("⌫", "Unhighlight the selected text or mark"),
     ("⌘Z / ⇧⌘Z", "Undo / redo"),
+    ("Tab", "Switch between the paper and the canvas"),
     ("⇧⌘N", "Show or hide notes"),
     ("⌃⇧H", "Show or hide all marks"),
     ("⌘\\", "Show or hide contents"),
@@ -737,6 +740,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("c", AskClaude, paper),
         KeyBinding::new("shift-cmd-n", ToggleNotes, paper),
         KeyBinding::new("cmd-/", ToggleShortcuts, paper),
+        // Text fields and the terminal aren't in the paper's context, so there it's just Tab.
+        KeyBinding::new("tab", ToggleMode, paper),
     ]);
 }
 
@@ -843,14 +848,15 @@ pub struct PaperView {
     pub(crate) formulas: Arc<Formulas>,
     pictures: Pictures,
     pub(crate) list: ListState,
-    /// The item that a reopened project was left at, and how much of it was above the view, until
-    /// that item has been measured.
-    restore: Option<(usize, f32)>,
+    /// The item that the reading view was left at, and how much of it was above the view: while
+    /// the canvas is open, and until the list has measured that item.
+    pub(crate) restore: Option<(usize, f32)>,
     contents: Vec<Section>,
     contents_open: bool,
     pub(crate) cites: Cites,
     pub(crate) jumps: Jumps,
     pub(crate) asks: Asks,
+    pub(crate) board: Board,
 }
 
 impl PaperView {
@@ -892,6 +898,7 @@ impl PaperView {
             cites: Cites::default(),
             jumps: Jumps::default(),
             asks: Asks::default(),
+            board: Board::default(),
         }
     }
 
@@ -919,13 +926,17 @@ impl PaperView {
             item_ix: item,
             offset_in_item: px(0.),
         });
-        self.restore = Some((item, view.offset.clamp(0., 1.)));
+        let place = (item, view.offset.clamp(0., 1.));
+        self.restore = Some(place);
+        if view.mode == Mode::Canvas {
+            self.board.reopen(view.camera, place, self.across.scale);
+        }
         self
     }
 
-    /// How the paper looks now, for `view.json`. The caller knows about the bottom panel.
-    pub fn view_state(&self) -> ViewState {
-        let (item, offset) = self.restore.unwrap_or_else(|| {
+    /// The item at the top of the reading view, and how much of it is above the view.
+    pub(crate) fn place(&self) -> (usize, f32) {
+        self.restore.unwrap_or_else(|| {
             let top = self.list.logical_scroll_top();
             let row = self.list.bounds_for_item(top.item_ix);
             let height = row.map_or(px(0.), |row| row.size.height);
@@ -935,7 +946,12 @@ impl PaperView {
                 0.
             };
             (top.item_ix, offset)
-        });
+        })
+    }
+
+    /// How the paper looks now, for `view.json`. The caller knows about the bottom panel.
+    pub fn view_state(&self) -> ViewState {
+        let (item, offset) = self.place();
         ViewState {
             zoom: self.across.scale,
             across: self.across.offset,
@@ -943,6 +959,8 @@ impl PaperView {
             offset,
             contents_open: self.contents_open,
             notes_open: self.notes_open,
+            mode: self.board.mode,
+            camera: self.board.camera(),
             ..ViewState::default()
         }
     }
@@ -1631,6 +1649,38 @@ impl PaperView {
         spans
     }
 
+    /// The reading view.
+    fn reading_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.restore_scroll(window);
+        self.clamp_across();
+        let zoom = self.across.scale;
+        let left = px(self.across.to_screen(0.));
+        let (cards, view) = (self.asks.cards.clone(), cx.entity());
+        let step = self.jump_step(window, cx);
+        let rows = self.row_painter(window, cx);
+        list(self.list.clone(), move |ix, window, cx| {
+            let theme = Theme::for_window(window);
+            // A step lays the rows out twice, and gpui accepts each accessibility node only once
+            // per frame (a debug build panics), so the next frame draws them.
+            let names = step.is_none();
+            let column = div()
+                .flex_none()
+                .w(px(COLUMN_WIDTH * zoom))
+                .relative()
+                .left(left)
+                .child(rows.draw(ix, names, window, cx))
+                .children(cards.under(ix, &view, zoom, names, theme, window))
+                .children(
+                    step.filter(|step| step.item == ix)
+                        .map(|step| step.place_row(zoom)),
+                );
+            let row = div().w_full().flex().flex_col().items_center();
+            row.child(column).into_any_element()
+        })
+        .size_full()
+        .into_any_element()
+    }
+
     /// How to draw the paper's rows in this frame.
     pub(crate) fn row_painter(&self, window: &Window, cx: &mut Context<Self>) -> RowPainter {
         // Blocks where a noted mark starts get a dot in the margin.
@@ -1646,7 +1696,7 @@ impl PaperView {
             items: self.items.clone(),
             images: self.images.clone(),
             formulas: self.formulas.clone(),
-            pictures: self.pictures.clone(),
+            pictures: Some(self.pictures.clone()),
             texts: self.texts.clone(),
             spans: self.spans(Theme::for_window(window), cx),
             noted: noted.collect(),
@@ -1659,6 +1709,27 @@ impl PaperView {
             hit: self.cites.hit.clone(),
             flash: self.jump_flash(window, cx),
             zoom: self.zoom_level(),
+            view: cx.entity(),
+        }
+    }
+
+    /// Draws rows just to measure them at 100 %.
+    pub(crate) fn rows_to_measure(&self, cx: &mut Context<Self>) -> RowPainter {
+        RowPainter {
+            items: self.items.clone(),
+            // A figure's box has the same size without its picture.
+            images: Arc::default(),
+            formulas: self.formulas.clone(),
+            pictures: None,
+            texts: Arc::default(),
+            spans: Vec::new(),
+            noted: HashSet::new(),
+            asked: Vec::new(),
+            ends: Vec::new(),
+            pointer: Pointer::default(),
+            hit: Hit::default(),
+            flash: None,
+            zoom: 1.,
             view: cx.entity(),
         }
     }
@@ -1678,7 +1749,9 @@ impl PaperView {
     /// The text is moving (the wheel, keys, zoom, a click that goes somewhere): this ends a jump
     /// on its way, the citation preview, and a click waiting to open.
     pub(crate) fn text_moved(&mut self, cx: &mut Context<Self>) {
-        self.restore = None;
+        if !self.board.is_open() {
+            self.restore = None;
+        }
         self.jumps.stop();
         self.cites.text_moved(cx);
     }
@@ -1686,6 +1759,9 @@ impl PaperView {
     /// Puts list item `item` at the top of the view (a contents entry was clicked).
     pub fn go_to(&mut self, item: usize, cx: &mut Context<Self>) {
         self.text_moved(cx);
+        if self.board.is_open() {
+            return;
+        }
         self.list.scroll_to(ListOffset {
             item_ix: item,
             offset_in_item: px(0.),
@@ -1699,14 +1775,17 @@ impl PaperView {
     }
 
     pub fn zoom_level(&self) -> f32 {
-        self.across.scale
+        match self.board.mode {
+            Mode::Focus => self.across.scale,
+            Mode::Canvas => self.board.scale(),
+        }
     }
 
     /// Zooms. What's at a point in the window (or else in the middle of the view) stays there.
     pub fn zoom_to(&mut self, scale: f32, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
         let scale = clamp_scale(scale);
         let old = self.across.scale;
-        if scale == old {
+        if scale == old || self.board.is_open() {
             return;
         }
         let area = self.list.viewport_bounds();
@@ -1731,6 +1810,9 @@ impl PaperView {
     /// The list scrolls up and down by itself, after this. This scrolls sideways, if an edge of
     /// the column is out of view. Zooming can do that even to a column that fits.
     fn wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.board.is_open() {
+            return;
+        }
         // Just after a zoom, the list doesn't know its heights, so it can't scroll yet.
         let held = self.jumps.held;
         self.text_moved(cx);
@@ -1748,6 +1830,9 @@ impl PaperView {
     }
 
     pub fn scroll(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
+        if self.board.is_open() {
+            return;
+        }
         self.text_moved(cx);
         let line = px(48.);
         match scroll {
@@ -1796,35 +1881,17 @@ impl Focusable for PaperView {
 
 impl Render for PaperView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.restore_scroll(window);
-        let width = self.clamp_across();
-        let zoom = self.across.scale;
-        let left = px(self.across.to_screen(0.));
-        let (cards, view) = (self.asks.cards.clone(), cx.entity());
-        let step = self.jump_step(window, cx);
-        let rows = self.row_painter(window, cx);
-        let paper = list(self.list.clone(), move |ix, window, cx| {
-            let theme = Theme::for_window(window);
-            // A step lays the rows out twice, and gpui accepts each accessibility node only once
-            // per frame (a debug build panics), so the next frame draws them.
-            let names = step.is_none();
-            let column = div()
-                .flex_none()
-                .w(px(COLUMN_WIDTH * zoom))
-                .relative()
-                .left(left)
-                .child(rows.draw(ix, names, window, cx))
-                .children(cards.under(ix, &view, zoom, names, theme, window))
-                .children(step.filter(|step| step.item == ix).map(Step::place_row));
-            let row = div().w_full().flex().flex_col().items_center();
-            row.child(column).into_any_element()
-        })
-        .size_full();
+        let measure = self.measure_rows(cx);
+        let paper = match self.board.mode {
+            Mode::Focus => self.reading_list(window, cx),
+            Mode::Canvas => self.board(window, cx),
+        };
         let (view, zooming) = (cx.entity(), cx.entity());
+        let drawn = self.board.view.clone();
         let area = canvas(
             move |area, window, _| {
-                // A new width can change how far the paper scrolls sideways.
-                if area.size.width != width {
+                // A new size can change how far the paper or the canvas scrolls.
+                if drawn.replace(area).size != area.size {
                     window.on_next_frame(move |_, cx| view.update(cx, |_, cx| cx.notify()));
                 }
                 window.insert_hitbox(area, HitboxBehavior::Normal)
@@ -1833,7 +1900,7 @@ impl Render for PaperView {
         );
         let area = area.absolute().inset_0();
         let theme = Theme::for_window(window);
-        let top = self.top_item();
+        let top = self.board.top_item().unwrap_or_else(|| self.top_item());
         let contents = contents::panel(&self.contents, self.contents_open, top, theme, cx);
         div()
             .size_full()
@@ -1897,6 +1964,7 @@ impl Render for PaperView {
                                 v.shortcuts_open = !v.shortcuts_open;
                                 cx.notify();
                             }))
+                            .on_action(cx.listener(|v, _: &ToggleMode, _, cx| v.toggle_mode(cx)))
                             .on_action(cx.listener(|v, _: &ToggleNotes, _, cx| {
                                 v.notes_open = !v.notes_open;
                                 cx.notify();
@@ -1939,6 +2007,7 @@ impl Render for PaperView {
                             .min_h_0()
                             .w_full()
                             .child(area)
+                            .children(measure)
                             .child(paper)
                             .children(self.back_pill(theme, cx)),
                     ),
@@ -1956,7 +2025,8 @@ pub(crate) struct RowPainter {
     items: Arc<Vec<Item>>,
     images: Arc<Images>,
     formulas: Arc<Formulas>,
-    pictures: Pictures,
+    /// Without it, formulas are only as big as their pictures, which aren't decoded.
+    pictures: Option<Pictures>,
     texts: Arc<Vec<String>>,
     spans: Vec<(Position, Position, HighlightStyle)>,
     /// The blocks with a dot in the margin.
@@ -1998,14 +2068,13 @@ impl RowPainter {
             .rounded_full()
             .bg(theme.accent);
         let noted = paint.block.is_some_and(|block| self.noted.contains(&block));
-        let formulas = (self.formulas.clone(), self.pictures.clone());
         div()
             .relative()
             .children(noted.then_some(dot))
             .child(render_item(
                 &self.items[ix],
                 &self.images,
-                &formulas,
+                (&self.formulas, self.pictures.as_ref()),
                 theme,
                 metrics,
                 &paint,
@@ -2355,7 +2424,7 @@ impl Metrics {
 fn render_item(
     item: &Item,
     images: &Images,
-    (formulas, pictures): &(Arc<Formulas>, Pictures),
+    (formulas, pictures): (&Formulas, Option<&Pictures>),
     theme: Theme,
     metrics: Metrics,
     paint: &Paint,
@@ -2505,7 +2574,7 @@ struct Text<'a> {
     width: Option<f32>,
     metrics: Metrics,
     formulas: &'a Formulas,
-    pictures: &'a Pictures,
+    pictures: Option<&'a Pictures>,
     paint: &'a Paint,
 }
 
@@ -2719,10 +2788,13 @@ fn picture(
     key: String,
     formula: &Formula,
     (width, height): (Pixels, Pixels),
-    pictures: &Pictures,
+    pictures: Option<&Pictures>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    let Some(pictures) = pictures else {
+        return div().w(width).h(height).into_any_element();
+    };
     let decoded = formula.image.clone().use_render_image(window, cx);
     let mut pictures = pictures.borrow_mut();
     if let Some(new) = &decoded

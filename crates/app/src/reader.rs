@@ -11,7 +11,7 @@ use gpui::{
     px, relative,
 };
 use project::{
-    ViewState,
+    Mode, ViewState,
     viewport::{self, Zoom},
 };
 use store::Store;
@@ -65,14 +65,6 @@ const PANEL_STEP: Pixels = px(40.);
 /// What the user drags to resize the panel.
 struct PanelEdge;
 
-/// What the window shows. Canvas (the whiteboard) is designed for but not built in Phase 1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    Focus,
-    #[allow(dead_code)]
-    Canvas,
-}
-
 enum View {
     Home,
     Loading(SharedString),
@@ -114,7 +106,6 @@ pub struct Reader {
     focus: FocusHandle,
     home: Entity<Home>,
     _open: Subscription,
-    mode: Mode,
     view: View,
     /// The project behind the paper on screen.
     project: Option<Entity<OpenProject>>,
@@ -136,6 +127,8 @@ pub struct Reader {
     formula_list: Arc<Vec<paper_view::FormulaRef>>,
     /// The zoom level of the open paper, its formulas, and the navbar.
     zoom: f32,
+    /// The mode of the open paper and the navbar.
+    mode: Mode,
     /// The bottom panel's content, for the open project.
     terminal: Option<Entity<Terminal>>,
     /// The space below the paper, set when the panel opens; `None` while it's closed. Resizing
@@ -167,7 +160,6 @@ impl Reader {
             focus: cx.focus_handle(),
             home: home.clone(),
             _open,
-            mode: Mode::Focus,
             view: View::Home,
             project: None,
             _project_changed: None,
@@ -180,6 +172,7 @@ impl Reader {
             math: None,
             formula_list: Arc::default(),
             zoom: 1.,
+            mode: Mode::Focus,
             terminal: None,
             reserved: None,
             panel_height: None,
@@ -389,6 +382,10 @@ impl Reader {
             // Scrolling, zooming and the panels all notify.
             cx.observe_in(view, window, |this, view, window, cx| {
                 this.keep_view(cx);
+                let mode = view.read(cx).mode();
+                if std::mem::replace(&mut this.mode, mode) != mode {
+                    cx.notify();
+                }
                 let zoom = view.read(cx).zoom_level();
                 if this.zoom != zoom {
                     this.zoom = zoom;
@@ -403,6 +400,7 @@ impl Reader {
             }),
         ]);
         self.zoom = view.read(cx).zoom_level();
+        self.mode = view.read(cx).mode();
         self.project = Some(project);
     }
 
@@ -641,12 +639,14 @@ impl Reader {
         let project = self.project.as_ref();
         let status = project.map_or(Status::Idle, |project| project.read(cx).status(cx));
         let status = format!("{status:?}");
+        let mode = (self.paper()).map(|view| format!("{:?}", view.read(cx).mode()));
         let bar = [
             view,
             message,
             title,
             zoom.as_deref().unwrap_or_default(),
             &status,
+            mode.as_deref().unwrap_or_default(),
         ];
         show("bar", bar.map(str::to_string).into());
         show_home(self.home.read(cx), cx);
@@ -665,6 +665,7 @@ impl Reader {
                     Action::Panel => this.toggle_panel(window, cx),
                     Action::Answer(choice) => this.choose(choice, window, cx),
                     Action::Zoom(zoom) => this.zoom(zoom, cx),
+                    Action::Mode(mode) => this.set_mode(mode, window, cx),
                     // Like the Mac's, so it only zooms over the paper. Its listeners run later,
                     // when this reader isn't being updated.
                     Action::Pinch(position, delta) => window.defer(cx, move |window, cx| {
@@ -711,6 +712,26 @@ impl Reader {
             bar_button("Home", theme).on_click(cx.listener(|this, _, window, cx| {
                 this.leave(Next::Home, window, cx);
             }))
+        });
+        let modes = self.paper().map(|view| {
+            let current = view.read(cx).mode();
+            let modes = [("Focus", Mode::Focus), ("Canvas", Mode::Canvas)];
+            let modes = modes.map(|(label, mode)| {
+                // `tab.selected`
+                bar_button(label, theme)
+                    .aria_selected(mode == current)
+                    .when(mode == current, |button| {
+                        button
+                            .bg(theme.accent.opacity(0.15))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_mode(mode, window, cx);
+                    }))
+            });
+            let modes = div().id("mode").flex().flex_none().children(modes);
+            let modes = modes.rounded_sm().border_1().border_color(theme.divider);
+            modes.role(Role::Group).aria_label("Mode")
         });
         // A panel at the bottom of a window.
         let picture = div()
@@ -762,7 +783,7 @@ impl Reader {
                 window.prevent_default();
                 window.start_window_move();
             })
-            .child(side().children(home))
+            .child(side().children(home).children(modes))
             .child(middle)
             .child(
                 side()
@@ -913,6 +934,7 @@ fn render_formulas(
             "rendered {rendered_count} of {total} formulas in {:?}",
             started.elapsed()
         );
+        view.update(cx, |view, cx| view.formulas_settled(cx));
     })
 }
 
@@ -972,6 +994,14 @@ impl Reader {
         match &self.view {
             View::Paper { view, .. } => Some(view),
             _ => None,
+        }
+    }
+
+    /// From the navbar. The keyboard goes back to the paper.
+    fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.paper() {
+            view.update(cx, |view, cx| view.set_mode(mode, cx));
+            window.focus(&view.focus_handle(cx), cx);
         }
     }
 
@@ -1173,10 +1203,7 @@ impl Render for Reader {
             .when(cfg!(not(target_family = "wasm")), |root| {
                 root.child(self.navbar(theme, cx))
             })
-            .child(match self.mode {
-                // Canvas mode will zoom out to the whiteboard; until then it shows the paper.
-                Mode::Focus | Mode::Canvas => self.body(theme),
-            })
+            .child(self.body(theme))
             .children(self.reserved.map(|height| {
                 let most = relative(PANEL_MAX_HEIGHT);
                 div().flex_none().h(height).max_h(most)
@@ -1715,6 +1742,31 @@ mod tests {
         });
         cx.run_until_parked();
         paper
+    }
+
+    #[gpui::test]
+    fn tab_switches_modes_but_not_in_a_text_field(cx: &mut TestAppContext) {
+        let (reader, store, _, cx) = with_paper("reader-mode", cx);
+        let view = select(&reader, cx);
+        let press = |keys, cx: &mut gpui::VisualTestContext| {
+            cx.simulate_keystrokes(keys);
+            view.read_with(cx, |v, _| v.mode())
+        };
+        assert_eq!(press("n tab", cx), Mode::Focus, "a note is being written");
+        assert_eq!(press("enter tab", cx), Mode::Canvas);
+        wait_until(&reader, cx, |r, _| r.mode == Mode::Canvas);
+        click("Focus", cx);
+        assert_eq!(press("", cx), Mode::Focus);
+        click("Canvas", cx);
+        assert_eq!(press("", cx), Mode::Canvas);
+        // After a click there, the paper has the keyboard.
+        assert_eq!(press("tab", cx), Mode::Focus);
+        let project = reader.read_with(cx, |r, _| r.project.clone().unwrap());
+        let edited = |cx: &App| project.read(cx).doc().read(cx).version();
+        let before = cx.update(|_, cx| edited(cx));
+        press("tab", cx);
+        assert_eq!(cx.update(|_, cx| edited(cx)), before, "it's view state");
+        let _ = std::fs::remove_dir_all(store.cache().root());
     }
 
     #[gpui::test]
