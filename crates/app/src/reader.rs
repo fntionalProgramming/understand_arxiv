@@ -494,6 +494,9 @@ impl Reader {
         self.project = None;
         self._project_changed = None;
         self.stop_claude(cx);
+        if let Some(paper) = self.paper() {
+            paper.update(cx, |paper, cx| paper.free_images(window, cx));
+        }
         self.hold_quits(cx);
         match next {
             Next::Home => self.show_home(window, cx),
@@ -1985,7 +1988,10 @@ mod tests {
         let file = store.project_folder(&copy).join("assets/1");
         std::fs::write(file, damaged).unwrap();
         let view = reader.read_with(cx, |r, _| r.paper().unwrap().clone());
+        let image = view.read_with(cx, |v, _| v.board.gallery.image(1).unwrap());
+        assert!(cx.update(|_, cx| image.is_asset_cached(cx)));
         open(&reader, &copy, cx);
+        assert!(!cx.update(|_, cx| image.is_asset_cached(cx)), "it's freed");
         wait_until(&reader, cx, |r, _| r.paper().is_some_and(|v| *v != view));
         shown(true, &reader, cx);
         let _ = std::fs::remove_dir_all(store.cache().root());

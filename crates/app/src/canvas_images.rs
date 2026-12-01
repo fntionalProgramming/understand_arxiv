@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use gpui::{
     AnyElement, Context, Div, Image, ImageFormat, ObjectFit, Pixels, RenderImage, Role,
-    SharedString, SvgRenderer, Task, div, img, prelude::*, px,
+    SharedString, SvgRenderer, Task, Window, div, img, prelude::*, px,
 };
 use project::{Content, Object, Point, Rect};
 use store::{ImageError, ImageKind, Store, check_image};
@@ -63,6 +63,13 @@ impl Gallery {
     pub fn is_loaded(&self, number: u64) -> bool {
         let loaded = self.loaded.get(&number);
         loaded.is_some_and(|image| !matches!(image, Loaded::Loading))
+    }
+
+    pub fn image(&self, number: u64) -> Option<Arc<Image>> {
+        match self.loaded.get(&number)? {
+            Loaded::Ready(image) => Some(image.clone()),
+            _ => None,
+        }
     }
 }
 
@@ -275,6 +282,19 @@ impl PaperView {
                 .ok();
             })
             .detach();
+        }
+    }
+
+    /// Frees the images, because the project closes. gpui would keep them until the app quits.
+    pub fn free_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (_, image) in self.board.gallery.loaded.drain() {
+            let Loaded::Ready(image) = image else {
+                continue;
+            };
+            if let Some(decoded) = image.clone().get_render_image(window, cx) {
+                cx.drop_image(decoded, Some(window));
+            }
+            image.remove_asset(cx);
         }
     }
 
