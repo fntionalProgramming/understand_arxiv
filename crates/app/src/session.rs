@@ -298,7 +298,6 @@ fn collect(
 /// How much of each of a program's outputs [`run`] reads.
 const LIMIT: u64 = 0x4_0000;
 
-#[allow(dead_code)]
 /// What a program without a terminal wrote, up to [`LIMIT`], and its exit code.
 pub struct Output {
     pub code: u32,
@@ -306,7 +305,6 @@ pub struct Output {
     pub errors: Vec<u8>,
 }
 
-#[allow(dead_code)]
 /// A program without a terminal. Dropping it stops the program, without waiting for that.
 pub struct Running {
     pub output: async_channel::Receiver<Output>,
@@ -321,7 +319,6 @@ impl Drop for Running {
 
 /// Starts a program that gets this input and no terminal. A program that writes more than
 /// [`LIMIT`] is stopped. Each pipe has its own thread, so none can hold up another.
-#[allow(dead_code)] // Until short answers use it.
 pub fn run(mut command: Command, input: String) -> io::Result<Running> {
     let (stdin, stdout, stderr) = (Stdio::piped(), Stdio::piped(), Stdio::piped());
     command.stdin(stdin).stdout(stdout).stderr(stderr);

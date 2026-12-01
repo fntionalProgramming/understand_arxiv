@@ -21,6 +21,7 @@ use arxiv::{ArxivId, Metadata};
 use document::Document;
 
 pub use cache::Cache;
+pub use context::quoted;
 pub use markdown::{FORMAT_VERSION, to_markdown};
 pub use projects::{Project, Trashed, WorkStamp, work_to_json};
 pub use read::{FormatError, from_markdown};

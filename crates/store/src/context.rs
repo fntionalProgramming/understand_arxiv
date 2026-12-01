@@ -118,7 +118,7 @@ fn sections<'a>(
 }
 
 /// A blockquote. Every kind of new line starts with `>`, so no text can look like a heading.
-fn quoted(text: &str) -> String {
+pub fn quoted(text: &str) -> String {
     let ends = |c: char| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}');
     text.split(ends).map(|line| format!("> {line}\n")).collect()
 }

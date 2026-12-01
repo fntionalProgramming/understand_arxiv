@@ -3,6 +3,7 @@
 mod card;
 mod citations;
 #[cfg(not(target_family = "wasm"))]
+#[allow(dead_code)] // Until the paper asks questions.
 mod claude;
 mod contents;
 mod formulas;
@@ -16,6 +17,7 @@ mod perf;
 mod reader;
 mod saving;
 #[cfg(not(target_family = "wasm"))]
+#[allow(dead_code)]
 mod session;
 mod system;
 #[cfg_attr(target_family = "wasm", path = "terminal_web.rs")]
