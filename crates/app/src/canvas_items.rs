@@ -218,8 +218,12 @@ impl PaperView {
             Object::Annotation(_) => None,
         };
         let Some(text) = text else { return };
+        let name = match object {
+            Object::Arrow(_) => "Arrow label",
+            _ => "Text",
+        };
         self.edit(cx, ProjectDoc::note_done);
-        let field = cx.new(|cx| TextField::new("Write something", cx).named("Text"));
+        let field = cx.new(|cx| TextField::new("Write something", cx).named(name));
         field.update(cx, |field, cx| field.set_text(text, cx));
         let _events =
             cx.subscribe_in(

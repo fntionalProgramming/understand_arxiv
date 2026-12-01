@@ -196,12 +196,9 @@ impl PaperView {
     /// there's no new one, or the old one stays as it was.
     pub fn save_arrow(&mut self, drag: Drag, cx: &mut Context<Self>) {
         let Drag {
-            new,
-            arrow,
-            head,
-            at,
+            new, arrow, head, ..
         } = drag;
-        let path = self.arrow_path(&arrow, Some(at), cx).unwrap_or_default();
+        let path = self.arrow_path(&arrow, cx).unwrap_or_default();
         let is_long = path.first().zip(path.last()).is_some_and(|(from, to)| {
             arrow.from != arrow.to && !hits(&[*from, *from], *to, self.board.scale())
         });
@@ -242,12 +239,18 @@ impl PaperView {
     }
 
     /// The arrow's points, unless one of its ends is nowhere. Until the passage it's bound to was
-    /// drawn, it ends at the top of its row, or at the pointer (`at`) while it's dragged there.
-    pub fn arrow_path(&self, arrow: &Arrow, at: Option<Point>, cx: &App) -> Option<Vec<Point>> {
+    /// drawn, it ends at the top of its row, or at the pointer while it's dragged there.
+    pub fn arrow_path(&self, arrow: &Arrow, cx: &App) -> Option<Vec<Point>> {
         let doc = self.doc.read(cx);
         let item = |id| doc.item(id).map(|item| self.board.bounds(item));
         arrow.path(item, |from, to| {
-            let point = self.passage_point(from, to).or(at);
+            let dragged = || match self.board.snapped_to()? {
+                Target::Text { from: f, to: t } if (f, t) == (from, to) => {
+                    Some(self.board.dragged_arrow()?.1)
+                }
+                _ => None,
+            };
+            let point = self.passage_point(from, to).or_else(dragged);
             point.or_else(|| self.spot(self.position(to)?))
         })
     }
@@ -305,11 +308,20 @@ impl PaperView {
             || dragged.is_some_and(|(dragged, _)| dragged.id == id);
         let color = if selected { theme.accent } else { theme.text };
         let ends = path.first().zip(path.last()).filter(|_| selected);
-        let ends = ends.map(|(from, to)| [("arrow-start", *from), ("arrow-end", *to)]);
-        let ends = ends.into_iter().flatten().map(|(name, Point { x, y })| {
+        let ends = ends.map(|(from, to)| {
+            [
+                ("arrow-start", "Move arrow start", *from),
+                ("arrow-end", "Move arrow end", *to),
+            ]
+        });
+        let ends = ends.into_iter().flatten();
+        let ends = ends.map(|(name, label, Point { x, y })| {
             let (width, height) = (0., 0.);
             let handle = div()
+                .id(name)
                 .debug_selector(|| name.into())
+                .role(Role::Button)
+                .aria_label(label)
                 .absolute()
                 .left(-HANDLE / 2.)
                 .top(-HANDLE / 2.)
@@ -794,6 +806,26 @@ mod tests {
         };
         let kept = view.read_with(cx, |v, _| v.board.kept_point(Point { x: -1e6, ..point }));
         assert_eq!(point, kept);
+
+        // The other end can be at a passage that was never drawn.
+        let version = state(cx).0;
+        view.update(cx, |v, cx| {
+            let anchor = |offset| v.anchor((200, offset)).unwrap();
+            let (from, to) = (anchor(0), anchor(2));
+            let arrow = Arrow {
+                from: End::Bound(Target::Text { from, to }),
+                to: End::Free(v.board.center()),
+                ..arrow
+            };
+            let id = v.edit(cx, |doc| doc.add_arrow(arrow));
+            v.select_object(Object::Arrow(id), cx);
+        });
+        frame(cx);
+        let end = cx.debug_bounds("arrow-end").unwrap().center();
+        let to = gpui::point(area.left() + px(20.), end.y); // Nothing is there.
+        drag(end, to, cx);
+        release(to, cx);
+        assert_eq!(state(cx).0, version + 2);
     }
 
     #[gpui::test]

@@ -588,7 +588,7 @@ impl PaperView {
             let items = items.map(|item| (Object::Item(item.id), self.board.bounds(item)));
             let arrows = self.doc.read(cx).arrows().iter();
             let arrows = arrows.filter_map(|arrow| {
-                let path = self.arrow_path(arrow, None, cx)?;
+                let path = self.arrow_path(arrow, cx)?;
                 Some((arrow.id, self.arrow_rect(arrow, &path)?, path))
             });
             let arrows: Vec<_> = arrows.collect();
@@ -686,9 +686,8 @@ impl PaperView {
             place.child(painter.draw_bars(row, z(height), window, cx))
         });
         let rows: Vec<_> = rows.collect();
-        let dragged = self.board.dragged_arrow();
-        let dragged = dragged.map(|(arrow, at)| (arrow.clone(), at));
-        let dragged_id = dragged.as_ref().map(|(arrow, _)| Object::Arrow(arrow.id));
+        let dragged = self.board.dragged_arrow().map(|(arrow, _)| arrow.clone());
+        let dragged_id = dragged.as_ref().map(|arrow| Object::Arrow(arrow.id));
         let objects = objects.into_iter().filter(|o| Some(*o) != dragged_id);
         let objects = objects.filter_map(|object| match object {
             Object::Annotation(id) => {
@@ -702,8 +701,8 @@ impl PaperView {
             }
         });
         let mut objects: Vec<_> = objects.collect();
-        if let Some((arrow, at)) = dragged
-            && let Some(path) = self.arrow_path(&arrow, Some(at), cx)
+        if let Some(arrow) = dragged
+            && let Some(path) = self.arrow_path(&arrow, cx)
         {
             objects.extend(self.draw_arrow(&arrow, &path, window, cx));
         }
