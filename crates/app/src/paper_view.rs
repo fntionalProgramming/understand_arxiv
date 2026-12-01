@@ -1079,20 +1079,17 @@ impl PaperView {
         cx.notify();
     }
 
+    fn covered_text(&self, from: Position, to: Position) -> Vec<String> {
+        document::covered_text(from, to, |block| Some(self.texts.get(block)?.as_str()))
+    }
+
     /// The text a mark covers, for the Notes panel.
     fn quote(&self, annotation: &Annotation) -> Option<String> {
         let (from, to) = (
             self.position(&annotation.from)?,
             self.position(&annotation.to)?,
         );
-        let parts: Vec<String> = (from.0..=to.0)
-            .filter_map(|block| {
-                let text = self.texts.get(block)?;
-                let range = document::covered(from, to, block, text.chars().count())?;
-                Some(text.chars().skip(range.start).take(range.len()).collect())
-            })
-            .collect();
-        Some(parts.join(" "))
+        Some(self.covered_text(from, to).join(" "))
     }
 
     /// The right-hand panel: each mark in reading order, with its colour, quoted text and note.
@@ -1342,14 +1339,7 @@ impl PaperView {
     /// The selected text, blocks separated by blank lines.
     pub fn selected_text(&self) -> Option<String> {
         let (from, to) = self.selection?;
-        let (from, to) = if from <= to { (from, to) } else { (to, from) };
-        let parts: Vec<String> = (from.0..=to.0)
-            .filter_map(|block| {
-                let text = self.texts.get(block)?;
-                let range = document::covered(from, to, block, text.chars().count())?;
-                Some(text.chars().skip(range.start).take(range.len()).collect())
-            })
-            .collect();
+        let parts = self.covered_text(from, to);
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 

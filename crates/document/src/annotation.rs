@@ -83,6 +83,21 @@ pub fn covered(from: Position, to: Position, block: usize, len: usize) -> Option
     (start < end).then_some(start..end)
 }
 
+/// The text that the span `from..to` covers in each block. `text` is a block's plain text.
+pub fn covered_text<'a>(
+    from: Position,
+    to: Position,
+    text: impl Fn(usize) -> Option<&'a str>,
+) -> Vec<String> {
+    let (from, to) = (from.min(to), from.max(to));
+    let parts = (from.0..=to.0).filter_map(|block| {
+        let text = text(block)?;
+        let range = covered(from, to, block, text.chars().count())?;
+        Some(text.chars().skip(range.start).take(range.len()).collect())
+    });
+    parts.collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
