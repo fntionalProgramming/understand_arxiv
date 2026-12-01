@@ -22,6 +22,9 @@ mod system;
 #[cfg(not(target_family = "wasm"))]
 #[allow(dead_code)] // Until the panel uses it.
 mod terminal;
+#[cfg(not(target_family = "wasm"))]
+#[allow(dead_code)] // Until the panel uses it.
+mod terminal_grid;
 mod text_field;
 mod theme;
 mod tokio_bridge;

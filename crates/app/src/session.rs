@@ -347,8 +347,8 @@ pub mod tests {
         }
     }
 
-    #[test]
-    fn the_programs_questions_are_answered_but_not_about_the_clipboard() {
+    /// An emulator after this output, and what it replied.
+    pub fn after(mut output: &[u8]) -> (FairMutex<Term<Replies>>, mpsc::Receiver<Vec<u8>>) {
         let (input, sent) = mpsc::channel();
         let replies = Replies {
             input,
@@ -356,9 +356,15 @@ pub mod tests {
         };
         let term = FairMutex::new(emulator(SIZE, replies));
         let (change, _changed) = async_channel::bounded(1);
-        // Reads the clipboard, writes to it, and asks for the background and the cursor.
-        let mut output = &b"hi\x1b]52;c;?\x07\x1b]52;c;aGk=\x07\x1b]11;?\x07\x1b[6n"[..];
         read(&mut output, &term, &change);
+        (term, sent)
+    }
+
+    #[test]
+    fn the_programs_questions_are_answered_but_not_about_the_clipboard() {
+        // Reads the clipboard, writes to it, and asks for the background and the cursor.
+        let output = b"hi\x1b]52;c;?\x07\x1b]52;c;aGk=\x07\x1b]11;?\x07\x1b[6n";
+        let (term, sent) = after(output);
         drop(term);
         let sent = sent.iter().collect::<Vec<_>>().concat();
         let expected = "\x1b]11;rgb:0101/0202/0303\x07\x1b[1;3R";
