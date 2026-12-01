@@ -50,9 +50,16 @@ fn length<'de, D: Deserializer<'de>>(from: D) -> Result<f32, D::Error> {
     checked(from, is_length)
 }
 
-fn checked<'de, D: Deserializer<'de>>(from: D, is_ok: fn(f32) -> bool) -> Result<f32, D::Error> {
+pub(crate) fn checked<'de, D: Deserializer<'de>>(
+    from: D,
+    is_ok: fn(f32) -> bool,
+) -> Result<f32, D::Error> {
     let number = f32::deserialize(from)?;
-    let error = || D::Error::custom(format!("{number} can't be a place or size on the canvas"));
+    let error = || {
+        D::Error::custom(format!(
+            "{number} can't be a place, size or scale on the canvas"
+        ))
+    };
     is_ok(number).then_some(number).ok_or_else(error)
 }
 

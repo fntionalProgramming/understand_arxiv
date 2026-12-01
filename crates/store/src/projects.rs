@@ -362,7 +362,7 @@ pub(crate) mod tests {
     use super::*;
     use document::{Anchor, Annotation, Color, Document, Mark};
     use pollster::block_on;
-    use project::{Arrow, Content, End, Item, Rect, Shape, Side, Target};
+    use project::{Arrow, Camera, Content, End, Item, Mode, Point, Rect, Shape, Side, Target};
 
     const FIGURE: &str = "https://arxiv.org/html/a.png";
 
@@ -492,6 +492,26 @@ pub(crate) mod tests {
         }
         let negative = json.replace("200.0", "-200.0");
         assert!(serde_json::from_str::<Work>(&negative).is_err());
+    }
+
+    #[test]
+    fn the_canvas_view_is_saved_and_impossible_cameras_are_refused() {
+        let mut view = ViewState::default();
+        let focus = serde_json::to_string(&view).unwrap();
+        assert!(!focus.contains("mode") && !focus.contains("camera"));
+        assert_eq!(serde_json::from_str::<ViewState>(&focus).unwrap(), view);
+
+        view.mode = Mode::Canvas;
+        view.camera = Some(Camera {
+            offset: Point { x: -7.5, y: 80. },
+            scale: 0.0625,
+        });
+        let json = serde_json::to_string(&view).unwrap();
+        assert_eq!(serde_json::from_str::<ViewState>(&json).unwrap(), view);
+        for (good, bad) in [("0.0625", "0"), ("0.0625", "1e300"), ("-7.5", "1e300")] {
+            let json = json.replace(good, bad);
+            assert!(serde_json::from_str::<ViewState>(&json).is_err(), "{bad}");
+        }
     }
 
     #[test]

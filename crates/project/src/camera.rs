@@ -1,13 +1,19 @@
 //! Where the canvas can go, and what part of it is on the screen. Sizes of the view are always
 //! in px: they're also its size in document space at 100 %.
 
+use serde::{Deserialize, Deserializer, Serialize};
+
 use crate::{
     Point, Rect, Size,
+    geometry::checked,
     viewport::{Axis, MOST_SCALE, STEPS, Zoom, zoom},
 };
 
 /// How wide and high the canvas can be, so f32 stays exact enough.
 const CAP: f32 = 50_000.;
+
+/// Far below what fits any area, but big enough to divide by.
+const LEAST_SCALE: f32 = 1e-4;
 
 /// How far a pan can pull the canvas past its edge, in px.
 const BAND: f32 = 60.;
@@ -49,10 +55,12 @@ pub fn canvas_zoom(scale: f32, direction: Zoom) -> f32 {
 }
 
 /// The canvas's viewport transform. The screen starts at the view's top left corner.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Camera {
     /// What's at the view's top left corner, in document space.
     pub offset: Point,
+    #[serde(deserialize_with = "scale")]
     pub scale: f32,
 }
 
@@ -163,7 +171,11 @@ impl Camera {
 fn fit(rect: Rect, view: Size) -> f32 {
     let (width, height) = (view.width.max(1.), view.height.max(1.));
     let scale = (width / rect.width).min(height / rect.height);
-    scale.clamp(1e-4, MOST_SCALE)
+    scale.clamp(LEAST_SCALE, MOST_SCALE)
+}
+
+fn scale<'de, D: Deserializer<'de>>(from: D) -> Result<f32, D::Error> {
+    checked(from, |scale| (LEAST_SCALE..=MOST_SCALE).contains(&scale))
 }
 
 #[cfg(test)]

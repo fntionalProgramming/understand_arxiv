@@ -57,6 +57,21 @@ pub struct Info {
     pub claude_started: bool,
 }
 
+/// How the paper is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Mode {
+    /// The reading view.
+    #[default]
+    Focus,
+    Canvas,
+}
+
+impl Mode {
+    fn is_focus(&self) -> bool {
+        *self == Self::Focus
+    }
+}
+
 /// `view.json`: how the project looked when it was last open. Never makes it dirty.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,6 +90,13 @@ pub struct ViewState {
     pub panel_open: bool,
     /// `None` until the user changes it.
     pub panel_height: Option<f32>,
+    /// Older versions of the app don't know the canvas's fields, so the reading view leaves them
+    /// out. The fields above are for the reading view, also while the canvas is open.
+    #[serde(default, skip_serializing_if = "Mode::is_focus")]
+    pub mode: Mode,
+    /// What the canvas shows. `None` if it's closed, or wasn't ready yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<Camera>,
 }
 
 impl Default for ViewState {
@@ -88,6 +110,8 @@ impl Default for ViewState {
             notes_open: false,
             panel_open: false,
             panel_height: None,
+            mode: Mode::Focus,
+            camera: None,
         }
     }
 }
