@@ -305,6 +305,7 @@ impl Reader {
                         this.contents_open = left.contents_open;
                         this.panel_height = left.panel_height.map(px);
                         let project_id = project.id.clone();
+                        let images_in = (this.store.clone(), project_id.clone());
                         let (store_too, id) = (this.store.clone(), project.id.clone());
                         let resume = project.info.claude_started;
                         let texts = Arc::new(paper_view::block_texts(&paper));
@@ -328,6 +329,7 @@ impl Reader {
                                 .with_texts(texts.to_vec())
                                 .with_links(links)
                                 .with_doc(doc, cx)
+                                .with_images(images_in.0, images_in.1)
                                 .with_view(&left);
                             #[cfg(not(target_family = "wasm"))]
                             let view = view.with_asker(asker);
@@ -655,7 +657,10 @@ impl Reader {
     /// Carries out what the user does on the page (browser build).
     #[cfg(target_family = "wasm")]
     fn listen_to_page(window: &Window, cx: &mut Context<Self>) -> Task<()> {
-        use crate::web_shell::{self, Action};
+        use crate::{
+            canvas_images::Source,
+            web_shell::{self, Action},
+        };
         let actions = web_shell::actions();
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(action) = actions.recv().await {
@@ -676,6 +681,12 @@ impl Reader {
                         };
                         window.dispatch_event(gpui::PlatformInput::Pinch(pinch), cx);
                     }),
+                    Action::Image(bytes, at) => {
+                        if let Some(view) = this.paper().filter(|_| this.mode == Mode::Canvas) {
+                            let images = vec![Source::Bytes(bytes)];
+                            view.update(cx, |view, cx| view.add_images(images, at, cx).detach());
+                        }
+                    }
                     Action::OnHome(command) => {
                         (this.home).update(cx, |home, cx| home.run(command, window, cx));
                     }
@@ -1764,6 +1775,85 @@ mod tests {
         let before = cx.update(|_, cx| edited(cx));
         press("tab", cx);
         assert_eq!(cx.update(|_, cx| edited(cx)), before, "it's view state");
+        let _ = std::fs::remove_dir_all(store.cache().root());
+    }
+
+    #[gpui::test]
+    fn images_are_copied_into_the_project_and_still_there_later(cx: &mut TestAppContext) {
+        use crate::canvas_view::tests::measure;
+        let (reader, store, id, cx) = with_paper("reader-image", cx);
+        let folder = store.cache().root().join("files");
+        std::fs::create_dir_all(&folder).unwrap();
+        // The name says nothing about what's in a file.
+        let (good, svg) = (folder.join("good.txt"), folder.join("svg.png"));
+        let mut damaged = paper_view::tests::SQUARE_PNG.to_vec();
+        std::fs::write(&good, &damaged).unwrap();
+        std::fs::write(&svg, "<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
+
+        let view = select(&reader, cx);
+        measure(&view, cx);
+        click("Canvas", cx);
+        let items = |view: &Entity<PaperView>, cx: &App| view.read(cx).doc.read(cx).items().len();
+        // The picker is first, then a drop.
+        click("Image", cx);
+        cx.simulate_path_prompt_response(|_| Some(vec![svg]));
+        for _ in 0..500 {
+            if cx.debug_bounds("image-error").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            cx.run_until_parked();
+        }
+        assert!(cx.debug_bounds("image-error").is_some());
+        assert_eq!(cx.update(|_, cx| items(&view, cx)), 0);
+        let position = view.read_with(cx, |v, _| v.board.view.get().center());
+        let paths = gpui::ExternalPaths([good.clone()].into_iter().collect());
+        cx.simulate_event(gpui::FileDropEvent::Entered { position, paths });
+        cx.simulate_event(gpui::FileDropEvent::Submit { position });
+        wait_until(&reader, cx, |_, cx| items(&view, cx) == 1);
+        assert!(cx.debug_bounds("image-error").is_none());
+        std::fs::remove_file(&good).unwrap();
+        let item = view.read_with(cx, |v, cx| v.doc.read(cx).items()[0].clone());
+        assert_eq!(item.content, project::Content::Image(1));
+        let at = view.read_with(cx, |v, _| v.board.to_doc(position));
+        assert_eq!(item.bounds.center(), at);
+        // Undo leaves the file, so redo has it, and its number isn't used again.
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(cx.update(|_, cx| items(&view, cx)), 0);
+        cx.simulate_keystrokes("shift-cmd-z");
+        assert_eq!(cx.update(|_, cx| items(&view, cx)), 1);
+
+        // After it's saved and opened again, it opens on the canvas with its image.
+        let shown = |broken: bool, reader: &Entity<Reader>, cx: &mut gpui::VisualTestContext| {
+            let view = reader.read_with(cx, |r, _| r.paper().unwrap().clone());
+            measure(&view, cx);
+            for _ in 0..500 {
+                if view.read_with(cx, |v, _| v.board.gallery.is_loaded(1)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                cx.run_until_parked();
+            }
+            crate::canvas_view::tests::frame(cx);
+            assert_eq!(
+                view.read_with(cx, |v, cx| v.doc.read(cx).items().to_vec()),
+                std::slice::from_ref(&item)
+            );
+            assert!(view.read_with(cx, |v, _| v.board.gallery.is_loaded(1)));
+            assert_eq!(cx.debug_bounds("broken-image").is_some(), broken);
+        };
+        open(&reader, &id, cx);
+        wait_until(&reader, cx, |r, _| r.paper().is_some_and(|v| *v != view));
+        shown(false, &reader, cx);
+        let copy = tokio_bridge::block_on(store.duplicate_project(&id, 9)).unwrap();
+        // Something changed this file. It has the right start, but it can't be decoded.
+        damaged.truncate(damaged.len() / 2);
+        let file = store.project_folder(&copy).join("assets/1");
+        std::fs::write(file, damaged).unwrap();
+        let view = reader.read_with(cx, |r, _| r.paper().unwrap().clone());
+        open(&reader, &copy, cx);
+        wait_until(&reader, cx, |r, _| r.paper().is_some_and(|v| *v != view));
+        shown(true, &reader, cx);
         let _ = std::fs::remove_dir_all(store.cache().root());
     }
 

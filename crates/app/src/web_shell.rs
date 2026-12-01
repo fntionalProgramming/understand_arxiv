@@ -29,6 +29,8 @@ pub enum Action {
     Mode(Mode),
     /// Safari's pinch: where in the app, and the change, like a `PinchEvent`'s.
     Pinch(Point<Pixels>, f32),
+    /// An image file that was chosen or dropped, and where in the app it was dropped.
+    Image(Vec<u8>, Option<Point<Pixels>>),
     OnHome(Command),
     /// Typing in the field with this name.
     Type(String, String),
@@ -56,6 +58,21 @@ pub fn shell(action: &str, values: Vec<String>) {
         Some(action) => CHANNEL.with(|(tx, _)| drop(tx.try_send(action))),
         None => web_sys::console::warn_1(&format!("the page sent a wrong {action}").into()),
     }
+}
+
+/// Called by the page with an image file's bytes. `at` is empty, or where it was dropped.
+#[wasm_bindgen]
+pub fn add_image(bytes: Vec<u8>, at: Vec<f32>) {
+    let at = match at[..] {
+        [x, y] if x.is_finite() && y.is_finite() => Some(point(px(x), px(y))),
+        _ => None,
+    };
+    CHANNEL.with(|(tx, _)| drop(tx.try_send(Action::Image(bytes, at))));
+}
+
+/// Lets the user choose an image file. Browsers only do that during a click.
+pub fn choose_image() {
+    tell("choose", Vec::new());
 }
 
 fn parse(action: &str, values: Vec<String>) -> Option<Action> {

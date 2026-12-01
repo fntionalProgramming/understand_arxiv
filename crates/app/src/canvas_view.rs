@@ -17,6 +17,7 @@ use project::{Camera, Index, Item, Mode, Object, Point, Rect, Rows, Size};
 use web_time::Instant;
 
 use crate::{
+    canvas_images::Gallery,
     canvas_items::{Editor, Tool},
     canvas_notes::Drawn,
     composer::TextEnd,
@@ -72,6 +73,7 @@ pub struct Board {
     /// The selected item.
     pub item: Option<u64>,
     pub editor: Option<Editor>,
+    pub gallery: Gallery,
     /// Where each jump to a reference started, the latest one last.
     pub places: Vec<Camera>,
     /// The area and the view that the camera was last kept in.
@@ -133,6 +135,7 @@ impl Default for Board {
             tool: None,
             item: None,
             editor: None,
+            gallery: Gallery::default(),
             places: Vec::new(),
             kept_in: None,
             opened: Instant::now(),
@@ -209,7 +212,7 @@ impl Board {
     }
 
     /// Whether the canvas is open and shown.
-    fn is_ready(&self) -> bool {
+    pub fn is_ready(&self) -> bool {
         self.is_open() && self.rows.is_some() && self.start.is_none() && self.kept_in.is_some()
     }
 
@@ -238,6 +241,11 @@ impl Board {
     /// Where a point in the window is on the canvas.
     pub fn to_doc(&self, point: gpui::Point<Pixels>) -> Point {
         self.camera.to_doc(self.in_view(point))
+    }
+
+    /// What's in the middle of the view.
+    pub fn center(&self) -> Point {
+        self.camera.to_doc(self.middle())
     }
 
     /// An element that's as wide as this box and in the same place.
@@ -598,6 +606,10 @@ impl PaperView {
         let board = div().id("canvas").absolute().inset_0().overflow_hidden();
         let board = board.bg(theme.surface);
         let (camera, view) = (self.board.camera, self.board.view_size());
+        let shown = camera.render_rect(view);
+        let objects = self.board.index.as_ref().map(|index| index.query(shown));
+        let objects = objects.unwrap_or_default();
+        self.load_images(&objects, cx);
         let paper = self.board.rows.as_ref().zip(self.board.paper());
         let Some((rows, paper)) = paper.filter(|_| view.width > 0.) else {
             return loading(theme).into_any_element();
@@ -611,7 +623,6 @@ impl PaperView {
             .border_1()
             .border_color(theme.divider)
             .bg(theme.background);
-        let shown = camera.render_rect(view);
         let between = rows.between(shown.y, shown.bottom());
         let mut painter = self.row_painter(window, cx);
         let spots = self.spots_to_note(&between, cx).into_iter();
@@ -627,18 +638,14 @@ impl PaperView {
             place.child(painter.draw_bars(row, z(height), window, cx))
         });
         let rows: Vec<_> = rows.collect();
-        let objects = self.board.index.as_ref().map(|index| index.query(shown));
-        let objects = objects
-            .into_iter()
-            .flatten()
-            .filter_map(|object| match object {
-                Object::Annotation(id) => {
-                    let rect = *self.board.notes.get(&id)?;
-                    self.draw_note(id, place(rect), rect.height, window, cx)
-                }
-                Object::Item(id) => self.draw_item(id, window, cx),
-                Object::Arrow(_) => None,
-            });
+        let objects = objects.into_iter().filter_map(|object| match object {
+            Object::Annotation(id) => {
+                let rect = *self.board.notes.get(&id)?;
+                self.draw_note(id, place(rect), rect.height, window, cx)
+            }
+            Object::Item(id) => self.draw_item(id, window, cx),
+            Object::Arrow(_) => None,
+        });
         let objects: Vec<_> = objects.collect();
         board
             .child(frame)
@@ -685,6 +692,9 @@ impl PaperView {
             MouseButton::Left => self.board.space,
             _ => false,
         };
+        if event.button == MouseButton::Left {
+            self.board.gallery.error = None;
+        }
         if pan && self.board.is_ready() {
             self.text_moved(cx);
             self.board.gesture = Some(Gesture::Pan(event.position));

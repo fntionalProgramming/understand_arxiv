@@ -280,6 +280,10 @@ impl PaperView {
                 .draw()
                 .into_any_element(),
         });
+        let image = match item.content {
+            Content::Image(number) => Some(self.draw_image(number, theme)),
+            _ => None,
+        };
         let press = |resize| {
             cx.listener(move |this: &mut Self, event: &MouseDownEvent, window, cx| {
                 this.press_item(id, resize, event, window, cx);
@@ -315,7 +319,8 @@ impl PaperView {
         .block_mouse_except_scroll()
         .cursor_move()
         .on_mouse_down(MouseButton::Left, press(false))
-        .child(div().size_full().p(z(PADDING)).children(text))
+        .children(text.map(|text| div().size_full().p(z(PADDING)).child(text)))
+        .children(image)
         .children(handle);
         Some(item.into_any_element())
     }
@@ -348,6 +353,19 @@ impl PaperView {
                 window.focus(&this.focus_handle(cx), cx);
             }))
         });
+        let image = button("Image", false).on_click(cx.listener(|this, _, window, cx| {
+            window.focus(&this.focus_handle(cx), cx);
+            this.choose_image(cx);
+        }));
+        let error = self.board.gallery.error.clone().map(|error| {
+            // `status.error`. "Image" is next to it, to choose another one.
+            let status = div().id("image-error").role(Role::Alert);
+            let status = status.debug_selector(|| "image-error".into());
+            status
+                .aria_label(error.clone())
+                .text_color(theme.error)
+                .child(error)
+        });
         let delete = self.board.item.map(|_| {
             button("Delete item", false).on_click(cx.listener(|this, _, window, cx| {
                 this.delete_selected_item(cx);
@@ -366,8 +384,11 @@ impl PaperView {
             .text_color(theme.text)
             .text_xs()
             .shadow_md()
+            .items_center()
             .children(tools)
-            .children(delete);
+            .child(image)
+            .children(delete)
+            .children(error);
         let row = div().absolute().top_2().left_0().right_0();
         row.flex().justify_center().child(tools)
     }

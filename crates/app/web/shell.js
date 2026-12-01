@@ -156,6 +156,9 @@ const show = {
         showChoices(byId("unsaved-choices"), choices);
         if (!unsaved.open) unsaved.showModal();
     },
+    choose() {
+        byId("image").click();
+    },
     download([name, text]) {
         const file = document.createElement("a");
         file.href = URL.createObjectURL(new Blob([text], { type: "application/json" }));
@@ -211,6 +214,31 @@ for (const type of ["gesturestart", "gesturechange", "gestureend"]) {
         { passive: false },
     );
 }
+
+// The app says why if an image is too big, so it gets one byte more than it allows.
+const addImage = async (file, at) => {
+    const bytes = await file.slice(0, 20_000_001).arrayBuffer();
+    app?.add_image(new Uint8Array(bytes), new Float32Array(at));
+};
+
+byId("image").addEventListener("change", async ({ target }) => {
+    const [file] = target.files;
+    focusApp();
+    if (file) await addImage(file, []);
+    target.value = ""; // So that the same file can be chosen again.
+});
+
+window.addEventListener("drop", async (event) => {
+    if (event.target.tagName !== "CANVAS" || parts.bar[5] !== "Canvas") return;
+    event.preventDefault();
+    const { left, top } = event.target.getBoundingClientRect();
+    let [x, y] = [event.clientX - left, event.clientY - top];
+    for (const file of [...event.dataTransfer.files]) {
+        await addImage(file, [x, y]);
+        x += 24;
+        y += 24;
+    }
+});
 
 const idOf = (element) => element.closest("[data-id]")?.dataset.id;
 

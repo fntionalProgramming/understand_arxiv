@@ -2040,6 +2040,7 @@ impl Render for PaperView {
             .children(measure)
             .child(paper)
             .children(self.back_pill(theme, cx));
+        let ready = self.board.is_ready();
         let area = div()
             .relative()
             .flex_1()
@@ -2047,7 +2048,8 @@ impl Render for PaperView {
             .w_full()
             .child(area)
             .children(self.item_editor(window, cx))
-            .children(open.then(|| self.canvas_tools(theme, cx)));
+            .children(ready.then(|| Self::drop_area(cx)))
+            .children(ready.then(|| self.canvas_tools(theme, cx)));
         let column = div().flex_1().min_w_0().h_full().flex().flex_col();
         let column = column.child(self.toolbar(theme, cx)).child(area);
         div()
@@ -2938,7 +2940,7 @@ fn display_size(width: Option<u32>, height: Option<u32>) -> (f32, f32) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn marks(view: &PaperView, cx: &App) -> Vec<Annotation> {
@@ -3760,7 +3762,7 @@ mod tests {
     }
 
     /// A 4×4 transparent PNG.
-    const SQUARE_PNG: &[u8] = &[
+    pub const SQUARE_PNG: &[u8] = &[
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x06, 0x00, 0x00, 0x00, 0xa9,
         0xf1, 0x9e, 0x7e, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60,

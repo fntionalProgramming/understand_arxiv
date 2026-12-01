@@ -1,6 +1,7 @@
 #![cfg_attr(target_family = "wasm", no_main)]
 
 mod ask;
+mod canvas_images;
 mod canvas_items;
 mod canvas_notes;
 mod canvas_view;
