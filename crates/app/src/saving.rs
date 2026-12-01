@@ -268,6 +268,8 @@ impl OpenProject {
     pub fn keep_mine(&mut self, cx: &mut Context<Self>) {
         if self.conflict && self.running.is_none() {
             self.conflict = false;
+            // The user has chosen, so the file isn't looked at again before it's overwritten.
+            self.check = false;
             self.save_now(cx);
         }
     }
@@ -518,6 +520,26 @@ pub mod tests {
         assert_eq!(counts(&project, cx), (0, 0));
         assert_eq!(project.read_with(cx, |p, cx| p.closing(cx)), Closing::Ready);
         assert_eq!(block_on(store.read_work(&id)).unwrap().0, Work::default());
+        fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[gpui::test]
+    fn keep_mine_saves_after_another_look_at_the_file(cx: &mut TestAppContext) {
+        let (store, project) = new_project("keep-mine");
+        let id = project.id.clone();
+        let project = cx.new(|cx| OpenProject::new(project, store.clone(), cx));
+        edit(&project, cx);
+        change_on_disk(&store, &id);
+        // The second time, the window comes back during the conflict.
+        for _ in 0..2 {
+            project.update(cx, OpenProject::check_disk);
+            cx.run_until_parked();
+            assert_eq!(status(&project, cx), Status::Conflict);
+        }
+        project.update(cx, OpenProject::keep_mine);
+        cx.run_until_parked();
+        assert_eq!(status(&project, cx), Status::Saved);
+        assert_eq!(counts(&project, cx), (1, 1));
         fs::remove_dir_all(store.cache().root()).unwrap();
     }
 }
