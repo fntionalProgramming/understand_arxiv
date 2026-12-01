@@ -80,22 +80,15 @@ fn png(bytes: &[u8]) -> Option<u64> {
     frame(big(bytes, 16, 4)?, big(bytes, 20, 4)?).filter(|_| header)
 }
 
-/// The segment with the size comes before the pixels.
+/// The largest size in the file. Decoders don't all skip the same bytes between segments, so
+/// following the segments could lead to another size than theirs.
 fn jpeg(bytes: &[u8]) -> Option<u64> {
-    let mut at = 2;
-    loop {
-        match (bytes.get(at)?, bytes.get(at + 1)?) {
-            // Any number of these can come before a marker.
-            (0xff, 0xff) => at += 1,
-            (0xff, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) => {
-                return frame(big(bytes, at + 7, 2)?, big(bytes, at + 5, 2)?);
-            }
-            // The pixels, or the image's end.
-            (0xff, 0xd9 | 0xda) => return None,
-            (0xff, _) => at += 2 + big(bytes, at + 2, 2)? as usize,
-            _ => return None,
-        }
-    }
+    let sizes = bytes.windows(10).filter(|header| {
+        let length = 8 + 3 * u32::from(header[9]);
+        matches!(header, [0xff, 0xc0..=0xc2, ..]) && big(header, 2, 2) == Some(length)
+    });
+    let sizes = sizes.filter_map(|header| frame(big(header, 7, 2)?, big(header, 5, 2)?));
+    sizes.max()
 }
 
 /// Every frame is decoded at the image's full size, or its own if that's bigger.
@@ -130,8 +123,9 @@ fn gif(bytes: &[u8]) -> Option<u64> {
 
 /// Every frame is decoded at the image's full size.
 fn webp(bytes: &[u8]) -> Option<u64> {
-    let (mut at, mut frames, mut largest) = (12, 0_u64, None);
-    while let Some(name) = bytes.get(at..at + 4) {
+    let (mut at, mut frames, mut largest) = (12_usize, 0_u64, None);
+    // A chunk's length can be almost as big as `usize` is in browsers.
+    while let Some(name) = at.checked_add(4).and_then(|end| bytes.get(at..end)) {
         let data = at + 8;
         let one_more = |number: Option<u32>| Some(number? + 1);
         let size = match name {
@@ -238,12 +232,12 @@ mod tests {
         large.resize(MOST_BYTES + 1, 0);
         assert_eq!(check_image(&large), Err(Bytes));
 
-        // Another segment comes first, then the height and the width.
+        // Another segment comes first. After the height and the width, it has one component.
         let jpeg = |height: [u8; 2]| {
             let start = [
                 0xff, 0xd8, 0xff, 0xe0, 0, 4, 0xff, 0xc0, 0xff, 0xff, 0xc2, 0, 11, 8,
             ];
-            [&start[..], &height, &[0, 9]].concat()
+            [&start[..], &height, &[0, 9, 1]].concat()
         };
         assert_eq!(check_image(&jpeg([0, 9])), Ok(ImageKind::Jpeg));
         assert_eq!(check_image(&jpeg([0xff, 0xff])), Err(Pixels));
@@ -285,6 +279,35 @@ mod tests {
                 check_image(&whole[..end]).ok();
             }
         }
+    }
+
+    #[test]
+    fn a_jpegs_largest_size_counts_wherever_its_header_is() {
+        // Its length, 8 bits per color, the height and the width, and one component.
+        let size = |marker, side: u16| {
+            let side = side.to_be_bytes();
+            let start = [0xff, marker, 0, 11, 8];
+            [&start[..], &side, &side, &[1, 1, 0x11, 0]].concat()
+        };
+        let jpeg = |parts: &[&[u8]]| [&[0xff, 0xd8][..], &parts.concat()].concat();
+        // Decoders skip `FF 00`. Followed as a segment, it leads to the small header.
+        let trick = |large: Vec<u8>| jpeg(&[&[0xff, 0, 0, 15], &large, &size(0xc0, 9)]);
+        assert_eq!(
+            check_image(&trick(size(0xc0, 9000))),
+            Err(ImageError::Pixels)
+        );
+        for marker in [0xc0, 0xc1, 0xc2] {
+            // Ordinary files, with an Exif thumbnail that has its own size.
+            let exif = |side| [&[0xff, 0xe1, 0, 15][..], &size(0xc0, side)].concat();
+            let photo = jpeg(&[&exif(160), &size(marker, 4000)]);
+            assert_eq!(check_image(&photo), Ok(ImageKind::Jpeg));
+            let photo = jpeg(&[&exif(160), &size(marker, 9000)]);
+            assert_eq!(check_image(&photo), Err(ImageError::Pixels));
+        }
+        // Its length is for two components, but it has one.
+        let mut invalid = size(0xc0, 9);
+        invalid[3] = 14;
+        assert_eq!(check_image(&jpeg(&[&invalid])), Err(ImageError::Kind));
     }
 
     #[test]
