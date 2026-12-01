@@ -377,3 +377,13 @@ Agents and branches (all start from `try/math`):
 - Tests never run the real `claude`: under `cfg(test)`, `claude::search_path` is empty. `terminal::tests::fake_terminal` uses a script in a temporary folder.
 - Choices: C1 to C11 in `decisions.md`, and P17 is replaced. New crates: `alacritty_terminal` and `portable-pty`, only on the Mac.
 - Not verified: the real Claude Code, and anything on screen or in a browser.
+
+## coder · try/phase-4 · context and asking (Phase 4 Task 2)
+
+- C, or "Ask Claude" in the paper's new menu, opens a composer under the selected text. A short answer comes in a card under the passage, and is saved. A long question goes to the terminal, and the passage gets a marker. In the browser, both open the panel, which says "Claude Code needs the Mac app".
+- `CLAUDE.md`, `notes.md` and `qa-history.md` are written before Claude Code starts, and the last two again after each save (`crates/store/src/context.rs`). The first start in a project asks for a summary (`claude::first_prompt`).
+- New: `ask.rs` (sending, cards and markers) and `composer.rs` (the composer and the menu). `session::run` runs a program without a terminal, and `claude::Asker` uses it. `Annotation` has `question`, and `ProjectDoc` has `answer` and `is_saved`.
+- `Reader::open_panel` and `Terminal::open` take a question. `Reader::stop_terminal` is now `stop_claude`, and also stops short questions. `PaperView` tells `Reader` what it needs with `AskEvent`. `disk::put` never follows a link.
+- Tests never run the real `claude`: `ask::tests::fake_asker` uses a script in a temporary folder.
+- Choices: C12 to C21 in `decisions.md`. No crates were added.
+- Not verified: the real Claude Code, and anything on screen or in a browser.

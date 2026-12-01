@@ -3,7 +3,8 @@
 A local, native macOS reader for arXiv papers, written in Rust with [gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui).
 Import an arXiv paper, and it opens as a project in a clean reading column. It is fetched once, saved
 as a Markdown file, and opens instantly from disk after that. No server, no account: the app itself
-only contacts arXiv. Claude Code, which contacts Anthropic, starts only when you open its panel.
+only contacts arXiv. Claude Code, which contacts Anthropic, runs only when you open its panel or ask
+a question.
 
 ## Build
 
@@ -82,11 +83,26 @@ notes are saved in the paper's project a second after each change. ⌘/ shows th
 | ⌥1 / ⌥2 | Highlighter / underliner tool: every selection is marked as soon as you let go |
 | ⌃⌘1 … ⌃⌘5 | Yellow, green, blue, pink, purple (the selected mark and the next one) |
 | ⌃⌘N, N or A | Write a note on the selection (highlighted first) or the selected mark |
+| C, or right-click and **Ask Claude** | Ask Claude about the selection (see below) |
 | Return or ⌘↩ / Esc | Save / cancel the note |
 | Select highlighted text or click a mark, then ⌫ or **Unhighlight** | Remove the highlight or underline (⌘Z brings it back) |
 | ⇧⌘N | Show or hide the Notes panel (every mark, in reading order; click one to go there) |
 | ⌃⇧H | Show or hide all marks |
 | Esc | Close the sheet, stop the tool, then clear the selection |
+
+### Asking Claude
+
+Select text, press C, and type a question. Return sends it, and Esc closes the box. The passage is
+highlighted, and the question is saved before Claude gets it. ⌘Z takes back the question and its
+answer, and Unhighlight deletes them.
+
+- **Short:** the answer, about 3 sentences, is in a card under the passage, and is saved. Claude
+  can only read files for this. If it fails, the card says why and has **Retry**. A question that
+  had no answer when the project closed has it too.
+- **Long:** the question goes to Claude Code in the panel. If that's running, the question is only
+  pasted, so press Return to send it. Click the `>_` marker at the end of the passage to open the
+  panel. If the question didn't arrive, use **Send again** in the Notes panel (⇧⌘N). The answer
+  stays in the terminal.
 
 ### Claude Code
 
@@ -95,6 +111,14 @@ first time, it starts [Claude Code](https://code.claude.com/docs/en/setup) in th
 In a project where the app has started it before, it goes on with the last conversation. It keeps
 running while the panel is closed, and stops when you close the project. If it exits, "Restart"
 starts it again. A project always opens with the panel closed.
+
+Before it starts, the app writes three files in the project's folder:
+- `CLAUDE.md` tells Claude Code where the paper and the other files are, and to start with a
+  summary. The app writes it only if there isn't one, so you can change it.
+- `notes.md` has your marks and notes, and `qa-history.md` has your questions and the short
+  answers. The app also writes both again with each save, so don't edit them.
+
+The first start in a project asks for that summary.
 
 Claude Code doesn't read instruction files (such as `CLAUDE.md`) from the folders between your home
 folder and the project. Skills in those folders still load.
@@ -125,7 +149,8 @@ The navbar, Home and its dialogs are plain HTML on the web (normal text fields: 
 editing all work as in any page), and gpui draws the paper. Differences on the web:
 - Some browsers keep ⌘N for a new window. There's no "Show in Finder", and "Move to Trash" uses a
   `trash/` area in the browser's storage.
-- The panel says "Claude Code needs the Mac app".
+- The panel says "Claude Code needs the Mac app", and asking Claude opens it. No files are written
+  for Claude Code. Saved answers are shown.
 - arXiv's metadata API doesn't allow browser requests (no CORS header), so the title, authors,
   abstract and version are read from the paper's HTML page. Categories and dates aren't shown.
 - The cache is the browser's IndexedDB (database `cache`): papers, raw HTML and figure bytes.
@@ -151,8 +176,10 @@ cache/v1/
   papers/2402.08954v1/figures/*.png   figures, downloaded once
   projects/<id>/project.json          name, description, when it was last opened, size,
                                       and whether Claude Code was started
-  projects/<id>/document.json         your marks and notes
+  projects/<id>/document.json         your marks, notes, questions and short answers
   projects/<id>/view.json             zoom, place in the paper, open panels, panel height
+  projects/<id>/CLAUDE.md, notes.md, qa-history.md
+                                      what Claude Code reads, made from the files above
   projects/<id>/papers/               the project's own copy of the paper's files
 ```
 
