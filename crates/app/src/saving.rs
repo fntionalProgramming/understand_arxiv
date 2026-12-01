@@ -6,7 +6,7 @@ use gpui::{App, Context, Entity, Subscription, Task, prelude::*};
 use project::{ProjectDoc, ViewState};
 use store::{Project, Store, StoreError, WorkStamp};
 
-/// How long after the last edit the project is saved.
+/// How long after an edit the project is saved, at the latest.
 const AUTOSAVE: Duration = Duration::from_secs(1);
 /// How long after each failure in a row the next try comes; the last one repeats.
 const RETRIES: [Duration; 3] = [
@@ -141,7 +141,8 @@ impl OpenProject {
     fn changed(&mut self, cx: &mut Context<Self>) {
         let doc = self.doc.read(cx);
         let edited = std::mem::replace(&mut self.seen, doc.version()) != doc.version();
-        if edited && doc.is_dirty() {
+        // Another edit doesn't start the wait again, so typing without a pause is saved too.
+        if edited && doc.is_dirty() && self.timer.is_none() {
             self.save_after(AUTOSAVE, cx);
         }
         cx.notify();
@@ -434,6 +435,20 @@ pub mod tests {
         wait(cx, 2);
         assert_eq!(status(&project, cx), Status::Idle);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn editing_without_a_pause_is_saved_every_second(cx: &mut TestAppContext) {
+        let (store, project) = new_project("steady");
+        let project = cx.new(|cx| OpenProject::new(project, store.clone(), cx));
+        for _ in 0..4 {
+            edit(&project, cx);
+            cx.executor().advance_clock(Duration::from_millis(600));
+            cx.run_until_parked();
+        }
+        let (memory, disk) = counts(&project, cx);
+        assert!(memory == 4 && disk >= 2, "{disk} of {memory} edits saved");
+        fs::remove_dir_all(store.cache().root()).unwrap();
     }
 
     #[gpui::test]

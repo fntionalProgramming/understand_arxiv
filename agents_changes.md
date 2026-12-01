@@ -356,6 +356,6 @@ Agents and branches (all start from `try/math`):
 - New crate `crates/project` (`ProjectDoc` and what the three JSON files hold). New `crates/store/src/projects.rs` (create, list, read, rename and edit, duplicate, size, Trash and restore) and `crates/app/src/saving.rs` (`OpenProject`, which does one read or write at a time). `Reader::leave(Next)` is the only way to close a project.
 - `PaperView` no longer has `annotations`: it reads and changes an `Entity<ProjectDoc>`. Notes change with each key typed (S6).
 - The app calls the web page through `arxivSave`, `arxivAsk` and `arxivDownload`, and the page calls `save` and `choose`. Task 2 replaces them (P2).
-- Choices: S1 to S16 in `decisions.md`; P7, P9, P10 and P14 updated. No crate is new to the tree (S16).
+- Choices: S1 to S17 in `decisions.md`; P7, P9, P10 and P14 updated. No crate is new to the tree (S16).
 - Not built, because they're Task 2: home, create dialog, card menu and the new bar. Nothing calls `projects`, `duplicate_project`, `trash_project`, `restore_project` or `project_folder` yet.
 - Not verified: the real Trash and moving a project back out of it, the dialogs and the save panel on screen, the note field by hand, anything in a browser (saving, conflicts between two tabs, the warning before leaving, the download), and VoiceOver.

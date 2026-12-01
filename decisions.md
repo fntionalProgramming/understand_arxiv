@@ -49,6 +49,7 @@ P1 to P21 below still apply. These are the choices they left open.
 | S14 | In the browser, a write counts only when its transaction is complete, because the storage can still be full after the request worked. "Saved" and the moves to `trash/` need this | The request's success, as before | `committed` in `browser.rs` |
 | S15 | Only `Store::open_default` uses the real Trash. A store in any other folder, as in the tests, uses `trash/` | A setting for tests: one could forget it | `Store::system_trash` |
 | S16 | `tokio` (its lock, which needs no runtime) and `objc2-foundation` (the Trash) are new dependencies of `store`. Both were already in the tree, at the same versions | Our own lock; the `trash` crate | Remove them with S4 and P9 |
+| S17 | A save comes at most 1 s after the first unsaved edit, and more edits don't put it off. During retries, an edit waits for the next try | Waiting for 1 s without edits, as 2.5 says ("debounced"): typing a long note without a pause would never be saved, which breaks criterion 7 | Remove `self.timer.is_none()` in `OpenProject::changed` |
 
 ## 2026-11-30: citation links, preview and clicks (`try/phase-1`)
 
@@ -211,6 +212,8 @@ Each phase updates its rows if the build shows something different.
 - **Undo:** `paper_view::bind_keys`.
 
 ### A2. Annotations live in memory only, with no undo
+**Replaced by P16: they're saved and can be undone. A3's delete without asking stays.**
+
 - **Chose:** marks and notes last until another paper opens or the app quits. Nothing is written to
   the paper's `.md` or the cache, and there's no undo, as you asked.
 - **Why:** your call for this round. The model already uses the spec's anchors
