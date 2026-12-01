@@ -14,8 +14,7 @@ use gpui::{
 /// Styles for byte ranges, sorted and without overlaps.
 pub type Styles = Vec<(Range<usize>, HighlightStyle)>;
 
-/// A laid out text. Apart from drawing, it's only for text that is one line before it's wrapped,
-/// as all text in the paper is. Where its chars are is known once it's drawn.
+/// A laid out text. Where its chars are is known once it's drawn.
 #[derive(Clone)]
 pub struct ScaledText(Rc<Placed>);
 
@@ -104,19 +103,34 @@ impl ScaledText {
 
     /// The byte at a position, or else the nearest one on its line.
     pub fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
-        let position = position - self.bounds().origin;
-        match self.0.lines.first() {
-            Some(line) if position.y >= px(0.) => {
-                line.index_for_position(position, self.line_height())
-            }
-            _ => Err(0),
-        }
+        let mut position = position - self.bounds().origin;
+        let lines = self.lines();
+        let Some((line, start, top)) = lines.take_while(|line| position.y >= line.2).last() else {
+            return Err(0);
+        };
+        position.y -= top;
+        let index = line.index_for_position(position, self.line_height());
+        index.map(|ix| start + ix).map_err(|ix| start + ix)
     }
 
     pub fn position_for_index(&self, index: usize) -> Option<Point<Pixels>> {
-        let line = self.0.lines.first()?;
-        let position = line.position_for_index(index, self.line_height())?;
+        let mut lines = self.lines();
+        let (line, start, top) = lines.find(|(line, start, _)| index <= start + line.len())?;
+        let mut position =
+            line.position_for_index(index.checked_sub(start)?, self.line_height())?;
+        position.y += top;
         Some(self.bounds().origin + position)
+    }
+
+    /// Each line of the source text, with its first byte and how far down it is.
+    fn lines(&self) -> impl Iterator<Item = (&WrappedLine, usize, Pixels)> {
+        let (mut start, mut top) = (0, px(0.));
+        self.0.lines.iter().map(move |line| {
+            let found = (line, start, top);
+            start += line.len() + 1;
+            top += line.size(self.line_height()).height;
+            found
+        })
     }
 
     pub fn bounds(&self) -> Bounds<Pixels> {

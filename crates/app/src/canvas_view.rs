@@ -9,14 +9,15 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Context, DispatchPhase, Entity, Focusable, Hitbox,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Role, ScrollEvent, Task,
-    Window, canvas, div, prelude::*, px, size,
+    AnyElement, App, AvailableSpace, Bounds, Context, DispatchPhase, Div, Entity, Focusable,
+    Hitbox, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Role, ScrollEvent,
+    Task, Window, canvas, div, prelude::*, px, size,
 };
-use project::{Camera, Index, Mode, Object, Point, Rect, Rows, Size};
+use project::{Camera, Index, Item, Mode, Object, Point, Rect, Rows, Size};
 use web_time::Instant;
 
 use crate::{
+    canvas_items::{Editor, Tool},
     canvas_notes::Drawn,
     composer::TextEnd,
     jump::{Above, Held, left},
@@ -65,7 +66,12 @@ pub struct Board {
     rest: Option<Task<()>>,
     /// Space is held: dragging pans.
     pub space: bool,
-    gesture: Option<Gesture>,
+    pub gesture: Option<Gesture>,
+    /// What the next click places.
+    pub tool: Option<Tool>,
+    /// The selected item.
+    pub item: Option<u64>,
+    pub editor: Option<Editor>,
     /// Where each jump to a reference started, the latest one last.
     pub places: Vec<Camera>,
     /// The area and the view that the camera was last kept in.
@@ -76,9 +82,21 @@ pub struct Board {
 }
 
 /// What the held mouse button does.
-enum Gesture {
+pub enum Gesture {
     /// The pointer was here last.
     Pan(gpui::Point<Pixels>),
+    /// `bounds` is where the item is now. It's saved when the button is released. `grabbed` is
+    /// how far the pointer is from its top left corner, or from its bottom right one to resize.
+    Move {
+        id: u64,
+        bounds: Rect,
+        grabbed: Point,
+    },
+    Resize {
+        id: u64,
+        bounds: Rect,
+        grabbed: Point,
+    },
 }
 
 /// A place to put in the middle of the view.
@@ -112,6 +130,9 @@ impl Default for Board {
             rest: None,
             space: false,
             gesture: None,
+            tool: None,
+            item: None,
+            editor: None,
             places: Vec::new(),
             kept_in: None,
             opened: Instant::now(),
@@ -200,6 +221,31 @@ impl Board {
     fn area(&self) -> Option<Rect> {
         let others = self.index.as_ref().and_then(Index::bounds);
         Some(project::area(self.paper()?, others, self.view_size()))
+    }
+
+    /// Where an item is now, also while it's dragged.
+    pub fn bounds(&self, item: &Item) -> Rect {
+        match self.gesture {
+            Some(Gesture::Move { id, bounds, .. } | Gesture::Resize { id, bounds, .. })
+                if id == item.id =>
+            {
+                bounds
+            }
+            _ => item.bounds,
+        }
+    }
+
+    /// Where a point in the window is on the canvas.
+    pub fn to_doc(&self, point: gpui::Point<Pixels>) -> Point {
+        self.camera.to_doc(self.in_view(point))
+    }
+
+    /// An element that's as wide as this box and in the same place.
+    pub fn place(&self, Rect { x, y, width, .. }: Rect) -> Div {
+        // Each one is placed on its own, so that rounding doesn't add up.
+        let Point { x, y } = self.camera.to_screen(Point { x, y });
+        let width = px(width * self.camera.scale);
+        div().absolute().left(px(x)).top(px(y)).w(width)
     }
 
     /// The same box, inside the canvas's limits.
@@ -307,6 +353,11 @@ impl Board {
             self.kept_in = None;
         }
         let Some(area) = self.area() else { return };
+        if let Some((_, old)) = self.kept_in {
+            // What's in the middle stays there.
+            self.camera.offset.x += (old.width - view.width) / 2. / self.camera.scale;
+            self.camera.offset.y += (old.height - view.height) / 2. / self.camera.scale;
+        }
         if self.kept_in != Some((area, view)) {
             self.kept_in = Some((area, view));
             self.returning = None;
@@ -327,6 +378,8 @@ impl PaperView {
             return;
         }
         self.cites.text_moved(cx);
+        self.board.tool = None;
+        self.board.gesture = None;
         match mode {
             Mode::Canvas => self.open_canvas(cx),
             Mode::Focus => self.close_canvas(),
@@ -435,7 +488,7 @@ impl PaperView {
         self.fit(all, cx);
     }
 
-    /// ⇧2: the selected text, or the selected mark with its note.
+    /// ⇧2: the selected item or text, or the selected mark with its note.
     pub fn fit_selection(&mut self, _: &FitSelection, _: &mut Window, cx: &mut Context<Self>) {
         let selected = self.selection_bounds(cx);
         self.fit(selected, cx);
@@ -453,6 +506,10 @@ impl PaperView {
 
     /// Where what's selected is. For text, that's its blocks.
     fn selection_bounds(&self, cx: &App) -> Option<Rect> {
+        let item = self.board.item.and_then(|id| self.doc.read(cx).item(id));
+        if let Some(item) = item {
+            return Some(item.bounds);
+        }
         let mark = self
             .selected
             .and_then(|id| self.doc.read(cx).annotation(id));
@@ -478,7 +535,9 @@ impl PaperView {
             self.board.notes = self.note_rects(cx);
             let notes = self.board.notes.iter();
             let notes = notes.map(|(id, rect)| (Object::Annotation(*id), *rect));
-            self.board.index = Some(Index::new(notes));
+            let items = self.doc.read(cx).items().iter();
+            let items = items.map(|item| (Object::Item(item.id), self.board.bounds(item)));
+            self.board.index = Some(Index::new(notes.chain(items)));
         }
     }
 
@@ -544,13 +603,7 @@ impl PaperView {
             return loading(theme).into_any_element();
         };
         let z = |length: f32| px(length * camera.scale);
-        let place = |rect: Rect| {
-            let Point { x, y } = camera.to_screen(Point {
-                x: rect.x,
-                y: rect.y,
-            });
-            div().absolute().left(px(x)).top(px(y)).w(z(rect.width))
-        };
+        let place = |rect: Rect| self.board.place(rect);
         let frame = paper.grown(MARGIN_AROUND);
         let frame = place(frame)
             .debug_selector(|| "paper-frame".into())
@@ -583,7 +636,8 @@ impl PaperView {
                     let rect = *self.board.notes.get(&id)?;
                     self.draw_note(id, place(rect), rect.height, window, cx)
                 }
-                Object::Item(_) | Object::Arrow(_) => None,
+                Object::Item(id) => self.draw_item(id, window, cx),
+                Object::Arrow(_) => None,
             });
         let objects: Vec<_> = objects.collect();
         board
@@ -595,18 +649,18 @@ impl PaperView {
     }
 }
 
-/// Panning. Like zooming, this listens before everything else on the canvas.
+/// Panning, placing and dragging items. Like zooming, this listens before everything else on the canvas.
 pub fn gestures(view: &Entity<PaperView>, area: Hitbox, window: &mut Window) {
     let this = view.clone();
     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
         if phase == DispatchPhase::Capture && area.should_handle_scroll(window) {
-            this.update(cx, |this, cx| this.start_pan(event, window, cx));
+            this.update(cx, |this, cx| this.press_canvas(event, window, cx));
         }
     });
     let this = view.clone();
-    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
         if phase == DispatchPhase::Capture {
-            this.update(cx, |this, cx| this.drag_on_canvas(event, cx));
+            this.update(cx, |this, cx| this.drag_on_canvas(event, window, cx));
         }
     });
     let this = view.clone();
@@ -618,8 +672,14 @@ pub fn gestures(view: &Entity<PaperView>, area: Hitbox, window: &mut Window) {
 }
 
 impl PaperView {
-    /// A middle-mouse drag, or a drag while Space is held.
-    fn start_pan(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// Starts panning with the middle button, or while Space is held, or else places what the
+    /// tool makes.
+    fn press_canvas(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let pan = match event.button {
             MouseButton::Middle => true,
             MouseButton::Left => self.board.space,
@@ -631,6 +691,12 @@ impl PaperView {
             window.focus(&self.focus_handle(cx), cx);
             cx.stop_propagation();
             cx.notify();
+        } else if event.button == MouseButton::Left
+            && self.board.is_ready()
+            && let Some(tool) = self.board.tool
+        {
+            self.place_item(tool, self.board.to_doc(event.position), window, cx);
+            cx.stop_propagation();
         }
     }
 
@@ -642,7 +708,7 @@ impl PaperView {
         }
     }
 
-    fn drag_on_canvas(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    fn drag_on_canvas(&mut self, event: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
         if self.board.gesture.is_none() {
             return;
         }
@@ -655,6 +721,36 @@ impl PaperView {
                 let by = event.position - std::mem::replace(last, event.position);
                 self.board.pan(by);
             }
+            &mut Some(Gesture::Move {
+                id,
+                bounds,
+                grabbed,
+            }) => {
+                let Point { x, y } = self.board.to_doc(event.position);
+                let (x, y) = (x - grabbed.x, y - grabbed.y);
+                let bounds = self.board.kept(Rect { x, y, ..bounds });
+                self.board.gesture = Some(Gesture::Move {
+                    id,
+                    bounds,
+                    grabbed,
+                });
+                self.board.moved = true;
+            }
+            &mut Some(Gesture::Resize {
+                id,
+                bounds,
+                grabbed,
+            }) => {
+                let Point { x, y } = self.board.to_doc(event.position);
+                let (x, y) = (x - grabbed.x, y - grabbed.y);
+                let bounds = self.resized(id, bounds, Point { x, y }, window, cx);
+                self.board.gesture = Some(Gesture::Resize {
+                    id,
+                    bounds,
+                    grabbed,
+                });
+                self.board.moved = true;
+            }
             None => {}
         }
         cx.stop_propagation();
@@ -664,6 +760,10 @@ impl PaperView {
     fn end_gesture(&mut self, cx: &mut Context<Self>) {
         match self.board.gesture.take() {
             Some(Gesture::Pan(_)) => self.release_canvas(cx),
+            Some(Gesture::Move { id, bounds, .. } | Gesture::Resize { id, bounds, .. }) => {
+                self.board.moved = true;
+                self.set_bounds(id, bounds, cx);
+            }
             None => return,
         }
         cx.stop_propagation();

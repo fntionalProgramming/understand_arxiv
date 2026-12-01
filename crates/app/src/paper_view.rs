@@ -710,6 +710,10 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("⌘[", "Back to the text, then Home"),
     ("Space / ⇧Space", "Page down / up"),
     ("Space-drag or middle-button drag", "Move the canvas"),
+    (
+        "Double-click, then Esc",
+        "Edit a text on the canvas, then stop",
+    ),
     ("⇧1 / ⇧2", "Show all of the canvas / what's selected on it"),
     ("Esc", "Stop the tool, then clear the selection"),
 ];
@@ -719,6 +723,8 @@ const SHORTCUTS: &[(&str, &str)] = &[
 /// Hypothesis (single keys on a selection, ⌃⇧H), Zotero (⌥1/⌥2 tools).
 pub fn bind_keys(cx: &mut App) {
     let (paper, canvas) = (Some("PaperView"), Some("Canvas"));
+    // The text of an item on the canvas.
+    let item = Some("CanvasText");
     cx.bind_keys([
         KeyBinding::new("cmd-c", CopySelection, paper),
         KeyBinding::new("escape", ClearSelection, paper),
@@ -737,6 +743,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("delete", DeleteAnnotation, paper),
         KeyBinding::new("cmd-z", Undo, paper),
         KeyBinding::new("shift-cmd-z", Redo, paper),
+        KeyBinding::new("cmd-z", Undo, item),
+        KeyBinding::new("shift-cmd-z", Redo, item),
         KeyBinding::new("ctrl-shift-h", ToggleMarks, paper),
         KeyBinding::new("ctrl-cmd-n", AddNote, paper),
         KeyBinding::new("n", AddNote, paper),
@@ -756,7 +764,7 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// A mark colour: semi-transparent, so text reads through it in light and dark mode.
-fn color_hsla(color: Color) -> gpui::Hsla {
+pub(crate) fn color_hsla(color: Color) -> gpui::Hsla {
     let rgb = match color {
         Color::Yellow => 0xffd60a,
         Color::Green => 0x34c759,
@@ -1119,6 +1127,7 @@ impl PaperView {
         let field = self.note_field.as_ref();
         field.is_some_and(|(field, _)| field.focus_handle(cx).is_focused(window))
             || self.is_composing(window, cx)
+            || self.is_editing_item(window, cx)
     }
 
     /// Selects a mark and scrolls its text into view.
@@ -1315,6 +1324,7 @@ impl PaperView {
     /// The text position under a mouse press, if the press is on selectable text.
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        self.board.item = None;
         let jump = self
             .cites
             .pressed(event.button, event.click_count, event.position, cx);
@@ -1424,9 +1434,11 @@ impl PaperView {
             && self.asks.composer.take().is_none()
             && !std::mem::take(&mut self.shortcuts_open)
             && self.tool.take().is_none()
+            && self.board.tool.take().is_none()
         {
             self.selection = None;
             self.selected = None;
+            self.board.item = None;
         }
         cx.notify();
     }
@@ -1446,6 +1458,9 @@ impl PaperView {
     }
 
     fn delete_annotation(&mut self, _: &DeleteAnnotation, _: &mut Window, cx: &mut Context<Self>) {
+        if self.board.is_open() && self.delete_selected_item(cx) {
+            return;
+        }
         // Deleting a mark is routine and can be undone, so no confirmation.
         let ids: Vec<u64> = self.marks_to_delete(cx).iter().map(|a| a.id).collect();
         for &id in &ids {
@@ -1467,6 +1482,11 @@ impl PaperView {
 
     /// What the toolbar says to do next, for where the reader is.
     fn hint(&self) -> &'static str {
+        if self.board.is_open() && self.board.tool.is_some() {
+            return "Click where it goes · Esc to stop";
+        } else if self.board.is_open() && self.board.item.is_some() {
+            return "Drag to move · Double-click text to edit it";
+        }
         match (self.tool, self.selection.is_some(), self.selected.is_some()) {
             (Some(Mark::Highlight), ..) => "Highlighter on · Esc to stop",
             (Some(Mark::Underline), ..) => "Underliner on · Esc to stop",
@@ -1929,131 +1949,112 @@ impl Render for PaperView {
         let theme = Theme::for_window(window);
         let top = self.board.top_item().unwrap_or_else(|| self.top_item());
         let contents = contents::panel(&self.contents, self.contents_open, top, theme, cx);
+        let area = div()
+            .id("paper-area")
+            .when(self.cites.pointing(), |area| area.cursor_pointer())
+            .on_hover(cx.listener(|view, over: &bool, _, cx| {
+                if !*over {
+                    view.cites.reset(cx);
+                }
+            }))
+            .on_scroll(cx.listener(Self::wheel))
+            .key_context(match open {
+                true => "PaperView Canvas",
+                false => "PaperView",
+            })
+            .when(open && self.board.space, |area| area.cursor_grab())
+            .when(self.board.tool.is_some(), |area| area.cursor_crosshair())
+            .when(self.board.is_panning(), |area| area.cursor_grabbing())
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                view.hold_space(event.keystroke.key == "space", cx);
+            }))
+            .on_key_up(cx.listener(|view, event: &KeyUpEvent, _, cx| {
+                if event.keystroke.key == "space" {
+                    view.hold_space(false, cx);
+                }
+            }))
+            .on_action(cx.listener(Self::fit_all))
+            .on_action(cx.listener(Self::fit_selection))
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::copy_selection))
+            .on_action(cx.listener(Self::clear_selection))
+            .on_action(cx.listener(Self::delete_annotation))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
+            .on_action(cx.listener(|v, _: &Highlight, _, cx| v.mark(Mark::Highlight, cx)))
+            .on_action(cx.listener(|v, _: &Underline, _, cx| v.mark(Mark::Underline, cx)))
+            .on_action(
+                cx.listener(|v, _: &HighlighterTool, _, cx| v.toggle_tool(Mark::Highlight, cx)),
+            )
+            .on_action(
+                cx.listener(|v, _: &UnderlinerTool, _, cx| v.toggle_tool(Mark::Underline, cx)),
+            )
+            .on_action(cx.listener(|v, _: &Color1, _, cx| v.set_color(Color::ALL[0], cx)))
+            .on_action(cx.listener(|v, _: &Color2, _, cx| v.set_color(Color::ALL[1], cx)))
+            .on_action(cx.listener(|v, _: &Color3, _, cx| v.set_color(Color::ALL[2], cx)))
+            .on_action(cx.listener(|v, _: &Color4, _, cx| v.set_color(Color::ALL[3], cx)))
+            .on_action(cx.listener(|v, _: &Color5, _, cx| v.set_color(Color::ALL[4], cx)))
+            .on_action(cx.listener(Self::add_note))
+            .on_action(cx.listener(Self::open_composer))
+            .on_action(cx.listener(|v, _: &ToggleShortcuts, _, cx| {
+                v.shortcuts_open = !v.shortcuts_open;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|v, _: &ToggleMode, _, cx| v.toggle_mode(cx)))
+            .on_action(cx.listener(|v, _: &ToggleNotes, _, cx| {
+                v.notes_open = !v.notes_open;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|v, _: &ToggleMarks, _, cx| {
+                v.show_marks = !v.show_marks;
+                v.update_cards(cx);
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::press))
+            // A right press ends a preview and a pending open, and opens the
+            // menu for selected text or a selected highlight.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                    view.cites
+                        .pressed(event.button, event.click_count, event.position, cx);
+                    if view.passage_to_ask(cx).is_some() {
+                        window.focus(&view.focus, cx);
+                        view.asks.menu = Some(event.position);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(Self::drag))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::release))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::release))
+            .relative()
+            .when(self.shortcuts_open, |area| {
+                area.child(shortcut_sheet(theme))
+            })
+            .children(self.cites.preview(theme))
+            .size_full()
+            .child(area)
+            .children(measure)
+            .child(paper)
+            .children(self.back_pill(theme, cx));
+        let area = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(area)
+            .children(self.item_editor(window, cx))
+            .children(open.then(|| self.canvas_tools(theme, cx)));
+        let column = div().flex_1().min_w_0().h_full().flex().flex_col();
+        let column = column.child(self.toolbar(theme, cx)).child(area);
         div()
             .size_full()
             .flex()
             .child(contents)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .child(self.toolbar(theme, cx))
-                    .child(
-                        div()
-                            .id("paper-area")
-                            .when(self.cites.pointing(), |area| area.cursor_pointer())
-                            .on_hover(cx.listener(|view, over: &bool, _, cx| {
-                                if !*over {
-                                    view.cites.reset(cx);
-                                }
-                            }))
-                            .on_scroll(cx.listener(Self::wheel))
-                            .key_context(match open {
-                                true => "PaperView Canvas",
-                                false => "PaperView",
-                            })
-                            .when(open && self.board.space, |area| area.cursor_grab())
-                            .when(self.board.is_panning(), |area| area.cursor_grabbing())
-                            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
-                                view.hold_space(event.keystroke.key == "space", cx);
-                            }))
-                            .on_key_up(cx.listener(|view, event: &KeyUpEvent, _, cx| {
-                                if event.keystroke.key == "space" {
-                                    view.hold_space(false, cx);
-                                }
-                            }))
-                            .on_action(cx.listener(Self::fit_all))
-                            .on_action(cx.listener(Self::fit_selection))
-                            .track_focus(&self.focus)
-                            .on_action(cx.listener(Self::copy_selection))
-                            .on_action(cx.listener(Self::clear_selection))
-                            .on_action(cx.listener(Self::delete_annotation))
-                            .on_action(cx.listener(Self::undo))
-                            .on_action(cx.listener(Self::redo))
-                            .on_action(
-                                cx.listener(|v, _: &Highlight, _, cx| v.mark(Mark::Highlight, cx)),
-                            )
-                            .on_action(
-                                cx.listener(|v, _: &Underline, _, cx| v.mark(Mark::Underline, cx)),
-                            )
-                            .on_action(cx.listener(|v, _: &HighlighterTool, _, cx| {
-                                v.toggle_tool(Mark::Highlight, cx)
-                            }))
-                            .on_action(cx.listener(|v, _: &UnderlinerTool, _, cx| {
-                                v.toggle_tool(Mark::Underline, cx)
-                            }))
-                            .on_action(
-                                cx.listener(|v, _: &Color1, _, cx| v.set_color(Color::ALL[0], cx)),
-                            )
-                            .on_action(
-                                cx.listener(|v, _: &Color2, _, cx| v.set_color(Color::ALL[1], cx)),
-                            )
-                            .on_action(
-                                cx.listener(|v, _: &Color3, _, cx| v.set_color(Color::ALL[2], cx)),
-                            )
-                            .on_action(
-                                cx.listener(|v, _: &Color4, _, cx| v.set_color(Color::ALL[3], cx)),
-                            )
-                            .on_action(
-                                cx.listener(|v, _: &Color5, _, cx| v.set_color(Color::ALL[4], cx)),
-                            )
-                            .on_action(cx.listener(Self::add_note))
-                            .on_action(cx.listener(Self::open_composer))
-                            .on_action(cx.listener(|v, _: &ToggleShortcuts, _, cx| {
-                                v.shortcuts_open = !v.shortcuts_open;
-                                cx.notify();
-                            }))
-                            .on_action(cx.listener(|v, _: &ToggleMode, _, cx| v.toggle_mode(cx)))
-                            .on_action(cx.listener(|v, _: &ToggleNotes, _, cx| {
-                                v.notes_open = !v.notes_open;
-                                cx.notify();
-                            }))
-                            .on_action(cx.listener(|v, _: &ToggleMarks, _, cx| {
-                                v.show_marks = !v.show_marks;
-                                v.update_cards(cx);
-                            }))
-                            .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
-                            .on_mouse_down(MouseButton::Middle, cx.listener(Self::press))
-                            // A right press ends a preview and a pending open, and opens the
-                            // menu for selected text or a selected highlight.
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(|view, event: &MouseDownEvent, window, cx| {
-                                    view.cites.pressed(
-                                        event.button,
-                                        event.click_count,
-                                        event.position,
-                                        cx,
-                                    );
-                                    if view.passage_to_ask(cx).is_some() {
-                                        window.focus(&view.focus, cx);
-                                        view.asks.menu = Some(event.position);
-                                        cx.notify();
-                                    }
-                                }),
-                            )
-                            .on_mouse_move(cx.listener(Self::drag))
-                            .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
-                            .on_mouse_up(MouseButton::Middle, cx.listener(Self::release))
-                            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
-                            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::release))
-                            .relative()
-                            .when(self.shortcuts_open, |area| {
-                                area.child(shortcut_sheet(theme))
-                            })
-                            .children(self.cites.preview(theme))
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .child(area)
-                            .children(measure)
-                            .child(paper)
-                            .children(self.back_pill(theme, cx)),
-                    ),
-            )
+            .child(column)
             .when(self.notes_open, |row| {
                 row.child(self.notes_panel(theme, cx))
             })
