@@ -8,6 +8,8 @@
 
 use std::{
     io::{self, Read, Write},
+    os::unix::process::CommandExt,
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex, PoisonError,
         mpsc::{self, Receiver, Sender},
@@ -198,13 +200,9 @@ impl Session {
             read(&mut reader, &grid, &change);
             at_end.send(()).ok();
         });
-        let stop = thread::spawn(move || {
-            exit.try_send(wait(child, &ended)).ok();
+        collect(child, end.clone(), ended, move |code| {
+            exit.try_send(code).ok();
         });
-        let mut sessions = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
-        sessions.retain(|(_, ended)| !ended.is_finished());
-        sessions.push((end.clone(), stop));
-        drop(sessions);
 
         let session = Self {
             term,
@@ -281,6 +279,82 @@ fn read(
     // Change this if a program ever leaves the grid behind.
     parser.stop_sync(&mut *term.lock());
     changed.try_send(()).ok();
+}
+
+/// Stops and collects the program on a thread of its own, once `ended` says so, and passes on
+/// its exit code. `end` is the other side of `ended`, for quitting.
+fn collect(
+    child: Box<dyn Child + Send + Sync>,
+    end: Sender<()>,
+    ended: Receiver<()>,
+    exited: impl FnOnce(u32) + Send + 'static,
+) {
+    let stop = thread::spawn(move || exited(wait(child, &ended)));
+    let mut sessions = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    sessions.retain(|(_, ended)| !ended.is_finished());
+    sessions.push((end, stop));
+}
+
+/// How much of each of a program's outputs [`run`] reads.
+const LIMIT: u64 = 0x4_0000;
+
+#[allow(dead_code)]
+/// What a program without a terminal wrote, up to [`LIMIT`], and its exit code.
+pub struct Output {
+    pub code: u32,
+    pub text: Vec<u8>,
+    pub errors: Vec<u8>,
+}
+
+#[allow(dead_code)]
+/// A program without a terminal. Dropping it stops the program, without waiting for that.
+pub struct Running {
+    pub output: async_channel::Receiver<Output>,
+    end: Sender<()>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.end.send(()).ok(); // It fails if the program has already ended.
+    }
+}
+
+/// Starts a program that gets this input and no terminal. A program that writes more than
+/// [`LIMIT`] is stopped. Each pipe has its own thread, so none can hold up another.
+#[allow(dead_code)] // Until short answers use it.
+pub fn run(mut command: Command, input: String) -> io::Result<Running> {
+    let (stdin, stdout, stderr) = (Stdio::piped(), Stdio::piped(), Stdio::piped());
+    command.stdin(stdin).stdout(stdout).stderr(stderr);
+    let mut child = command.process_group(0).spawn()?;
+    let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let (end, ended) = mpsc::channel();
+    let (exit, exited) = mpsc::channel();
+    collect(Box::new(child), end.clone(), ended, move |code| {
+        exit.send(code).ok();
+    });
+    let (send, output) = async_channel::bounded(1);
+    let (Some(mut stdin), Some(stdout), Some(stderr)) = pipes else {
+        return Err(io::ErrorKind::BrokenPipe.into()); // Never: all three were asked for.
+    };
+    thread::spawn(move || {
+        stdin.write_all(input.as_bytes()).ok(); // It fails if the program doesn't read it all.
+    });
+    let errors = thread::spawn(move || limited(stderr));
+    let at_end = end.clone();
+    thread::spawn(move || {
+        let text = limited(stdout);
+        at_end.send(()).ok();
+        let code = exited.recv().unwrap_or(1);
+        let errors = errors.join().unwrap_or_default();
+        send.try_send(Output { code, text, errors }).ok();
+    });
+    Ok(Running { output, end })
+}
+
+fn limited(pipe: impl Read) -> Vec<u8> {
+    let mut text = Vec::new();
+    pipe.take(LIMIT).read_to_end(&mut text).ok(); // What was read before an error is kept.
+    text
 }
 
 /// Waits until the program or the app ends the session, stops whatever is left of the program's
@@ -396,6 +470,25 @@ pub mod tests {
         while block_on(events.changed.recv()).is_ok() {}
         assert!(text(&session.term).starts_with("hello "));
         assert_eq!(block_on(events.exited.recv()), Ok(3));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_program_gets_all_its_input_and_its_output_is_limited() {
+        let run = |dir: &Path, input| run(Command::new(dir.join("claude")), input).unwrap();
+        let input = "x".repeat(200_000);
+        let dir = fake("run", "cat; echo no >&2; exit 3");
+        let program = run(&dir, input.clone());
+        let output = block_on(program.output.recv()).unwrap();
+        assert_eq!((output.code, output.errors), (3, b"no\n".to_vec()));
+        assert_eq!(output.text, input.as_bytes());
+
+        // It writes forever, and never reads.
+        let dir = fake("run", "exec yes");
+        let program = run(&dir, input);
+        let output = block_on(program.output.recv()).unwrap();
+        assert_eq!(output.text.len() as u64, LIMIT);
+        assert_ne!(output.code, 0);
         fs::remove_dir_all(dir).unwrap();
     }
 
