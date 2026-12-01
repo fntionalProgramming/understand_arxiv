@@ -6,6 +6,8 @@ mod citations;
 mod contents;
 mod formulas;
 mod history;
+#[allow(dead_code)] // Until the window shows it.
+mod home;
 #[allow(dead_code)] // Until the create dialog uses it.
 mod import_field;
 mod jump;

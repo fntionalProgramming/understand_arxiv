@@ -321,7 +321,7 @@ impl OpenProject {
 
 /// File work, away from the UI thread.
 #[cfg(not(target_family = "wasm"))]
-fn off_thread<T: Send + 'static>(
+pub fn off_thread<T: Send + 'static>(
     job: impl Future<Output = T> + Send + 'static,
     cx: &App,
 ) -> Task<T> {
@@ -330,7 +330,7 @@ fn off_thread<T: Send + 'static>(
 
 /// The browser's storage doesn't block.
 #[cfg(target_family = "wasm")]
-fn off_thread<F: Future>(job: F, _: &App) -> F {
+pub fn off_thread<F: Future>(job: F, _: &App) -> F {
     job
 }
 
