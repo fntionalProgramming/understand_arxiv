@@ -38,8 +38,8 @@ use gpui::{
 };
 
 use reader::{
-    Back, Bottom, LineDown, LineUp, NewProject, Next, PageDown, PageUp, Reader, Save, Target,
-    ToggleContents, TogglePanel, Top, ZoomIn, ZoomOut, ZoomReset,
+    Back, Bottom, LineDown, LineUp, NewProject, Next, PageDown, PageUp, Reader, Save, ShorterPanel,
+    TallerPanel, Target, ToggleContents, TogglePanel, Top, ZoomIn, ZoomOut, ZoomReset,
 };
 
 actions!(app, [Quit]);
@@ -88,6 +88,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-s", Save, None),
         KeyBinding::new("ctrl-`", TogglePanel, None),
+        KeyBinding::new("ctrl-up", TallerPanel, Some("Panel")),
+        KeyBinding::new("ctrl-down", ShorterPanel, Some("Panel")),
         KeyBinding::new("cmd-\\", ToggleContents, None),
         KeyBinding::new("cmd-=", ZoomIn, None),
         KeyBinding::new("cmd-+", ZoomIn, None),

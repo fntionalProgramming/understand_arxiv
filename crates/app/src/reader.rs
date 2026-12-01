@@ -6,8 +6,9 @@ use web_time::Instant;
 
 use arxiv::{ArxivId, Client};
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, Role,
-    SharedString, Subscription, Task, Window, actions, div, prelude::*, px, relative,
+    App, ClickEvent, Context, DragMoveEvent, Entity, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, Pixels, Role, SharedString, Subscription, Task, Window, actions, div, prelude::*,
+    px, relative,
 };
 use project::ViewState;
 use store::Store;
@@ -32,6 +33,8 @@ actions!(
         NewProject,
         Save,
         TogglePanel,
+        TallerPanel,
+        ShorterPanel,
         ToggleContents,
         ZoomIn,
         ZoomOut,
@@ -49,6 +52,11 @@ const PANEL_MIN_HEIGHT: Pixels = px(120.);
 /// Parts of the window's height.
 const PANEL_MAX_HEIGHT: f32 = 0.85;
 const PANEL_DEFAULT_HEIGHT: f32 = 0.3;
+/// How much ⌃↑ and ⌃↓ change the panel's height.
+const PANEL_STEP: Pixels = px(40.);
+
+/// What the user drags to resize the panel.
+struct PanelEdge;
 
 /// What the window shows. Canvas (the whiteboard) is designed for but not built in Phase 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -979,15 +987,55 @@ impl Reader {
         height.min(full * PANEL_MAX_HEIGHT).max(PANEL_MIN_HEIGHT)
     }
 
+    /// Changes only the panel. `None` is the default height.
+    fn set_panel_height(
+        &mut self,
+        height: Option<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.panel_height = height;
+        self.panel_height = height.map(|_| self.panel_height(window));
+        self.keep_view(cx);
+        cx.notify();
+    }
+
     /// Over the paper, not next to it.
     fn bottom_panel(
         &self,
         terminal: Entity<Terminal>,
         theme: Theme,
         window: &Window,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        let edge = div()
+            .id("panel-edge")
+            .debug_selector(|| "panel-edge".into())
+            .flex_none()
+            .h(px(6.))
+            .cursor_row_resize()
+            .on_drag(PanelEdge, |_, _, _, cx| cx.new(|_| gpui::Empty))
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                if event.click_count() == 2 {
+                    this.set_panel_height(None, window, cx);
+                }
+            }));
         div()
             .id("panel")
+            .key_context("Panel")
+            .on_action(cx.listener(|this, _: &TallerPanel, window, cx| {
+                this.set_panel_height(Some(this.panel_height(window) + PANEL_STEP), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShorterPanel, window, cx| {
+                this.set_panel_height(Some(this.panel_height(window) - PANEL_STEP), window, cx);
+            }))
+            // It also gets moves outside the panel.
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<PanelEdge>, window, cx| {
+                    let height = window.viewport_size().height - event.event.position.y;
+                    this.set_panel_height(Some(height), window, cx);
+                }),
+            )
             .debug_selector(|| "panel".into())
             .role(Role::Region)
             .aria_label("Claude Code")
@@ -1003,7 +1051,8 @@ impl Reader {
             .border_t_1()
             .border_color(theme.divider)
             .shadow_lg()
-            .child(div().flex_1().min_h_0().pt_2().child(terminal))
+            .child(edge)
+            .child(div().flex_1().min_h_0().child(terminal))
     }
 }
 
@@ -1059,7 +1108,7 @@ impl Render for Reader {
             }))
             .children(
                 (self.reserved.and(self.terminal.clone()))
-                    .map(|terminal| self.bottom_panel(terminal, theme, window)),
+                    .map(|terminal| self.bottom_panel(terminal, theme, window, cx)),
             )
     }
 }
@@ -1595,5 +1644,68 @@ mod tests {
         });
         assert!(reader.read_with(cx, |r, _| r.terminal.is_none()));
         let _ = std::fs::remove_dir_all(store.cache().root());
+    }
+
+    #[gpui::test]
+    fn resizing_the_panel_leaves_the_paper_as_it_is(cx: &mut TestAppContext) {
+        cx.update(crate::bind_keys);
+        let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));
+        let (reader, view, cx) = waiting_to_open(cx, store.clone());
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        reader.update(cx, |reader, cx| {
+            let new = |cx: &mut Context<Terminal>| Terminal::new(store, "none".into(), false, cx);
+            reader.terminal = Some(cx.new(new));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let paper = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            let text = cx.debug_bounds("text-0-0").unwrap();
+            (text, view.read_with(cx, |v, _| v.list.viewport_bounds()))
+        };
+        let height = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.debug_bounds("panel").unwrap().size.height
+        };
+        let closed = paper(cx);
+        cx.simulate_keystrokes("ctrl-`");
+        let open = paper(cx);
+        assert_eq!(height(cx), px(240.));
+        assert_eq!(open.1.size.height, closed.1.size.height - px(240.));
+
+        let none = gpui::Modifiers::none();
+        // Higher up, too high, lower down, and too low.
+        for (to, expected) in [(400., 400.), (0., 680.), (650., 150.), (790., 120.)] {
+            let edge = cx.debug_bounds("panel-edge").unwrap().center();
+            assert_eq!(cx.debug_bounds("panel-edge").unwrap().size.height, px(6.));
+            let to = gpui::point(edge.x, px(to));
+            cx.simulate_mouse_down(edge, MouseButton::Left, none);
+            cx.simulate_mouse_move(to, MouseButton::Left, none);
+            cx.simulate_mouse_move(to, MouseButton::Left, none);
+            cx.simulate_mouse_up(to, MouseButton::Left, none);
+            assert_eq!(height(cx), px(expected));
+            assert!(paper(cx) == open);
+        }
+        cx.simulate_keystrokes("ctrl-up ctrl-up ctrl-down");
+        assert_eq!(height(cx), px(160.));
+        let position = cx.debug_bounds("panel-edge").unwrap().center();
+        let (button, modifiers, click_count) = (MouseButton::Left, none, 2);
+        cx.simulate_event(gpui::MouseDownEvent {
+            button,
+            position,
+            modifiers,
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            button,
+            position,
+            modifiers,
+            click_count,
+        });
+        assert_eq!(height(cx), px(240.));
+        assert!(paper(cx) == open);
+        cx.simulate_keystrokes("ctrl-`");
+        assert!(paper(cx) == closed);
     }
 }
