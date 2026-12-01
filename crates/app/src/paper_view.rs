@@ -1808,6 +1808,12 @@ impl PaperView {
         }
     }
 
+    /// The zoom level that formulas are drawn at. The canvas doesn't draw any below 30 %.
+    pub fn formula_zoom(&self) -> Option<f32> {
+        let zoom = self.zoom_level();
+        (!self.board.is_open() || zoom >= canvas_view::BARS_BELOW).then_some(zoom)
+    }
+
     /// Zooms. What's at a point in the window (or else in the middle of the view) stays there.
     pub fn zoom_to(&mut self, scale: f32, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
         if self.board.is_open() {

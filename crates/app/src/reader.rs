@@ -125,8 +125,10 @@ pub struct Reader {
     /// The open paper's formulas, rendered again when the zoom or the light/dark appearance
     /// changes.
     formula_list: Arc<Vec<paper_view::FormulaRef>>,
-    /// The zoom level of the open paper, its formulas, and the navbar.
+    /// The zoom level of the open paper and the navbar.
     zoom: f32,
+    /// The zoom level of its formulas. `None` while they aren't drawn.
+    formula_zoom: Option<f32>,
     /// The mode of the open paper and the navbar.
     mode: Mode,
     /// The bottom panel's content, for the open project.
@@ -172,6 +174,7 @@ impl Reader {
             math: None,
             formula_list: Arc::default(),
             zoom: 1.,
+            formula_zoom: None,
             mode: Mode::Focus,
             terminal: None,
             reserved: None,
@@ -391,9 +394,13 @@ impl Reader {
                 let zoom = view.read(cx).zoom_level();
                 if this.zoom != zoom {
                     this.zoom = zoom;
+                    cx.notify();
+                }
+                let zoom = view.read(cx).formula_zoom();
+                if this.formula_zoom != zoom {
+                    this.formula_zoom = zoom;
                     // Rendered again at the new size, so formulas stay sharp.
                     this.render_math(ZOOM_PAUSE, window, cx);
-                    cx.notify();
                 }
             }),
             cx.subscribe_in(view, window, |this, _, event, window, cx| match event {
@@ -402,6 +409,7 @@ impl Reader {
             }),
         ]);
         self.zoom = view.read(cx).zoom_level();
+        self.formula_zoom = view.read(cx).formula_zoom();
         self.mode = view.read(cx).mode();
         self.project = Some(project);
     }
@@ -1039,14 +1047,18 @@ impl Reader {
 
     /// (Re)renders the open paper's formulas for the current zoom and text colour after a pause,
     /// replacing a render already under way. Cached per size and colour, so going back is
-    /// instant.
+    /// instant. While no formula is drawn, it's only done if the canvas is waiting for it.
     fn render_math(&mut self, pause: Duration, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.paper().cloned() else {
             self.math = None;
             return;
         };
+        if self.formula_zoom.is_none() && view.read(cx).board.is_settled() {
+            self.math = None;
+            return;
+        }
         let color = Theme::for_window(window).text_rgb();
-        let zoom = view.read(cx).zoom_level();
+        let zoom = self.formula_zoom.unwrap_or(1.);
         let formulas = self.formula_list.clone();
         let store = self.store.clone();
         self.math = Some(render_formulas(
@@ -2215,6 +2227,56 @@ mod tests {
         citations::tests::wait(cx, 100);
         wait_until(&reader, cx, |_, cx| view.read(cx).board.is_settled());
         assert_eq!(view.read_with(cx, |v, _| v.formulas.len()), 1);
+        let _ = std::fs::remove_dir_all(store.cache().root());
+    }
+
+    #[gpui::test]
+    fn formulas_wait_below_30_percent_on_the_canvas(cx: &mut TestAppContext) {
+        let (reader, store, _, cx) = with_edited_project("reader-bars", cx);
+        cx.executor().allow_parking();
+        let formula = paper_view::FormulaRef {
+            latex: "x".into(),
+            display: true,
+            size: 15.,
+        };
+        let view = reader.read_with(cx, |r, _| r.paper().unwrap().clone());
+        // Like a project that's opened again there. The canvas still gets its first render.
+        reader.update(cx, |r, _| r.formula_list = Arc::new(vec![formula]));
+        let camera = project::Camera {
+            offset: project::Point { x: 0., y: 0. },
+            scale: 0.2,
+        };
+        let look = |scale, cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |v, cx| {
+                let camera = project::Camera { scale, ..camera };
+                v.board.reopen(Some(camera), (0, 0.), 1.);
+                cx.notify();
+            });
+            cx.run_until_parked(); // The pause starts, if it's rendered.
+        };
+        let rendered = |size, cx: &mut gpui::VisualTestContext| {
+            citations::tests::wait(cx, 100);
+            wait_until(&reader, cx, |_, cx| {
+                let mut formulas = view.read(cx).formulas.values();
+                formulas.any(|formula| formula.size == size)
+            });
+        };
+        look(0.2, cx);
+        reader.update_in(cx, |r, window, cx| {
+            r.render_math(Duration::ZERO, window, cx)
+        });
+        rendered(15., cx);
+        wait_until(&reader, cx, |_, cx| view.read(cx).board.is_settled());
+        look(0.5, cx);
+        rendered(7.5, cx);
+        // Below 30 %, nothing is rendered, and what was about to be isn't either.
+        look(0.4, cx);
+        look(0.1, cx);
+        assert!(reader.read_with(cx, |r, _| r.math.is_none() && r.zoom == 0.1));
+        look(0.2, cx);
+        assert!(reader.read_with(cx, |r, _| r.math.is_none()));
+        look(0.4, cx);
+        rendered(6., cx);
         let _ = std::fs::remove_dir_all(store.cache().root());
     }
 

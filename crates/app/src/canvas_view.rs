@@ -148,7 +148,6 @@ impl Board {
         self.mode == Mode::Canvas
     }
 
-    #[cfg(test)]
     pub fn is_settled(&self) -> bool {
         self.settled
     }

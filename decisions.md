@@ -56,6 +56,7 @@ cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
 | K23 | An image's file is `assets/<number>`, without an ending, and numbers aren't used again. Deleting an image, and undoing it, both leave its file, so undo and redo still have it. Nothing removes it later. Images are only loaded when they're near the view | Removing unused files when a project closes: not in the spec | `Store::add_image` |
 | K24 | gpui has no file picker or drops in the browser, so `shell.js` has them and passes the bytes on. It reads at most one byte more than the limit, so the app gives the same reason as on the Mac. Several dropped files are added one after another, 24 units apart | Reading the files in Rust: needs new web-sys features | `addImage` in `shell.js` |
 | K25 | On the canvas, the middle button pans, as the spec says, so it doesn't highlight there | Highlighting with it over text: the two would conflict | `press_canvas` |
+| K26 | On the canvas below 30 %, formulas aren't rendered for a new zoom or for light or dark mode, and what's being rendered stops (ruling 48). They're rendered once it's back at 30 % or more. The first render always runs, at 100 % if a project opens there below 30 %, because the canvas needs it for its heights. The reading view still renders them at 25 % | Going on with the render for the last zoom above 30 %: nothing would show it | `PaperView::formula_zoom` |
 
 ## 2026-12-01: zoom (`try/zoom`)
 
