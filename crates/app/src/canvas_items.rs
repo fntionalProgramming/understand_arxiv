@@ -534,6 +534,8 @@ mod tests {
         let far = Rect { x: 8000., ..start };
         view.update(cx, |v, cx| v.set_bounds(id, far, cx));
         frame(cx);
+        let name = format!("item-{id}").leak();
+        assert!(cx.debug_bounds(name).is_none(), "it isn't near the view");
         let camera = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.board.camera_now());
         // As far right as it goes.
         let edge = Camera {

@@ -72,6 +72,25 @@ dark mode.
 | ⌘Z / ⇧⌘Z | Undo / redo a mark or note (while the paper has the keyboard) |
 | ⌘Q | Quit |
 
+### Canvas
+
+Tab, or the switch in the navbar, changes between the reading view and the canvas, and keeps your
+place. On the canvas, the paper is one frame, with your notes and questions next to their passages.
+Use the bar at its top to put text, sticky notes and images around the paper. After **Text** or
+**Sticky note**, click where it goes. Drag an item to move it, or its corner to resize it.
+
+You can also drop images on the canvas. They're copied into the project. They can be PNG, JPEG,
+GIF or WebP files up to 20 MB, up to 8,192 pixels on each side and 50 million pixels in total.
+
+| Keys on the canvas | Action |
+|---|---|
+| Tab | Back to the reading view (in a text field, it doesn't switch) |
+| Scroll, Space-drag or middle-button drag | Move around |
+| Pinch, Ctrl + scroll, ⌘= / ⌘- / ⌘0 | Zoom, up to 400% and out until everything fits |
+| ⇧1 / ⇧2 | Show everything / what's selected (not on every keyboard layout) |
+| Double-click an item's text, then Esc, ⌘↩ or a click somewhere else | Edit it, then stop |
+| ⌫, or **Delete item** | Delete the selected item (⌘Z brings it back) |
+
 ### Annotating
 
 Select text by dragging (double-click a word, triple-click a paragraph), then mark it with the
@@ -182,10 +201,12 @@ cache/v1/
   papers/2402.08954v1/figures/*.png   figures, downloaded once
   projects/<id>/project.json          name, description, when it was last opened, size,
                                       and whether Claude Code was started
-  projects/<id>/document.json         your marks, notes, questions and short answers
-  projects/<id>/view.json             zoom, place in the paper, open panels, panel height
+  projects/<id>/document.json         your marks, notes, questions, short answers and canvas
+  projects/<id>/view.json             zoom, place in the paper, the canvas's view, open panels
+                                      and the panel's height
   projects/<id>/CLAUDE.md, notes.md, qa-history.md
                                       what Claude Code reads, made from the files above
+  projects/<id>/assets/               copies of the images on its canvas
   projects/<id>/papers/               the project's own copy of the paper's files
 ```
 

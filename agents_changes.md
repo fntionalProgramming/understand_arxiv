@@ -405,3 +405,12 @@ Agents and branches (all start from `try/math`):
 - Llama 2 is 82,996.5 units tall, so it needs the exception to the 50,000 cap (ruling 43).
 - Choices: K1 to K13 in `decisions.md`. New crate: `rstar`. Its own dependencies were already in `Cargo.lock`, and none of them builds any C.
 - Not verified: anything on screen, how long layout takes in a browser, and frame times.
+
+## coder · try/phase-3 · canvas mode and items (Phase 3 Task 2)
+
+- The canvas is part of `PaperView`, in `PaperView::board`. New files: `canvas_view.rs` (the mode, measuring, the camera, dragging and drawing), `canvas_notes.rs` (notes and questions, and places in the text), `canvas_items.rs` (items and their tools) and `canvas_images.rs`. In `store`, `images.rs` checks and keeps image files.
+- `RowPainter` draws the paper's rows for the list and the canvas. Without `pictures`, it only lays them out, to measure them. `Held` can also be a length in a row, so switching modes ignores the answer cards under it.
+- `render_formulas` calls `formulas_settled` when it's done. The rows are measured after that, about 4 ms in each frame.
+- `TextField` can have several lines (`set_lines`), and `ScaledText` finds positions in all of its lines.
+- Choices: K14 to K25 in `decisions.md`. No crates or features were added.
+- Not verified: the app on screen with a real mouse, and anything in a browser. Offscreen screenshots with the Mac's fonts look right.
