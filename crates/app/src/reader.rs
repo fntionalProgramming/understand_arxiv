@@ -643,6 +643,22 @@ impl Reader {
                 this.leave(Next::Home, window, cx);
             }))
         });
+        // A panel at the bottom of a window.
+        let picture = div()
+            .w(px(16.))
+            .h(px(13.))
+            .flex()
+            .flex_col()
+            .justify_end()
+            .rounded_xs()
+            .border_1()
+            .border_color(theme.accent)
+            .child(div().h(px(4.)).bg(theme.accent));
+        let panel = (self.terminal.is_some()).then(|| {
+            bar_item("Toggle panel", theme)
+                .child(picture)
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_panel(window, cx)))
+        });
         let muted = || div().flex_none().text_color(theme.muted);
         let side = || div().flex_1().flex().items_center().gap_2();
         let middle = div()
@@ -683,7 +699,8 @@ impl Reader {
                 side()
                     .justify_end()
                     .children(status.and_then(|status| self.save_status(status, theme, cx)))
-                    .children(zoom.map(|zoom| muted().child(zoom_text(zoom)))),
+                    .children(zoom.map(|zoom| muted().child(zoom_text(zoom))))
+                    .children(panel),
             )
     }
 
@@ -751,6 +768,11 @@ impl Reader {
 }
 
 fn bar_button(label: &'static str, theme: Theme) -> gpui::Stateful<gpui::Div> {
+    bar_item(label, theme).child(label)
+}
+
+/// A button without its content.
+fn bar_item(label: &'static str, theme: Theme) -> gpui::Stateful<gpui::Div> {
     div()
         .id(label)
         .debug_selector(|| label.into())
@@ -765,7 +787,6 @@ fn bar_button(label: &'static str, theme: Theme) -> gpui::Stateful<gpui::Div> {
         .hover(|style| style.bg(theme.divider))
         // A click here doesn't drag the window.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(label)
 }
 
 fn zoom_text(zoom: f32) -> String {
@@ -1503,7 +1524,7 @@ mod tests {
         cx.simulate_keystrokes("enter");
         wait_until(&reader, cx, |r, _| r.paper().is_some());
         assert_eq!(height(cx), None);
-        cx.simulate_keystrokes("ctrl-`");
+        click("Toggle panel", cx);
         assert_eq!(height(cx), Some(px(333.)));
         cx.simulate_keystrokes("ctrl-`");
         assert_eq!(height(cx), None);
