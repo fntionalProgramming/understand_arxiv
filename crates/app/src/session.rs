@@ -1,13 +1,19 @@
 //! A program running in a terminal: its process, and the emulator that turns its output into a
 //! grid. There are no gpui types here; `terminal.rs` draws the grid.
+//!
+//! Three threads belong to a session, and all end with it. One reads the output. One writes the
+//! input, because writing waits while the program doesn't read. One waits for the end and is the
+//! only one that signals the process group: the group's number can't belong to anything else
+//! until that thread has collected the process.
 
 use std::{
     io::{self, Read, Write},
     sync::{
-        Arc,
-        mpsc::{self, Sender},
+        Arc, Mutex, PoisonError,
+        mpsc::{self, Receiver, Sender},
     },
-    thread,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use alacritty_terminal::{
@@ -18,7 +24,33 @@ use alacritty_terminal::{
     term::{Config, Osc52},
     vte::ansi::Processor,
 };
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+/// How long a program may take to end after the hangup, before it's killed.
+const GRACE: Duration = Duration::from_millis(500);
+const HANGUP: i32 = 1;
+const KILL: i32 = 9;
+
+unsafe extern "C" {
+    /// From the system's C library, which every program links. It takes two numbers and touches
+    /// no memory.
+    safe fn killpg(group: i32, signal: i32) -> i32;
+}
+
+/// What tells each session that hasn't ended yet to end, and the thread that sees to it.
+static SESSIONS: Mutex<Vec<(Sender<()>, JoinHandle<()>)>> = Mutex::new(Vec::new());
+
+/// Stops every session, and waits until they have ended. For quitting.
+pub fn stop_all() {
+    let mut sessions = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    let sessions = std::mem::take(&mut *sessions);
+    for (end, _) in &sessions {
+        end.send(()).ok(); // It fails if the session has just ended.
+    }
+    for (_, ended) in sessions {
+        ended.join().ok();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Size {
@@ -69,11 +101,19 @@ pub struct Events {
     pub exited: async_channel::Receiver<u32>,
 }
 
+/// Dropping it stops the program, without waiting for that.
 pub struct Session {
     pub term: Arc<FairMutex<Term<Replies>>>,
     input: Sender<Vec<u8>>,
     size: Size,
     master: Box<dyn MasterPty + Send>,
+    end: Sender<()>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.end.send(()).ok(); // It fails if the program has already ended.
+    }
 }
 
 impl Session {
@@ -84,10 +124,11 @@ impl Session {
         let pty = pty.map_err(|e| text(&e))?;
         let mut reader = pty.master.try_clone_reader().map_err(|e| text(&e))?;
         let mut writer = pty.master.take_writer().map_err(|e| text(&e))?;
-        let mut child = pty.slave.spawn_command(command).map_err(|e| text(&e))?;
+        let child = pty.slave.spawn_command(command).map_err(|e| text(&e))?;
 
         let (input, typed) = mpsc::channel::<Vec<u8>>();
         let term = Arc::new(FairMutex::new(emulator(size, input.clone())));
+        let (end, ended) = mpsc::channel();
         // One message is enough for any number of changes.
         let (change, changed) = async_channel::bounded(1);
         let (exit, exited) = async_channel::bounded(1);
@@ -99,18 +140,25 @@ impl Session {
                 writer.write_all(&bytes).ok(); // It fails once the program has ended.
             }
         });
-        let grid = term.clone();
+        let (grid, at_end) = (term.clone(), end.clone());
         thread::spawn(move || {
             read(&mut reader, &grid, &change);
-            drop(change);
-            exit.try_send(child.wait().map_or(1, |status| status.exit_code()))
-                .ok();
+            at_end.send(()).ok();
         });
+        let stop = thread::spawn(move || {
+            exit.try_send(wait(child, &ended)).ok();
+        });
+        let mut sessions = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.retain(|(_, ended)| !ended.is_finished());
+        sessions.push((end.clone(), stop));
+        drop(sessions);
+
         let session = Self {
             term,
             input,
             size,
             master: pty.master,
+            end,
         };
         Ok((session, Events { changed, exited }))
     }
@@ -160,6 +208,24 @@ fn read(
     changed.try_send(()).ok();
 }
 
+/// Waits until the program or the app ends the session, stops whatever is left of the program's
+/// process group, and returns the exit code.
+fn wait(mut child: Box<dyn Child + Send + Sync>, ended: &Receiver<()>) -> u32 {
+    ended.recv().ok();
+    // The program starts its own session, so its process ID is also its group's number.
+    if let Some(group) = child.process_id().and_then(|id| i32::try_from(id).ok()) {
+        killpg(group, HANGUP);
+        let hung_up = Instant::now();
+        // Signal 0 only checks. It fails once the group is empty but for the program itself,
+        // which has ended and is collected below.
+        while killpg(group, 0) == 0 && hung_up.elapsed() < GRACE {
+            thread::sleep(Duration::from_millis(5));
+        }
+        killpg(group, KILL);
+    }
+    child.wait().map_or(1, |status| status.exit_code())
+}
+
 #[cfg(test)]
 pub mod tests {
     use std::{
@@ -199,6 +265,13 @@ pub mod tests {
         Session::start(command, SIZE).unwrap()
     }
 
+    /// Waits until the grid shows `wanted`.
+    fn shows(wanted: &str, session: &Session, events: &Events) {
+        while !text(&session.term).contains(wanted) {
+            block_on(events.changed.recv()).expect("the program ended");
+        }
+    }
+
     #[test]
     fn the_programs_questions_are_answered_but_not_about_the_clipboard() {
         let (input, replies) = mpsc::channel();
@@ -218,6 +291,25 @@ pub mod tests {
         while block_on(events.changed.recv()).is_ok() {}
         assert!(text(&session.term).starts_with("hello "));
         assert_eq!(block_on(events.exited.recv()), Ok(3));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ending_a_session_stops_the_whole_process_group() {
+        // Neither process ends by itself when the terminal hangs up, and neither reads its input.
+        let script = "trap '' HUP; sleep 100 & printf \"group $$ \"; wait";
+        let dir = fake("group", script);
+        let (session, events) = start(&dir);
+        shows("group", &session, &events);
+        let shown = text(&session.term);
+        let group = shown.split_whitespace().nth(1).unwrap().parse().unwrap();
+        session.write(vec![b'x'; 100_000]);
+        assert_eq!(killpg(group, 0), 0);
+
+        drop(session);
+        while block_on(events.changed.recv()).is_ok() {}
+        assert!(block_on(events.exited.recv()).is_ok(), "it was collected");
+        assert_eq!(killpg(group, 0), -1);
         fs::remove_dir_all(dir).unwrap();
     }
 }
