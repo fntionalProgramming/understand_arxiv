@@ -31,6 +31,9 @@ pub struct Info {
     pub last_opened: u64,
     /// The folder's size in bytes, as last computed; `None` until then.
     pub size: Option<u64>,
+    /// Whether the app has started a Claude Code session here. A duplicate starts without one.
+    #[serde(default)]
+    pub claude_started: bool,
 }
 
 /// `view.json`: how the project looked when it was last open. Never makes it dirty.

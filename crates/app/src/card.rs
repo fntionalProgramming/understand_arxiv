@@ -108,6 +108,7 @@ mod tests {
             arxiv_id: "1706.03762v7".into(),
             last_opened: 0,
             size: None,
+            claude_started: false,
         };
         let lines = |info: &Info| Card::new("id", Some(info), 0).lines;
         assert_eq!(lines(&info), ["1706.03762v7", "Just now · —"]);

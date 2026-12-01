@@ -146,6 +146,7 @@ impl Store {
             arxiv_id: paper.id.to_string(),
             last_opened: now,
             size: None,
+            claude_started: false,
         };
         self.write_json(&key(&id, INFO), &info).await?;
         Ok(id)
@@ -199,6 +200,7 @@ impl Store {
         let _lock = self.lock.lock().await;
         let mut info = self.read_project(id).await?.info;
         info.name.push_str(" copy");
+        info.claude_started = false;
         let copy = self.new_id(&info.arxiv_id.replace('/', "_"), now).await?;
         let from = key(id, "");
         for file in self.cache.keys(&from).await? {
@@ -452,10 +454,17 @@ mod tests {
         block_on(async {
             let id = store.create_project(&meta, "Mine", "", 5).await.unwrap();
             store.write_work(&id, &work()).await.unwrap();
+            store
+                .update_project(&id, |info| info.claude_started = true)
+                .await
+                .unwrap();
             let copy = store.duplicate_project(&id, 5).await.unwrap();
             store.write_work(&id, &Work::default()).await.unwrap();
             let read = store.read_project(&copy).await.unwrap();
             assert_eq!((read.info.name.as_str(), read.work), ("Mine copy", work()));
+            assert!(!read.info.claude_started);
+            let original = store.read_project(&id).await.unwrap();
+            assert!(original.info.claude_started);
             assert!(store.project_papers(&copy).has(&meta.id).await);
 
             for (project, now) in [(&id, 8), (&copy, 7)] {
