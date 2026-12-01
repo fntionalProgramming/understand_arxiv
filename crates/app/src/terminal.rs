@@ -4,11 +4,17 @@
 
 use std::{ops::Range, path::PathBuf, sync::Arc};
 
-use alacritty_terminal::{grid::Scroll, term::TermMode, vte::ansi::Rgb};
+use alacritty_terminal::{
+    grid::Scroll,
+    selection::{Selection, SelectionType},
+    term::TermMode,
+    vte::ansi::Rgb,
+};
 use gpui::{
-    App, Bounds, Context, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable,
-    KeyBinding, KeyDownEvent, Pixels, Point, Role, SharedString, Task, UTF16Selection, Window,
-    actions, canvas, div, prelude::*,
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
+    Focusable, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
+    Point, Role, ScrollEvent, SharedString, Task, UTF16Selection, Window, actions, canvas, div,
+    prelude::*,
 };
 use store::Store;
 
@@ -21,10 +27,14 @@ use crate::{
 
 const INSTALL_STEPS: &str = "https://code.claude.com/docs/en/setup";
 
-actions!(terminal, [Paste]);
+actions!(terminal, [Copy, Paste]);
 
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("cmd-v", Paste, Some("Terminal"))]);
+    let terminal = Some("Terminal");
+    cx.bind_keys([
+        KeyBinding::new("cmd-c", Copy, terminal),
+        KeyBinding::new("cmd-v", Paste, terminal),
+    ]);
 }
 
 enum Status {
@@ -55,6 +65,10 @@ pub struct Terminal {
     bounds: Bounds<Pixels>,
     /// What an input method hasn't finished yet. The program gets it when it's finished.
     composing: String,
+    /// The mouse button went down on the grid.
+    selecting: bool,
+    /// How far the user has scrolled since the last whole line, in lines.
+    scrolled: f32,
 }
 
 fn palette(theme: Theme) -> Palette {
@@ -82,6 +96,8 @@ impl Terminal {
             running: None,
             bounds: Bounds::default(),
             composing: String::new(),
+            selecting: false,
+            scrolled: 0.,
         }
     }
 
@@ -211,6 +227,56 @@ impl Terminal {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.paste(&text, cx);
         }
+    }
+
+    /// ⌘C
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.as_ref();
+        if let Some(text) = session.and_then(|session| session.term.lock().selection_to_string()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// Starts a selection: of characters, of words (double-click) or of lines (triple-click).
+    fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let mut term = session.term.lock();
+        let (at, side) = terminal_grid::at(&term, event.position - self.bounds.origin, window);
+        let kind = match event.click_count {
+            1 => SelectionType::Simple,
+            2 => SelectionType::Semantic,
+            _ => SelectionType::Lines,
+        };
+        term.selection = Some(Selection::new(kind, at, side));
+        self.selecting = true;
+        cx.notify();
+    }
+
+    fn drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.selecting &= event.pressed_button == Some(MouseButton::Left);
+        let Some(session) = self.session.as_ref().filter(|_| self.selecting) else {
+            return;
+        };
+        let mut term = session.term.lock();
+        let (at, side) = terminal_grid::at(&term, event.position - self.bounds.origin, window);
+        if let Some(selection) = &mut term.selection {
+            selection.update(at, side);
+            cx.notify();
+        }
+    }
+
+    /// Scrolls through the earlier output.
+    fn scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let line = terminal_grid::cell(window).height;
+        self.scrolled += event.delta.pixel_delta(line).y / line;
+        let lines = self.scrolled.trunc();
+        self.scrolled -= lines;
+        session
+            .term
+            .lock()
+            .scroll_display(Scroll::Delta(lines as i32));
+        cx.notify();
     }
 
     /// Makes the grid as big as the place it's drawn in.
@@ -376,6 +442,7 @@ impl Render for Terminal {
             .key_context("Terminal")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste_clipboard))
             .size_full()
             .flex()
@@ -387,6 +454,11 @@ impl Render for Terminal {
                     .min_h_0()
                     .px_2()
                     .overflow_hidden()
+                    .cursor_text()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
+                    .on_mouse_move(cx.listener(Self::drag))
+                    .on_scroll(cx.listener(Self::scroll))
+                    .debug_selector(|| "terminal-grid".into())
                     .child(self.grid(cx)),
             )
     }
@@ -394,7 +466,7 @@ impl Render for Terminal {
 
 #[cfg(test)]
 pub mod tests {
-    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point, px};
 
     use super::*;
     use crate::session::tests::{fake, text};
@@ -475,6 +547,43 @@ pub mod tests {
         wait_until(&terminal, cx, |terminal| shown(terminal).starts_with("に"));
         let cache = terminal.read_with(cx, |terminal, _| terminal.store.cache().root().to_owned());
         std::fs::remove_dir_all(cache).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[gpui::test]
+    fn output_can_be_copied_and_scrolled(cx: &mut TestAppContext) {
+        let script = "seq 200; printf 'first second'; exec cat";
+        let (terminal, folder, cx) = running(script, "terminal-select", cx);
+        cx.update(|_, cx| bind_keys(cx));
+        wait_until(&terminal, cx, |terminal| shown(terminal).contains("second"));
+        let grid = cx.debug_bounds("terminal-grid").unwrap();
+        let cursor = terminal.update_in(cx, |terminal, window, _| {
+            let term = &terminal.session.as_ref().unwrap().term;
+            terminal_grid::cursor(&term.lock(), terminal.bounds.origin, window)
+        });
+        // From the last letter to the one before the last three.
+        let back = |cells| cursor.center() - point(cursor.size.width * cells, px(0.));
+        let (button, none) = (MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(back(1.), button, none);
+        cx.simulate_mouse_move(back(3.6), button, none);
+        cx.simulate_mouse_up(back(3.6), button, none);
+        terminal.update_in(cx, |terminal, window, cx| window.focus(&terminal.focus, cx));
+        cx.simulate_keystrokes("cmd-c");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("ond"));
+
+        let delta = gpui::ScrollDelta::Lines(point(0., 300.));
+        let position = grid.center();
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta,
+            ..Default::default()
+        });
+        terminal.read_with(cx, |terminal, _| {
+            let shown = shown(terminal);
+            assert!(shown.starts_with("1 ") && !shown.contains("second"));
+            std::fs::remove_dir_all(terminal.store.cache().root()).unwrap();
+        });
         std::fs::remove_dir_all(folder).unwrap();
     }
 

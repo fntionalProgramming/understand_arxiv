@@ -2,6 +2,8 @@
 
 use alacritty_terminal::{
     Term,
+    grid::Dimensions,
+    index::{Column, Line, Point as GridPoint, Side},
     term::cell::Flags,
     vte::ansi::{Color, CursorShape, Rgb},
 };
@@ -104,6 +106,20 @@ pub fn cursor(term: &Term<Replies>, origin: Point<Pixels>, window: &Window) -> B
     let line = at.line.0 as f32 + content.display_offset as f32;
     let at = point(cell.width * at.column.0 as f32, cell.height * line);
     Bounds::new(origin + at, cell)
+}
+
+/// The cell at this place in the grid, or else the closest one, and which half of it is there.
+pub fn at(term: &Term<Replies>, place: Point<Pixels>, window: &Window) -> (GridPoint, Side) {
+    let cell = cell(window);
+    let column = (place.x / cell.width).max(0.);
+    let line = (place.y / cell.height).max(0.) as usize;
+    let line = line.min(term.screen_lines() - 1) as i32 - term.grid().display_offset() as i32;
+    let side = match column.fract() {
+        ..0.5 => Side::Left,
+        _ => Side::Right,
+    };
+    let column = Column(column as usize).min(term.last_column());
+    (GridPoint::new(Line(line), column), side)
 }
 
 /// `composing` is what an input method hasn't finished yet.
