@@ -323,14 +323,15 @@ impl Cites {
     }
 
     /// The release that ends a press on the paper. A click (nothing selected, still on the same
-    /// citation) opens its source once the double-click time has passed with no second click.
+    /// citation) opens its source, if it has one, once the double-click time has passed with no
+    /// second click. Returns whether it was a click, so that it isn't also one on a mark.
     pub fn released(
         &mut self,
         button: MouseButton,
         selected: bool,
         window: &mut Window,
         cx: &mut Context<PaperView>,
-    ) {
+    ) -> bool {
         let on = self.take_hit().map(|seen| seen.cite);
         let Some(cite) = self
             .down
@@ -338,7 +339,7 @@ impl Cites {
             .map(|(cite, _)| cite)
             .filter(|&cite| button == MouseButton::Left && !selected && on == Some(cite))
         else {
-            return;
+            return false;
         };
         self.open = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
@@ -347,6 +348,7 @@ impl Cites {
             this.update(cx, |view, cx| view.cites.open_source(cite, cx))
                 .ok();
         }));
+        true
     }
 
     fn open_source(&mut self, cite: usize, cx: &mut Context<PaperView>) {
@@ -915,6 +917,35 @@ pub(crate) mod tests {
         assert!(OPENED.with(|log| log.borrow().is_empty()));
         wait(cx, 1);
         assert_eq!(opens(cx), [B1]);
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_citation_in_a_mark_leaves_the_mark_alone(cx: &mut TestAppContext) {
+        let (view, cx, on) = on_first_citation(cx);
+        // Up to the end of the citation.
+        view.update(cx, |v, cx| {
+            let mark = document::Annotation {
+                id: 0,
+                from: v.anchor((0, 0)).unwrap(),
+                to: v.anchor((0, 10)).unwrap(),
+                mark: document::Mark::Highlight,
+                color: document::Color::default(),
+                note: Some("A note".into()),
+                question: None,
+            };
+            v.edit(cx, |doc| doc.add(mark));
+        });
+        cx.run_until_parked();
+        let state = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, _| (v.selected.is_some(), v.view_state().notes_open))
+        };
+        click(cx, on);
+        assert_eq!(state(cx), (false, false));
+        assert_eq!(opens(cx), [B1]);
+        // The mark's other text still selects it, and shows its note.
+        let start = line_start(cx, "text-0-0");
+        click(cx, start);
+        assert_eq!(state(cx), (true, true));
     }
 
     #[gpui::test]

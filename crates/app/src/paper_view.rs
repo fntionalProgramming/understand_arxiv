@@ -1347,7 +1347,7 @@ impl PaperView {
         let started = self.drag_from.take();
         // Any selected text makes this a drag, not a click, as text selection itself decides.
         let selected = self.selection.is_some();
-        self.cites.released(button, selected, window, cx);
+        let cited = self.cites.released(button, selected, window, cx);
         let button = Some(button);
         if selected {
             // A middle-button drag highlights directly (the spec's gesture); a tool marks too.
@@ -1356,7 +1356,7 @@ impl PaperView {
                 (_, Some(tool)) => self.mark(tool, cx),
                 _ => {}
             }
-        } else if let Some(at) = started.filter(|_| event.button == MouseButton::Left) {
+        } else if let Some(at) = started.filter(|_| event.button == MouseButton::Left && !cited) {
             // A plain click selects the mark under it, or deselects; a mark with a note shows it.
             self.selected = self.annotation_at(at, cx);
             let mark = self
