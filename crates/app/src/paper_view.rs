@@ -1722,14 +1722,16 @@ impl PaperView {
         width
     }
 
-    /// The list scrolls up and down by itself, after this. This scrolls sideways.
+    /// The list scrolls up and down by itself, after this. This scrolls sideways, if an edge of
+    /// the column is out of view. Zooming can do that even to a column that fits.
     fn wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         // Just after a zoom, the list doesn't know its heights, so it can't scroll yet.
         let held = self.jumps.held;
         self.text_moved(cx);
         self.jumps.held = held;
         let old = self.across;
-        if px(COLUMN_WIDTH * old.scale) > self.clamp_across() {
+        let width = f32::from(self.clamp_across());
+        if old.to_screen(0.).abs() + COLUMN_WIDTH * old.scale / 2. > width / 2. {
             let distance = event.delta.pixel_delta(px(20.)).x;
             self.across.offset = old.to_doc(-f32::from(distance));
             self.clamp_across();
@@ -3427,6 +3429,18 @@ mod tests {
         let zoomed = scroll(0., cx);
         assert!((zoomed + 20.).abs() < 0.01, "{zoomed}");
         assert_eq!(scroll(-90., cx), zoomed);
+        view.update(cx, |v, cx| v.zoom_to(1., None, cx));
+        cx.run_until_parked();
+        // At 115 %, it's 782 px wide and still fits, but zooming around a point 250 px left of the
+        // middle moves it 37.5 px, which hides 28.5 px on the right. That can be scrolled back,
+        // and then scrolling stops again.
+        let at = Some(gpui::point(px(150.), px(400.)));
+        view.update(cx, |v, cx| v.zoom_to(1.15, at, cx));
+        cx.run_until_parked();
+        for expected in [17.5, -2.5, -2.5] {
+            let now = scroll(-20., cx);
+            assert!((now - expected).abs() < 0.01, "{now}, not {expected}");
+        }
         view.update(cx, |v, cx| v.zoom_to(1., None, cx));
         cx.run_until_parked();
         // At 200 %, the column is 1360 px wide, so each side has 280 px more, and then the same
