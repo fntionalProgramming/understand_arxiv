@@ -414,3 +414,12 @@ Agents and branches (all start from `try/math`):
 - `TextField` can have several lines (`set_lines`), and `ScaledText` finds positions in all of its lines.
 - Choices: K14 to K25 in `decisions.md`. No crates or features were added.
 - Not verified: the app on screen with a real mouse, and anything in a browser. Offscreen screenshots with the Mac's fonts look right.
+
+## coder · try/phase-3 · arrows, notes.md and speed (Phase 3 Task 3)
+- `canvas_arrows.rs` has the arrows: drawing, pressing, dragging and labels. `board.paths` has each arrow's points, made again with the index after `board.moved`. Call `arrow_path` for one that's being dragged.
+- A press or move on the canvas is heard before the text says what's under the pointer. So with the arrow tool, `press_canvas` and `drag_on_canvas` only handle it where something covers the paper. Elsewhere, `press` and `drag` do, after the text. `arrow_presses` goes over the objects and gets its presses before them.
+- `board.item` is now `board.selected`, an `Object` (an item or an arrow). The text editor (`edit_text`, `text_editor`) and Delete work for both.
+- `passage_ends` are the places that are noted for an end on a text range: its first and last char, not the end after it.
+- Leaving the canvas only changes the mode, and `restore` puts the reading view back. `Held::above` is a plain part again. `formula_zoom` is the zoom that formulas are rendered for, or `None` on the canvas below 30 %.
+- Choices: K14 (changed) and K26 to K32 in `decisions.md`. No crates or features were added.
+- Not verified: the app on screen with a real mouse, and anything in a browser. Two offscreen screenshots with the Mac's fonts look right. The benchmark's numbers and limits are in K32.
