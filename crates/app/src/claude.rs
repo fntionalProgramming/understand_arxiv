@@ -10,6 +10,8 @@ use std::{
 use portable_pty::CommandBuilder;
 use serde_json::json;
 
+use crate::session::plain;
+
 /// Where `claude` may be: in the PATH, and then where it's usually installed, because an app
 /// opened from Finder gets a short PATH.
 pub fn search_path() -> Vec<PathBuf> {
@@ -72,8 +74,9 @@ pub fn command(
         command.arg("--continue");
     }
     if let Some(prompt) = prompt {
-        // After "--", it can't be taken for an option.
-        command.args(["--", prompt]);
+        // After "--", it can't be taken for an option. Claude Code shows it in the terminal, so
+        // it must be plain text, like a paste.
+        command.args(["--", &plain(prompt)]);
     }
     command.cwd(project);
     command.env("TERM", "xterm-256color");
@@ -118,6 +121,7 @@ mod tests {
         };
         assert!(arguments(false, None).is_empty());
         let prompt = "--x \"$(ls)\"\nline";
-        assert_eq!(arguments(true, Some(prompt)), ["--continue", "--", prompt]);
+        let shown = format!("{prompt}\x1b\u{9b}\0");
+        assert_eq!(arguments(true, Some(&shown)), ["--continue", "--", prompt]);
     }
 }

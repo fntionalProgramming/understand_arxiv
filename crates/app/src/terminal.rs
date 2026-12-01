@@ -584,7 +584,7 @@ pub mod tests {
         cx.simulate_mouse_down(back(1.), button, none);
         cx.simulate_mouse_move(back(3.6), button, none);
         cx.simulate_mouse_up(back(3.6), button, none);
-        terminal.update_in(cx, |terminal, window, cx| window.focus(&terminal.focus, cx));
+        // The click gave it the keyboard.
         cx.simulate_keystrokes("cmd-c");
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
         assert_eq!(copied.as_deref(), Some("ond"));

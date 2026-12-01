@@ -237,9 +237,14 @@ impl Session {
     }
 }
 
-fn paste(text: &str, bracketed: bool) -> String {
+/// Removes every control character except newline and tab.
+pub fn plain(text: &str) -> String {
     let allowed = |c: &char| !c.is_control() || matches!(c, '\n' | '\t');
-    let text: String = text.chars().filter(allowed).collect();
+    text.chars().filter(allowed).collect()
+}
+
+fn paste(text: &str, bracketed: bool) -> String {
+    let text = plain(text);
     if bracketed {
         format!("\x1b[200~{text}\x1b[201~")
     } else {
@@ -385,7 +390,8 @@ pub mod tests {
 
     #[test]
     fn output_is_in_the_grid_and_then_comes_the_exit_code() {
-        let dir = fake("grid", "printf hello; exit 3");
+        // Something it started still has the terminal open.
+        let dir = fake("grid", "sleep 100 & printf hello; exit 3");
         let (session, events) = start(&dir);
         while block_on(events.changed.recv()).is_ok() {}
         assert!(text(&session.term).starts_with("hello "));
