@@ -83,7 +83,7 @@ notes are saved in the paper's project a second after each change. ⌘/ shows th
 | ⌥1 / ⌥2 | Highlighter / underliner tool: every selection is marked as soon as you let go |
 | ⌃⌘1 … ⌃⌘5 | Yellow, green, blue, pink, purple (the selected mark and the next one) |
 | ⌃⌘N, N or A | Write a note on the selection (highlighted first) or the selected mark |
-| C, or right-click and **Ask Claude** | Ask Claude about the selection (see below) |
+| C, or right-click and **Ask Claude** | Ask Claude about the selected text, or else the selected highlight (see below) |
 | Return or ⌘↩ / Esc | Save / cancel the note |
 | Select highlighted text or click a mark, then ⌫ or **Unhighlight** | Remove the highlight or underline (⌘Z brings it back). With selected text, questions stay. Hidden marks always stay |
 | ⇧⌘N | Show or hide the Notes panel (every mark, in reading order; click one to go there) |
@@ -92,9 +92,10 @@ notes are saved in the paper's project a second after each change. ⌘/ shows th
 
 ### Asking Claude
 
-Select text, press C, and type a question. Return sends it, and Esc closes the box. The passage is
-highlighted, and the question is saved before Claude gets it. ⌘Z takes back the question and its
-answer. To delete them, click the passage, then press ⌫ or **Delete question**.
+Select text or click a highlight, press C, and type a question. Return sends it, and Esc closes the
+box. The passage gets a highlight of its own, and the question is saved before Claude gets it. ⌘Z
+takes back the question and its answer. To delete them, click the passage, then press ⌫ or
+**Delete question**.
 
 - **Short:** the answer, about 3 sentences, is in a card under the passage, and is saved. Claude
   can only read files for this. If it fails, the card says why and has **Retry**. A question that

@@ -1767,6 +1767,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn c_asks_about_a_selected_highlight_and_leaves_it_as_it_is(cx: &mut TestAppContext) {
+        let (reader, store, _, cx) = with_paper("highlight", cx);
+        let paper = select(&reader, cx);
+        let marks = |cx: &mut gpui::VisualTestContext| {
+            paper.read_with(cx, |paper, cx| paper.doc.read(cx).annotations().to_vec())
+        };
+        cx.simulate_keystrokes("h");
+        let highlight = marks(cx);
+        cx.simulate_keystrokes("c");
+        cx.simulate_input("Why?");
+        cx.simulate_keystrokes("enter");
+        let all = marks(cx);
+        assert_eq!(all[..1], highlight);
+        assert_eq!((&all[1].from, &all[1].to), (&all[0].from, &all[0].to));
+        assert_eq!(all[1].question.as_ref().unwrap().text, "Why?");
+
+        // C does nothing on the question, or on the highlight while it's hidden.
+        paper.update(cx, |paper, _| paper.selected = Some(all[1].id));
+        cx.simulate_keystrokes("c");
+        assert!(cx.debug_bounds("composer").is_none());
+        paper.update(cx, |paper, _| paper.selected = Some(all[0].id));
+        cx.simulate_keystrokes("ctrl-shift-h c");
+        assert!(cx.debug_bounds("composer").is_none());
+        // Selected text comes first.
+        paper.update(cx, |paper, _| paper.selection = Some(((2, 1), (2, 3))));
+        let asked = paper.read_with(cx, |paper, cx| paper.passage_to_ask(cx));
+        assert_eq!(asked, Some(((2, 1), (2, 3))));
+        let _ = std::fs::remove_dir_all(store.cache().root());
+    }
+
+    #[gpui::test]
     fn the_paper_menu_asks_too_and_esc_closes_the_composer(cx: &mut TestAppContext) {
         let (reader, store, _, cx) = with_paper("menu", cx);
         let right_click = |cx: &mut gpui::VisualTestContext| {

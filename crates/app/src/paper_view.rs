@@ -689,7 +689,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("⌥1 / ⌥2", "Highlighter / underliner on or off"),
     ("⌃⌘1 … ⌃⌘5", "Yellow, green, blue, pink, purple"),
     ("⌃⌘N, N or A", "Write a note on the selection or mark"),
-    ("C", "Ask Claude about the selection"),
+    ("C", "Ask Claude about the selection or highlight"),
     ("Return or ⌘↩ / Esc", "Finish the note / undo its changes"),
     ("⌫", "Unhighlight the selected text or mark"),
     ("⌘Z / ⇧⌘Z", "Undo / redo"),
@@ -813,7 +813,7 @@ pub struct PaperView {
     pub(crate) doc: Entity<ProjectDoc>,
     _doc_changed: Subscription,
     /// The annotation clicked last (recoloured by ⌃⌘1–5, deleted by ⌫).
-    selected: Option<u64>,
+    pub(crate) selected: Option<u64>,
     /// The colour for the next mark; the last one used is kept.
     pub(crate) color: Color,
     /// While a tool is on, every selection is marked straight away (⌥1, ⌥2).
@@ -1905,7 +1905,7 @@ impl Render for PaperView {
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
                             .on_mouse_down(MouseButton::Middle, cx.listener(Self::press))
                             // A right press ends a preview and a pending open, and opens the
-                            // menu for selected text.
+                            // menu for selected text or a selected highlight.
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
@@ -1915,7 +1915,7 @@ impl Render for PaperView {
                                         event.position,
                                         cx,
                                     );
-                                    if view.selection.is_some() {
+                                    if view.passage_to_ask(cx).is_some() {
                                         window.focus(&view.focus, cx);
                                         view.asks.menu = Some(event.position);
                                         cx.notify();

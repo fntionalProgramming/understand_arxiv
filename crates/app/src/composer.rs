@@ -50,11 +50,22 @@ impl Composer {
 }
 
 impl PaperView {
+    /// What C asks about: the selected text, or else the selected highlight, if it's shown and
+    /// isn't a question already.
+    pub fn passage_to_ask(&self, cx: &App) -> Option<(Position, Position)> {
+        self.selection.or_else(|| {
+            let mut marks = self.marks_shown(cx).iter();
+            let mark = marks.find(|a| self.selected == Some(a.id))?;
+            let ask = mark.mark == Mark::Highlight && mark.question.is_none();
+            ask.then_some((self.position(&mark.from)?, self.position(&mark.to)?))
+        })
+    }
+
     /// C, or "Ask Claude" in the menu.
     pub fn open_composer(&mut self, _: &AskClaude, window: &mut Window, cx: &mut Context<Self>) {
         self.asks.menu = None;
         cx.notify();
-        let Some((a, b)) = self.selection else {
+        let Some((a, b)) = self.passage_to_ask(cx) else {
             return;
         };
         if cfg!(target_family = "wasm") {
@@ -237,7 +248,7 @@ impl PaperView {
         Some(overlay.into_any_element())
     }
 
-    /// The paper's menu, where the right click was, if there was selected text.
+    /// The paper's menu, where the right click was, if there was something to ask about.
     pub fn menu(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let item = div()
             .id("Ask Claude")
