@@ -87,3 +87,21 @@ impl Side {
         }
     }
 }
+
+impl End {
+    /// Frees this end where it is now, if it's bound to this item.
+    pub(crate) fn free_from(&mut self, gone: &Item) {
+        if let Self::Bound(Target::Side { item, side }) = self
+            && *item == gone.id
+        {
+            *self = Self::Free(side.middle(gone.bounds));
+        }
+    }
+}
+
+impl Arrow {
+    pub(crate) fn is_valid(&self) -> bool {
+        let mut ends = [&self.from, &self.to].into_iter();
+        ends.all(|end| !matches!(end, End::Free(point) if !point.is_valid()))
+    }
+}

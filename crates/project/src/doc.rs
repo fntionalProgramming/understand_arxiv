@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use document::Annotation;
 
-use crate::{Object, Work};
+use crate::{Arrow, Item, Object, Work};
 
 /// One undoable command: only the things it changes, before and after it. What's only in
 /// `after` was added, what's only in `before` was deleted, and undo swaps the two.
@@ -121,6 +121,97 @@ impl ProjectDoc {
         }
     }
 
+    /// The text blocks, sticky notes and images, oldest first.
+    pub fn items(&self) -> &[Item] {
+        &self.work.items
+    }
+
+    pub fn item(&self, id: u64) -> Option<&Item> {
+        let at = self.work.items.binary_search_by_key(&id, |i| i.id).ok()?;
+        self.work.items.get(at)
+    }
+
+    /// The arrows, oldest first.
+    pub fn arrows(&self) -> &[Arrow] {
+        &self.work.arrows
+    }
+
+    pub fn arrow(&self, id: u64) -> Option<&Arrow> {
+        let at = self.work.arrows.binary_search_by_key(&id, |a| a.id).ok()?;
+        self.work.arrows.get(at)
+    }
+
+    /// Adds an item, giving it its id, which is returned. Like every other change on the canvas,
+    /// it's ignored if one of its numbers can't be a place or a size.
+    pub fn add_item(&mut self, mut item: Item) -> u64 {
+        item.id = self.new_id();
+        let id = item.id;
+        self.apply(Work::default(), one_item(item));
+        id
+    }
+
+    /// Changes, moves or resizes an item. Arrows bound to it follow it without changing.
+    pub fn edit_item(&mut self, id: u64, edit: impl FnOnce(&mut Item)) {
+        if let Some(before) = self.item(id).cloned() {
+            let mut after = before.clone();
+            edit(&mut after);
+            self.apply(one_item(before), one_item(after));
+        }
+    }
+
+    /// Changes an item with each key typed, like [`type_note`](Self::type_note). Its size can
+    /// change with its text.
+    pub fn type_item(&mut self, id: u64, edit: impl FnOnce(&mut Item)) {
+        self.type_in(Object::Item(id), |doc| doc.edit_item(id, edit));
+    }
+
+    /// Deletes an item. The arrow ends bound to it become free, where they are now.
+    pub fn delete_item(&mut self, id: u64) {
+        let Some(item) = self.item(id).cloned() else {
+            return;
+        };
+        let (mut before, mut after) = (Work::default(), Work::default());
+        for arrow in self.arrows() {
+            let mut freed = arrow.clone();
+            freed.from.free_from(&item);
+            freed.to.free_from(&item);
+            if freed != *arrow {
+                before.arrows.push(arrow.clone());
+                after.arrows.push(freed);
+            }
+        }
+        before.items.push(item);
+        self.apply(before, after);
+    }
+
+    /// Adds an arrow, giving it its id, which is returned.
+    pub fn add_arrow(&mut self, mut arrow: Arrow) -> u64 {
+        arrow.id = self.new_id();
+        let id = arrow.id;
+        self.apply(Work::default(), one_arrow(arrow));
+        id
+    }
+
+    /// Changes an arrow's ends, shape or label.
+    pub fn edit_arrow(&mut self, id: u64, edit: impl FnOnce(&mut Arrow)) {
+        if let Some(before) = self.arrow(id).cloned() {
+            let mut after = before.clone();
+            edit(&mut after);
+            self.apply(one_arrow(before), one_arrow(after));
+        }
+    }
+
+    /// Changes an arrow with each key typed in its label, like [`type_note`](Self::type_note).
+    pub fn type_arrow(&mut self, id: u64, edit: impl FnOnce(&mut Arrow)) {
+        self.type_in(Object::Arrow(id), |doc| doc.edit_arrow(id, edit));
+    }
+
+    pub fn delete_arrow(&mut self, id: u64) {
+        if let Some(arrow) = self.arrow(id).cloned() {
+            self.apply(one_arrow(arrow), Work::default());
+        }
+    }
+
     fn new_id(&mut self) -> u64 {
         self.last_id += 1;
         self.last_id
@@ -175,9 +266,11 @@ impl ProjectDoc {
         self.version = self.last_version;
     }
 
-    /// Applies a command, unless it changes nothing.
+    /// Applies a command, unless it changes nothing or couldn't be read again after a save.
     fn apply(&mut self, before: Work, after: Work) {
-        if before == after {
+        let valid = after.items.iter().all(|item| item.bounds.is_valid())
+            && after.arrows.iter().all(Arrow::is_valid);
+        if before == after || !valid {
             return;
         }
         replace(&mut self.work, &before, &after);
@@ -236,10 +329,26 @@ fn one_annotation(annotation: Annotation) -> Work {
     }
 }
 
+fn one_item(item: Item) -> Work {
+    Work {
+        items: vec![item],
+        ..Work::default()
+    }
+}
+
+fn one_arrow(arrow: Arrow) -> Work {
+    Work {
+        arrows: vec![arrow],
+        ..Work::default()
+    }
+}
+
 /// Puts everything in `new` where everything in `old` is.
 fn replace(work: &mut Work, old: &Work, new: &Work) {
     let annotations = (&old.annotations, &new.annotations);
     replace_in(&mut work.annotations, annotations, |a| a.id);
+    replace_in(&mut work.items, (&old.items, &new.items), |i| i.id);
+    replace_in(&mut work.arrows, (&old.arrows, &new.arrows), |a| a.id);
 }
 
 /// Keeps the things in the order of their ids.
@@ -254,6 +363,7 @@ fn replace_in<T: Clone>(all: &mut Vec<T>, (old, new): (&Vec<T>, &Vec<T>), id: im
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Content, End, Point, Rect, Shape, Side, Target};
     use document::{Anchor, Color, Length, Mark, Question};
 
     fn mark() -> Annotation {
@@ -328,6 +438,88 @@ mod tests {
         assert!(doc.annotations().is_empty());
         while doc.redo() {}
         assert_eq!(doc.work(), &end);
+    }
+
+    fn sticky() -> Item {
+        let bounds = Rect {
+            x: 700.,
+            y: 100.,
+            width: 200.,
+            height: 80.,
+        };
+        Item {
+            id: 0,
+            bounds,
+            content: Content::Sticky(String::new()),
+        }
+    }
+
+    /// From an item's left side to a passage.
+    fn arrow(item: u64) -> Arrow {
+        let side = Side::Left;
+        Arrow {
+            id: 0,
+            from: End::Bound(Target::Side { item, side }),
+            to: End::Bound(Target::Text {
+                from: mark().from,
+                to: mark().to,
+            }),
+            shape: Shape::Straight,
+            label: None,
+        }
+    }
+
+    #[test]
+    fn deleting_an_item_frees_its_arrows_and_one_undo_restores_both() {
+        let mut doc = ProjectDoc::new(Work::default());
+        let (note, other) = (doc.add_item(sticky()), doc.add_item(sticky()));
+        let bound = doc.add_arrow(arrow(note));
+        let unrelated = doc.add_arrow(arrow(other));
+        doc.edit_item(note, |item| item.bounds.x = 900.);
+        let before = doc.work().clone();
+
+        doc.delete_item(note);
+        assert_eq!(doc.item(note), None);
+        let freed = doc.arrow(bound).unwrap();
+        assert_eq!(freed.from, End::Free(Point { x: 900., y: 140. }));
+        assert_eq!(freed.to, arrow(note).to, "the passage is still there");
+        assert_eq!(doc.arrow(unrelated), before.arrows.get(1));
+        let after = doc.work().clone();
+
+        assert!(doc.undo());
+        assert_eq!(doc.work(), &before);
+        assert!(doc.redo());
+        assert_eq!(doc.work(), &after);
+        doc.edit_arrow(bound, |arrow| arrow.shape = Shape::Elbow);
+        doc.delete_arrow(bound);
+        assert_eq!(doc.arrow(bound), None);
+        assert!(doc.undo() && doc.undo());
+        assert_eq!(doc.work(), &after);
+    }
+
+    #[test]
+    fn typing_in_an_item_is_one_command_and_impossible_places_are_ignored() {
+        let mut doc = ProjectDoc::new(Work::default());
+        let id = doc.add_item(sticky());
+        for (text, height) in [("w", 80.), ("why", 100.)] {
+            doc.type_item(id, |item| {
+                item.content = Content::Sticky(text.into());
+                item.bounds.height = height;
+            });
+        }
+        assert_eq!(doc.items()[0].bounds.height, 100.);
+        doc.undo();
+        assert_eq!(doc.items(), [Item { id, ..sticky() }]);
+
+        let version = doc.version();
+        doc.edit_item(id, |item| item.bounds.x = f32::NAN);
+        doc.edit_item(id, |item| item.bounds.width = -1.);
+        let y = f32::INFINITY;
+        doc.add_arrow(Arrow {
+            to: End::Free(Point { x: 0., y }),
+            ..arrow(id)
+        });
+        assert_eq!(doc.version(), version);
     }
 
     #[test]

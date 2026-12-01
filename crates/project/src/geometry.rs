@@ -56,6 +56,12 @@ fn checked<'de, D: Deserializer<'de>>(from: D, is_ok: fn(f32) -> bool) -> Result
     is_ok(number).then_some(number).ok_or_else(error)
 }
 
+impl Point {
+    pub(crate) fn is_valid(self) -> bool {
+        is_position(self.x) && is_position(self.y)
+    }
+}
+
 impl Rect {
     pub fn right(self) -> f32 {
         self.x + self.width
@@ -70,5 +76,12 @@ impl Rect {
             x: self.x + self.width / 2.,
             y: self.y + self.height / 2.,
         }
+    }
+
+    pub(crate) fn is_valid(self) -> bool {
+        is_position(self.x)
+            && is_position(self.y)
+            && is_length(self.width)
+            && is_length(self.height)
     }
 }
