@@ -732,6 +732,7 @@ pub fn bind_keys(cx: &mut App) {
     let (paper, canvas) = (Some("PaperView"), Some("Canvas"));
     // The text of an item on the canvas.
     let item = Some("CanvasText");
+    let switch = Some("(Reader || PaperView) && !TextField && !Composer && !Terminal");
     cx.bind_keys([
         KeyBinding::new("cmd-c", CopySelection, paper),
         KeyBinding::new("escape", ClearSelection, paper),
@@ -759,8 +760,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("c", AskClaude, paper),
         KeyBinding::new("shift-cmd-n", ToggleNotes, paper),
         KeyBinding::new("cmd-/", ToggleShortcuts, paper),
-        // Text fields and the terminal aren't in the paper's context, so there it's just Tab.
-        KeyBinding::new("tab", ToggleMode, paper),
+        // Wherever the keyboard is in a project, except where Tab has its normal meaning.
+        KeyBinding::new("tab", ToggleMode, switch),
         // The Mac and the browser send ⇧1 and ⇧2 as what they type, which depends on the layout.
         KeyBinding::new("!", FitAll, canvas),
         // Later bindings win, so here it doesn't add a note.
@@ -1226,6 +1227,7 @@ impl PaperView {
             let button = |label: &'static str, key: &'static str| {
                 div()
                     .id((key, id as usize))
+                    .debug_selector(move || format!("{key}-{id}"))
                     .px_2()
                     .rounded_sm()
                     .text_color(theme.accent)
@@ -1235,6 +1237,7 @@ impl PaperView {
             };
             div()
                 .id(("note", id as usize))
+                .debug_selector(move || format!("note-{id}"))
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -2113,6 +2116,14 @@ impl Render for PaperView {
         div()
             .size_full()
             .flex()
+            // The paper gets the keyboard, unless something that was clicked has it now. Without
+            // this, it would go to the app's root, where the paper's keys don't work.
+            .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                if !window.default_prevented() {
+                    window.focus(&this.focus, cx);
+                    window.prevent_default();
+                }
+            }))
             .child(contents)
             .child(column)
             .when(self.notes_open, |row| {

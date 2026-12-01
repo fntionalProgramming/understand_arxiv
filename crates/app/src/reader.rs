@@ -21,7 +21,7 @@ use crate::{
     citations, contents, formulas,
     home::{self, Home},
     load,
-    paper_view::{self, PaperView, Scroll},
+    paper_view::{self, PaperView, Scroll, ToggleMode},
     perf,
     saving::{Closing, OpenProject, Status},
     system,
@@ -1204,6 +1204,13 @@ impl Render for Reader {
             )
             .on_action(cx.listener(|this, _: &Save, _, cx| this.save(cx)))
             .on_action(cx.listener(|this, _: &ToggleContents, _, cx| this.toggle_contents(cx)))
+            // While the paper has the keyboard, it gets this first.
+            .on_action(cx.listener(|this, _: &ToggleMode, window, cx| {
+                if let Some(view) = this.paper() {
+                    view.update(cx, |view, cx| view.toggle_mode(cx));
+                    window.focus(&view.focus_handle(cx), cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(Zoom::In, cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(Zoom::Out, cx)))
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom(Zoom::Reset, cx)))
@@ -1791,6 +1798,46 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_papers_keys_work_after_a_click_in_a_side_panel(cx: &mut TestAppContext) {
+        let (reader, store, _, cx) = with_paper("reader-panels", cx);
+        let view = select(&reader, cx);
+        crate::canvas_view::tests::measure(&view, cx);
+        cx.update(|window, _| window.activate_window()); // Space needs it.
+        cx.simulate_keystrokes("n w h y enter");
+        let press = |keys, cx: &mut gpui::VisualTestContext| {
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+            view.read_with(cx, |v, _| v.mode())
+        };
+        for panel in ["contents-entry-1", "note-1"] {
+            click(panel, cx);
+            assert_eq!(press("tab", cx), Mode::Canvas, "{panel}");
+            click(panel, cx);
+            press("a ! space", cx);
+            view.update(cx, |v, cx| {
+                let board = &mut v.board;
+                assert_eq!(board.tool.take(), Some(crate::canvas_items::Tool::Arrow));
+                assert!(board.scale() < 1. && board.space, "{panel}");
+                v.hold_space(false, cx);
+                v.zoom_canvas(1., None, cx);
+            });
+            click(panel, cx);
+            assert_eq!(press("tab", cx), Mode::Focus, "{panel}");
+        }
+        // Wherever else the keyboard is, too.
+        cx.update(|window, cx| window.focus(&reader.read(cx).focus.clone(), cx));
+        assert_eq!(press("tab tab", cx), Mode::Focus);
+        assert_eq!(press("tab", cx), Mode::Canvas);
+
+        // But not in a note, which a click still starts.
+        click("edit-note-1", cx);
+        assert_eq!(press("a tab", cx), Mode::Canvas);
+        let notes = view.read_with(cx, |v, cx| v.doc.read(cx).annotations().to_vec());
+        assert_eq!(notes[0].note.as_deref(), Some("whya"));
+        let _ = std::fs::remove_dir_all(store.cache().root());
+    }
+
+    #[gpui::test]
     fn images_are_copied_into_the_project_and_still_there_later(cx: &mut TestAppContext) {
         use crate::canvas_view::tests::measure;
         let (reader, store, id, cx) = with_paper("reader-image", cx);
@@ -1941,6 +1988,7 @@ mod tests {
         cx.simulate_keystrokes("c");
         // From the field to "Short", and then to "Long", which gives the field the keyboard back.
         cx.simulate_keystrokes("tab tab space");
+        assert_eq!(paper.read_with(cx, |p, _| p.mode()), Mode::Focus);
         let keystroke = gpui::Keystroke::parse("space").unwrap();
         cx.simulate_event(gpui::KeyUpEvent { keystroke });
         cx.simulate_input("Why?");
@@ -2077,6 +2125,7 @@ mod tests {
         wait_until(&reader, cx, |r, cx| shown(r, cx).contains("^C"));
         let shown = reader.read_with(cx, shown);
         assert_eq!(shown.trim_end(), "ready:y^[^I^[[A ^[[H^C");
+        assert_eq!(paper.read_with(cx, |p, _| p.mode()), Mode::Focus);
         let _ = std::fs::remove_dir_all(store.cache().root());
     }
 
