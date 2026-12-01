@@ -3,9 +3,12 @@
 /// The zoom levels of the zoom keys.
 pub const STEPS: [f32; 12] = [0.5, 0.67, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2., 3., 4.];
 
-/// Keeps a scale between 25 and 400 %.
+/// Nothing can be zoomed in further than this.
+pub(crate) const MOST_SCALE: f32 = 4.;
+
+/// Keeps a scale between 25 and 400 %, for reading.
 pub fn clamp_scale(scale: f32) -> f32 {
-    scale.clamp(0.25, 4.)
+    scale.clamp(0.25, MOST_SCALE)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

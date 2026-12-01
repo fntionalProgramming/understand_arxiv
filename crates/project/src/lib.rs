@@ -6,12 +6,14 @@
 //! instead of losing what this version doesn't understand.
 
 mod arrows;
+mod camera;
 mod canvas;
 mod doc;
 mod geometry;
 pub mod viewport;
 
 pub use arrows::{hits, midpoint};
+pub use camera::{Camera, area, canvas_zoom, limits};
 pub use canvas::{Arrow, Content, End, Item, Object, Shape, Side, Target};
 pub use doc::ProjectDoc;
 pub use geometry::{Point, Rect, Size};
