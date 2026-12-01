@@ -4,6 +4,8 @@ mod citations;
 mod contents;
 mod formulas;
 mod history;
+#[allow(dead_code)] // Until the create dialog uses it.
+mod import_field;
 mod jump;
 mod load;
 mod paper_view;

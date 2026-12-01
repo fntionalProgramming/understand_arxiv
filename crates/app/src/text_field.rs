@@ -9,8 +9,8 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
-    fill, point, prelude::*, px, relative, size,
+    Role, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
+    actions, div, fill, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::*;
 
@@ -77,8 +77,9 @@ impl EventEmitter<FieldEvent> for TextField {}
 impl TextField {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(true),
             content: SharedString::default(),
+            name: SharedString::default(),
             placeholder: placeholder.into(),
             selected_range: 0..0,
             selection_reversed: false,
@@ -87,6 +88,12 @@ impl TextField {
             last_bounds: None,
             is_selecting: false,
         }
+    }
+
+    /// Names the field for screen readers.
+    pub fn named(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = name.into();
+        self
     }
 
     pub fn text(&self) -> &str {
@@ -106,6 +113,7 @@ impl TextField {
 pub struct TextField {
     focus_handle: FocusHandle,
     content: SharedString,
+    name: SharedString,
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -707,7 +715,15 @@ impl Element for TextElement {
 
 impl Render for TextField {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = match self.name.is_empty() {
+            true => self.placeholder.clone(),
+            false => self.name.clone(),
+        };
         div()
+            .id("text-field")
+            .role(Role::TextInput)
+            .aria_label(name)
+            .aria_value(self.content.clone())
             .flex()
             .key_context("TextField")
             .track_focus(&self.focus_handle(cx))
@@ -736,6 +752,45 @@ impl Render for TextField {
             .text_size(px(14.))
             .child(TextElement { input: cx.entity() })
     }
+}
+
+/// A field in a box with its name above it: `field.focus`, or `field.invalid` with its message.
+pub fn labelled(
+    field: &Entity<TextField>,
+    error: Option<&'static str>,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = Theme::for_window(window);
+    let border = match field.focus_handle(cx).is_focused(window) {
+        _ if error.is_some() => theme.error,
+        true => theme.accent,
+        false => theme.divider,
+    };
+    let input = div()
+        .px_2()
+        .py_1()
+        .overflow_hidden()
+        .rounded_md()
+        .border_1()
+        .border_color(border)
+        .bg(theme.background)
+        .child(field.clone());
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .text_sm()
+        .child(field.read(cx).name.clone())
+        .child(input)
+        .children(error.map(|error| {
+            div()
+                .id("invalid")
+                .role(Role::Alert)
+                .aria_label(error)
+                .text_color(theme.error)
+                .child(error)
+        }))
 }
 
 impl Focusable for TextField {
