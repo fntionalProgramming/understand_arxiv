@@ -3,7 +3,6 @@
 mod card;
 mod citations;
 #[cfg(not(target_family = "wasm"))]
-#[allow(dead_code)] // Until the panel uses it.
 mod claude;
 mod contents;
 mod formulas;
@@ -20,6 +19,9 @@ mod saving;
 #[allow(dead_code)] // Until the panel uses it.
 mod session;
 mod system;
+#[cfg(not(target_family = "wasm"))]
+#[allow(dead_code)] // Until the panel uses it.
+mod terminal;
 mod text_field;
 mod theme;
 mod tokio_bridge;
