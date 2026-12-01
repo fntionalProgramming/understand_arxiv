@@ -28,8 +28,9 @@ const PILL: Duration = Duration::from_secs(10);
 /// The jumps in the open paper. Opening another paper makes a new view, with none.
 #[derive(Default)]
 pub struct Jumps {
-    /// Where each jump started, the latest one last.
-    places: Vec<ListOffset>,
+    /// Where each jump started, the latest one last: down the paper, and across it. The second
+    /// one is at 100 %, so zooming doesn't change it.
+    places: Vec<(ListOffset, f32)>,
     glide: Option<Glide>,
     /// What has to stay where it is, until the next frame draws the new zoom level.
     pub held: Option<Held>,
@@ -51,7 +52,7 @@ impl Jumps {
     /// The zoom changed, and all the heights with it. `held` has to stay where it is.
     pub fn zoomed(&mut self, held: Option<Held>, ratio: f32) {
         self.held = held;
-        for place in &mut self.places {
+        for (place, _) in &mut self.places {
             place.offset_in_item *= ratio;
         }
     }
@@ -154,7 +155,8 @@ impl PaperView {
     /// or as near to that as the ends of the paper allow.
     pub fn jump(&mut self, item: usize, cx: &mut Context<Self>) {
         self.text_moved(cx);
-        self.jumps.places.push(self.list.logical_scroll_top());
+        let place = (self.list.logical_scroll_top(), self.across.offset);
+        self.jumps.places.push(place);
         // The list knows where a row is only below the top of the view. Rows it hasn't measured
         // count as 0 px, but it has measured well past the bottom, where the exact place doesn't
         // matter.
@@ -212,12 +214,14 @@ impl PaperView {
 
     /// Returns to where the latest jump started; false if there's no jump to return from.
     pub fn back_to_text(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(place) = self.jumps.places.pop() else {
+        let Some((place, across)) = self.jumps.places.pop() else {
             return false;
         };
         self.text_moved(cx);
         self.jumps.flash = None;
         self.list.scroll_to(place);
+        self.across.offset = across;
+        self.clamp_across();
         cx.notify();
         true
     }
@@ -390,20 +394,35 @@ mod tests {
     #[gpui::test]
     fn after_a_zoom_the_way_back_still_leads_to_the_same_sentence(cx: &mut TestAppContext) {
         let (view, item, cx) = llama(cx);
+        cx.simulate_resize(size(px(800.), px(700.)));
+        view.update(cx, |v, cx| v.zoom_to(2., None, cx));
+        cx.run_until_parked();
         view.update(cx, |v, cx| {
             v.scroll(crate::paper_view::Scroll::Line(1.), cx)
         });
+        let sideways = |distance: f32, cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.simulate_event(gpui::ScrollEvent {
+                position: point(px(400.), px(400.)),
+                delta: gpui::ScrollDelta::Pixels(point(px(distance), px(0.))),
+                ..Default::default()
+            });
+            view.read_with(cx, |v, _| v.across.offset)
+        };
+        let across = sideways(-200., cx);
         let top = |cx: &mut VisualTestContext| {
             let top = view.read_with(cx, |v, _| v.list.logical_scroll_top());
             (top.item_ix, f32::from(top.offset_in_item))
         };
         let start = top(cx);
         view.update(cx, |v, cx| v.jump(item, cx));
+        assert_ne!(sideways(300., cx), across);
         cx.run_until_parked();
-        view.update(cx, |v, cx| v.zoom_to(2., None, cx));
+        view.update(cx, |v, cx| v.zoom_to(4., None, cx));
         cx.run_until_parked();
         view.update(cx, |v, cx| v.back_to_text(cx));
         assert_eq!(top(cx), (start.0, start.1 * 2.));
+        assert_eq!(view.read_with(cx, |v, _| v.across.offset), across);
     }
 
     #[gpui::test]

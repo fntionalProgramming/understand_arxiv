@@ -835,7 +835,7 @@ pub struct PaperView {
     shortcuts_open: bool,
     items: Arc<Vec<Item>>,
     /// The zoom, and where the view is across the column. Both spaces start in the middle.
-    across: Axis,
+    pub(crate) across: Axis,
     /// Figures loaded from the cache; the rest show placeholders until downloaded.
     images: Arc<Images>,
     pub(crate) formulas: Arc<Formulas>,
@@ -1716,7 +1716,7 @@ impl PaperView {
     }
 
     /// Keeps the column in the view. Returns how wide the view was when it was last drawn.
-    fn clamp_across(&mut self) -> Pixels {
+    pub(crate) fn clamp_across(&mut self) -> Pixels {
         let width = self.list.viewport_bounds().size.width;
         self.across = self.across.clamped(COLUMN_WIDTH, width.into());
         width
