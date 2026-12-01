@@ -4,6 +4,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+use alacritty_terminal::vte::ansi::Rgb;
 use gpui::{
     App, Context, FocusHandle, Focusable, KeyDownEvent, Role, SharedString, Task, Window, div,
     prelude::*,
@@ -12,7 +13,7 @@ use store::Store;
 
 use crate::{
     claude,
-    session::{Session, Size},
+    session::{Palette, Session, Size},
     system,
     theme::Theme,
 };
@@ -45,6 +46,17 @@ pub struct Terminal {
     running: Option<Task<()>>,
 }
 
+fn palette(theme: Theme) -> Palette {
+    let rgb = |color: gpui::Hsla| {
+        let [r, g, b, _] = u32::from(gpui::Rgba::from(color)).to_be_bytes();
+        Rgb { r, g, b }
+    };
+    Palette {
+        text: rgb(theme.text),
+        background: rgb(theme.surface),
+    }
+}
+
 impl Terminal {
     /// `resume` is whether the project had a session before.
     pub fn new(store: Arc<Store>, project: String, resume: bool, cx: &mut Context<Self>) -> Self {
@@ -61,14 +73,15 @@ impl Terminal {
     }
 
     /// Starts Claude Code, unless it has been started before. `prompt` is what it's asked first.
-    pub fn open(&mut self, prompt: Option<String>, cx: &mut Context<Self>) {
+    pub fn open(&mut self, prompt: Option<String>, window: &Window, cx: &mut Context<Self>) {
         // It may have been installed since.
         if matches!(self.status, Status::Idle | Status::NotInstalled) {
-            self.start(prompt, cx);
+            self.start(prompt, window, cx);
         }
     }
 
-    fn start(&mut self, prompt: Option<String>, cx: &mut Context<Self>) {
+    fn start(&mut self, prompt: Option<String>, window: &Window, cx: &mut Context<Self>) {
+        let palette = palette(Theme::for_window(window));
         self.status = Status::Starting;
         self.session = None;
         let resume = self.resume;
@@ -81,7 +94,7 @@ impl Terminal {
             let command = claude::command(&program, &folders, &folder, resume, prompt);
             // Drawing it gives it its real size.
             let (columns, lines) = (80, 24);
-            let started = Session::start(command, Size { columns, lines });
+            let started = Session::start(command, Size { columns, lines }, palette);
             if started.is_ok() {
                 let noted = store.update_project(&project, |info| info.claude_started = true);
                 if let Err(e) = noted.await {
@@ -138,7 +151,7 @@ impl Terminal {
             Status::Exited(_) => {
                 // The button goes away.
                 window.focus(&self.focus, cx);
-                self.start(None, cx);
+                self.start(None, window, cx);
             }
             Status::Idle | Status::Starting | Status::Ready => {}
         }
@@ -231,7 +244,7 @@ pub mod tests {
             folders: vec![folder.clone(), "/bin".into(), "/usr/bin".into()],
             ..Terminal::new(store, project.id, true, cx)
         });
-        terminal.update(cx, |terminal, cx| terminal.open(None, cx));
+        terminal.update_in(cx, |terminal, window, cx| terminal.open(None, window, cx));
         (terminal, folder, cx)
     }
 
@@ -283,7 +296,7 @@ pub mod tests {
         let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));
         let (terminal, cx) =
             cx.add_window_view(|_, cx| Terminal::new(store, "none".into(), false, cx));
-        terminal.update(cx, |terminal, cx| terminal.open(None, cx));
+        terminal.update_in(cx, |terminal, window, cx| terminal.open(None, window, cx));
         cx.run_until_parked();
         terminal.read_with(cx, |terminal, _| {
             assert!(matches!(terminal.status, Status::NotInstalled));

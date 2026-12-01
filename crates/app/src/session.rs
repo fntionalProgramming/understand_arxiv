@@ -22,7 +22,7 @@ use alacritty_terminal::{
     grid::Dimensions,
     sync::FairMutex,
     term::{Config, Osc52, TermMode},
-    vte::ansi::Processor,
+    vte::ansi::{Processor, Rgb, StdSyncHandler},
 };
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
@@ -82,14 +82,59 @@ impl From<Size> for PtySize {
     }
 }
 
+/// The colours of text and background that the program doesn't colour itself.
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub text: Rgb,
+    pub background: Rgb,
+}
+
+/// Black, red, green, yellow, blue, magenta, cyan and white, and then the bright ones. All but
+/// black and white can be read on a light and on a dark background.
+const NAMED: [u32; 16] = [
+    0x1d1d1f, 0xc93c37, 0x2e8b40, 0xa66f00, 0x2f76d2, 0xa347ba, 0x158592, 0xc7c7cc, //
+    0x7c7c82, 0xe5534b, 0x3fa653, 0xc08a1e, 0x4c8fe6, 0xb966cf, 0x2a9fad, 0xf2f2f7,
+];
+
+impl Palette {
+    /// The colour with this number, as xterm numbers them.
+    pub fn color(&self, index: usize) -> Rgb {
+        let level = |n: usize| if n == 0 { 0 } else { (55 + 40 * n) as u8 };
+        let (r, g, b) = match index {
+            0..=15 => {
+                let [_, r, g, b] = NAMED[index].to_be_bytes();
+                (r, g, b)
+            }
+            16..=231 => {
+                let n = index - 16;
+                (level(n / 36), level(n / 6 % 6), level(n % 6))
+            }
+            232..=255 => {
+                let grey = (8 + 10 * (index - 232)) as u8;
+                (grey, grey, grey)
+            }
+            257 => return self.background,
+            _ => return self.text,
+        };
+        Rgb { r, g, b }
+    }
+}
+
 /// What the emulator asks for. It gets no access to the clipboard.
-pub struct Replies(Sender<Vec<u8>>);
+pub struct Replies {
+    input: Sender<Vec<u8>>,
+    palette: Palette,
+}
 
 impl EventListener for Replies {
     fn send_event(&self, event: Event) {
-        if let Event::PtyWrite(reply) = event {
-            self.0.send(reply.into_bytes()).ok();
-        }
+        let reply = match event {
+            Event::PtyWrite(reply) => reply,
+            // Programs choose colours for a light or a dark background with this.
+            Event::ColorRequest(index, reply) => reply(self.palette.color(index)),
+            _ => return,
+        };
+        self.input.send(reply.into_bytes()).ok();
     }
 }
 
@@ -118,7 +163,11 @@ impl Drop for Session {
 
 impl Session {
     /// Starts a program. This can take a moment, so call it off the UI thread.
-    pub fn start(command: CommandBuilder, size: Size) -> Result<(Self, Events), String> {
+    pub fn start(
+        command: CommandBuilder,
+        size: Size,
+        palette: Palette,
+    ) -> Result<(Self, Events), String> {
         let text = |e: &dyn std::fmt::Display| e.to_string();
         let pty = native_pty_system().openpty(size.into());
         let pty = pty.map_err(|e| text(&e))?;
@@ -127,7 +176,11 @@ impl Session {
         let child = pty.slave.spawn_command(command).map_err(|e| text(&e))?;
 
         let (input, typed) = mpsc::channel::<Vec<u8>>();
-        let term = Arc::new(FairMutex::new(emulator(size, input.clone())));
+        let replies = Replies {
+            input: input.clone(),
+            palette,
+        };
+        let term = Arc::new(FairMutex::new(emulator(size, replies)));
         let (end, ended) = mpsc::channel();
         // One message is enough for any number of changes.
         let (change, changed) = async_channel::bounded(1);
@@ -194,12 +247,12 @@ fn paste(text: &str, bracketed: bool) -> String {
     }
 }
 
-fn emulator(size: Size, replies: Sender<Vec<u8>>) -> Term<Replies> {
+fn emulator(size: Size, replies: Replies) -> Term<Replies> {
     let config = Config {
         osc52: Osc52::Disabled,
         ..Config::default()
     };
-    Term::new(config, &size, Replies(replies))
+    Term::new(config, &size, replies)
 }
 
 /// Feeds the output to the emulator until the program has closed the terminal.
@@ -208,7 +261,7 @@ fn read(
     term: &FairMutex<Term<Replies>>,
     changed: &async_channel::Sender<()>,
 ) {
-    let mut parser = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
+    let mut parser = Processor::<StdSyncHandler>::new();
     let mut buffer = [0; 0x1_0000];
     loop {
         match reader.read(&mut buffer) {
@@ -259,6 +312,11 @@ pub mod tests {
         lines: 24,
     };
 
+    pub const PALETTE: Palette = Palette {
+        text: Rgb { r: 9, g: 9, b: 9 },
+        background: Rgb { r: 1, g: 2, b: 3 },
+    };
+
     /// A temporary folder holding a program named `claude` that runs this shell script.
     pub fn fake(name: &str, script: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("arxiv-session-{}-{name}", std::process::id()));
@@ -279,7 +337,7 @@ pub mod tests {
     fn start(folder: &Path) -> (Session, Events) {
         let mut command = CommandBuilder::new(folder.join("claude"));
         command.cwd(folder);
-        Session::start(command, SIZE).unwrap()
+        Session::start(command, SIZE, PALETTE).unwrap()
     }
 
     /// Waits until the grid shows `wanted`.
@@ -291,14 +349,20 @@ pub mod tests {
 
     #[test]
     fn the_programs_questions_are_answered_but_not_about_the_clipboard() {
-        let (input, replies) = mpsc::channel();
-        let term = FairMutex::new(emulator(SIZE, input));
+        let (input, sent) = mpsc::channel();
+        let replies = Replies {
+            input,
+            palette: PALETTE,
+        };
+        let term = FairMutex::new(emulator(SIZE, replies));
         let (change, _changed) = async_channel::bounded(1);
-        // Reads the clipboard, writes to it, and asks where the cursor is.
-        let mut output = &b"hi\x1b]52;c;?\x07\x1b]52;c;aGk=\x07\x1b[6n"[..];
+        // Reads the clipboard, writes to it, and asks for the background and the cursor.
+        let mut output = &b"hi\x1b]52;c;?\x07\x1b]52;c;aGk=\x07\x1b]11;?\x07\x1b[6n"[..];
         read(&mut output, &term, &change);
         drop(term);
-        assert_eq!(replies.iter().collect::<Vec<_>>(), [b"\x1b[1;3R"]);
+        let sent = sent.iter().collect::<Vec<_>>().concat();
+        let expected = "\x1b]11;rgb:0101/0202/0303\x07\x1b[1;3R";
+        assert_eq!(String::from_utf8(sent).unwrap(), expected);
     }
 
     #[test]
