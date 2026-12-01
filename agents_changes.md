@@ -359,3 +359,12 @@ Agents and branches (all start from `try/math`):
 - Choices: S1 to S17 in `decisions.md`; P7, P9, P10 and P14 updated. No crate is new to the tree (S16).
 - Not built, because they're Task 2: home, create dialog, card menu and the new bar. Nothing calls `projects`, `duplicate_project`, `trash_project`, `restore_project` or `project_folder` yet.
 - Not verified: the real Trash and moving a project back out of it, the dialogs and the save panel on screen, the note field by hand, anything in a browser (saving, conflicts between two tabs, the warning before leaving, the download), and VoiceOver.
+
+## coder · try/phase-2 · Home, dialogs and navbar (Phase 2 Task 2)
+
+- The app starts on Home: project cards, a "New project" tile, the create dialog, a card menu with Trash and Undo, and the new navbar. The link field, the Open paper button, the empty page and `history.rs` are gone. ⌘[ goes back through jumps, then Home.
+- New: `card.rs` (a card's text), `home.rs` (Home's state, changed only through `Command`), `home_view.rs` (its look on the Mac), `import_field.rs` (`ArxivImportField`), `web/home.js` and its test. `web_shell.rs` and `web/shell.js` are rewritten around one call each way (H1).
+- `Reader::leave(Next)` is still the only way to close a project. `Next` is now `Home`, `Open(Target)`, `CloseWindow` or `Quit`.
+- `TextField` is now a tab stop, and screen readers get its name. `Reader::tell_page` replaces `announce` and `announce_save`.
+- Choices: H1 to H12 in `decisions.md`. No crates were added.
+- Not verified: anything on screen or in a browser, VoiceOver, the real Trash, Show in Finder and a real menu key.

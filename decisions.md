@@ -27,6 +27,25 @@ cd crates/app && trunk serve --release          # web: http://127.0.0.1:8080
 | `try/annotate` (on `try/tables`) | Select, copy, highlight, underline, notes panel, ⌘/ sheet (A1–A6) | gpui window tests for every gesture and key, including real mouse events over laid-out text; offscreen dark-mode screenshots. **Not tried by hand yet** |
 | `try/round3` | All of the above, merged | All checks pass. Offscreen Metal screenshots (dark and light) of the Transformer and DDPM. **Not opened in a browser; clicks and keys checked only in tests** |
 
+## 2026-11-30: Home, dialogs and navbar (`try/phase-2`)
+
+P2, P3 and P14 as planned. D3's calls, D4 (the Open step) and the paper history are gone.
+
+| # | Chose | Considered, and why not | Undo |
+|---|---|---|---|
+| H1 | The app and the page have one call each way, with a name and a list of texts (`arxivShell(part, fields)` and `shell(action, values)`). Only parts that changed are sent. What's typed on the page goes into the same `TextField`s in Rust | JSON: `app` would need `serde_json` | `web_shell.rs` |
+| H2 | On the web, the canvas and gpui's text area get `visibility: hidden` unless a project is open. From gpui's source: the canvas keeps its size, its resize observer still works, and once shown it takes clicks and the focus that the page gives it | `display: none`: gpui would be resized to 0 × 0, which changes the saved panel height and breaks finding the saved place | The `canvas, textarea` rule in `index.html` |
+| H3 | An import fetches the paper, then makes the project as a separate step. Esc drops both. A running fetch can't be stopped: it ends in the background, so the paper may still be saved, but no project is made and nothing opens. If Esc comes while the project's files are being copied, the Mac may finish the copy, and its card appears the next time the projects are read. In the browser, the copy stops and leaves an unfinished one that isn't listed (S2) | Deleting a finished copy after Esc: deletes without asking | `Home::import`, `Home::cancel` |
+| H4 | The link is checked when the keyboard leaves it, unless it's empty. An empty link is an error only on "Import paper" | Checking an empty link too: switching to the browser to copy a link would show an error | `ArxivImportField::blurred` |
+| H5 | The menu of a project that can't be read has only Show in Finder and Move to Trash. Its card shows the project's id, to tell it apart | The whole menu: nothing else works. No menu: it could never be removed | `Item::works` |
+| H6 | An empty name becomes the paper's title, also in Rename and Edit details. A click outside a dialog doesn't close it, and a Cancel button does the same as Esc | Closing on a click outside: loses what was typed | `Home::submit`, `Home::dialog` |
+| H7 | On the Mac, the grid has one keyboard focus and a current cell, which is announced as the focused one. macOS sends the menu key as the character U+0010 (checked with `UCKeyTranslate`) | A focus for each card: more to keep in step | `home_view.rs` |
+| H8 | Home reads all projects again each time it's shown, with skeleton cards until then, so sizes and dates are up to date. Missing sizes are worked out one at a time after that | Keeping the old cards: they'd be wrong for a moment | `Home::show` |
+| H9 | Why a move, copy or rename failed is shown until the next change. If Undo fails, it's offered for another 10 s | Hiding errors after a few seconds: they can be missed | `Home::change`, `Home::undo` |
+| H10 | While a project opens, or if it can't, the navbar has Home and the app's name. A click on the navbar no longer moves the keyboard | An empty navbar: no way back with the mouse | `Reader::navbar` |
+| H11 | The page handles ⌘N on Home, but a browser may keep it for itself. Then the tile is the way | Another key: not in the spec | The key listener in `shell.js` |
+| H12 | Only the name, not the whole card, is replaced while renaming. A click elsewhere keeps the input open until Return, Esc, a menu or another card | Saving on a click elsewhere: the spec says Return saves | `Home::edit` |
+
 ## 2026-11-30: projects and saving (`try/phase-2`)
 
 P1 to P21 below still apply. These are the choices they left open.

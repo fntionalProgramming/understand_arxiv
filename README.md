@@ -1,8 +1,8 @@
 # aRxiv
 
 A local, native macOS reader for arXiv papers, written in Rust with [gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui).
-Paste an arXiv link, and the paper opens in a clean reading column. It is fetched once, saved as a
-Markdown file, and opens instantly from disk after that. No server, no account: the only network
+Import an arXiv paper, and it opens as a project in a clean reading column. It is fetched once, saved
+as a Markdown file, and opens instantly from disk after that. No server, no account: the only network
 traffic goes to arXiv.
 
 Phase 1: fetch, store and render. Highlights, notes, the AI prompt terminal and the whiteboard
@@ -26,9 +26,18 @@ commit of it.
 ## Run
 
 ```sh
-cargo run --release -p app                    # empty window: paste a link with ⌘V
-cargo run --release -p app -- 2402.08954      # open a paper at launch
+cargo run --release -p app                    # start on Home
+cargo run --release -p app -- 2402.08954      # open a paper's project at launch
 ```
+
+Home shows your projects, the last opened first, and ends with a "New project" tile. The tile (or
+⌘N) asks for an arXiv link or ID, and for a name and a description if you like. "Import paper"
+always makes a new project, and doesn't download a version that's already saved. A link at launch
+opens the last used project for that version, or makes one.
+
+Right-click a card, or use its "…" button, to rename, edit, duplicate or find the project, or move
+it to the Trash. "Undo" is offered for 10 s after that. Only the button goes away: the project
+stays in the Trash.
 
 Any of these forms work: `https://arxiv.org/abs/2402.08954`, `…/abs/2402.08954v1`,
 `…/pdf/2402.08954`, `…/html/2402.08954v1`, `2402.08954`, and old-style IDs like
@@ -43,10 +52,13 @@ dark mode.
 
 | Keys | Action |
 |---|---|
-| ⌘V in the link field | Paste a link (it doesn't open yet) |
-| Return, or the Open paper button | Open the link in the field (the button appears once there's text) |
-| ⌘A ⌘C ⌘X, ← → Home End, Shift | Edit the link like any text field |
-| ⌘[, or ‹ Back | Back to where the last jump to a reference started, then to the previous paper or the start screen |
+| ⌘N on Home | New project |
+| ← → ↑ ↓ on Home | Move between the cards (and up and down in a card's menu) |
+| Return on Home | Open the card, or do what its menu's item says |
+| ⇧F10 or the menu key on Home | Open the card's menu |
+| Tab on Home | Go to the card's "…" button and to Undo; in a dialog, to the next field or button |
+| Esc on Home | Close the menu or dialog (this also stops an import), or keep the old name |
+| ⌘[ | Back to where the last jump to a reference started, then Home |
 | Space, Shift-Space, PageDown, PageUp | Scroll by a page |
 | ↓ / ↑ | Scroll by a line |
 | ⌘↓ / ⌘↑, End / Home | Jump to the end / top |
@@ -89,8 +101,10 @@ cd crates/app && trunk serve --release
 # then open http://127.0.0.1:8080
 ```
 
-The top bar on the web is plain HTML (a normal text field: paste, shortcuts and editing all work as
-in any page); gpui draws the paper below it. Differences on the web:
+The navbar, Home and its dialogs are plain HTML on the web (normal text fields: paste, shortcuts and
+editing all work as in any page), and gpui draws the paper. Differences on the web:
+- Some browsers keep ⌘N for a new window. There's no "Show in Finder", and "Move to Trash" uses a
+  `trash/` area in the browser's storage.
 - arXiv's metadata API doesn't allow browser requests (no CORS header), so the title, authors,
   abstract and version are read from the paper's HTML page. Categories and dates aren't shown.
 - The cache is the browser's IndexedDB (database `cache`): papers, raw HTML and figure bytes.
@@ -120,8 +134,6 @@ cache/v1/
   projects/<id>/papers/               the project's own copy of the paper's files
 ```
 
-Opening a link opens the last used project for that version of the paper, or makes a new one.
-
 Old-style IDs use `_` for `/` in file names, e.g. `math_0601001v1.md`.
 
 Each `.md` file opens in any Markdown editor. Front-matter values are JSON (which is valid YAML),
@@ -137,6 +149,7 @@ cargo test                                    # all tests; no network
 cargo test -p arxiv -- --ignored              # live fetch from arxiv.org
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
+node --test crates/app/web/home.test.js       # the web page
 ARXIV_PERF=1 cargo run --release -p app -- 2307.09288v2   # time to first frame + scroll fps
 ```
 
