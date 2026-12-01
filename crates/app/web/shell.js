@@ -92,6 +92,8 @@ const show = {
         byId("title").textContent = title || "aRxiv";
         document.title = title ? `${title} · aRxiv` : "aRxiv";
         byId("zoom").textContent = zoom;
+        byId("zoom").ariaLabel = `${zoom}, reset zoom`;
+        byId("zoom").hidden = !zoom;
         byId("edited").hidden = save !== "Edited";
         if (save !== oldSave) {
             const [text, ...choices] = saveStates[save] ?? [""];
@@ -177,6 +179,29 @@ window.arxivShell = (part, fields) => {
 
 byId("home-button").addEventListener("click", () => send("home"));
 byId("panel-button").addEventListener("click", togglePanel);
+byId("zoom").addEventListener("click", () => {
+    send("zoom", "Reset");
+    focusApp();
+});
+
+// Safari sends a pinch as these events. Other browsers send Ctrl + scroll, which the app gets
+// itself. Away from the paper, the browser zooms the page.
+let pinched = 1;
+for (const type of ["gesturestart", "gesturechange", "gestureend"]) {
+    window.addEventListener(
+        type,
+        (event) => {
+            if (event.target.tagName !== "CANVAS") return;
+            event.preventDefault();
+            if (type === "gesturestart") pinched = 1;
+            const { left, top } = event.target.getBoundingClientRect();
+            const change = event.scale / pinched - 1;
+            pinched = event.scale;
+            send("pinch", event.clientX - left, event.clientY - top, change);
+        },
+        { passive: false },
+    );
+}
 
 const idOf = (element) => element.closest("[data-id]")?.dataset.id;
 
@@ -259,16 +284,24 @@ byId("undo").addEventListener("click", () => send("undo"));
 // One of the buttons has to be chosen, so Esc doesn't close it.
 unsaved.addEventListener("cancel", (event) => event.preventDefault());
 
-// ⌘S saves the project, not the page, and ⌃` toggles the panel, wherever the keyboard is. Some
-// browsers keep ⌘N.
+const zoomKeys = { "=": "In", "+": "In", "-": "Out", 0: "Reset" };
+
+// ⌘S saves the project, not the page, and ⌃` toggles the panel, wherever the keyboard is. The
+// zoom keys zoom the paper, except on Home and in dialogs. Some browsers keep ⌘N.
 window.addEventListener(
     "keydown",
     (event) => {
         // A second Esc could otherwise close it, even though its `cancel` is prevented.
         if (unsaved.open && event.key === "Escape") event.preventDefault();
-        if (event.shiftKey || event.altKey || event.ctrlKey === event.metaKey) return;
+        if (event.altKey || event.ctrlKey === event.metaKey) return;
         const home = parts.bar[0] === "home";
-        if (event.ctrlKey) {
+        const zoom = zoomKeys[event.key];
+        if (zoom) {
+            if (parts.bar[0] !== "paper" || document.querySelector("dialog[open]")) return;
+            send("zoom", zoom);
+        } else if (event.shiftKey) {
+            return; // ⌘+ needs Shift on some keyboards.
+        } else if (event.ctrlKey) {
             if (event.key !== "`" || parts.bar[0] !== "paper" || unsaved.open) return;
             if (!event.repeat) togglePanel();
         } else if (event.key === "s") {

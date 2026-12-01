@@ -6,13 +6,14 @@
 
 use std::{cell::RefCell, collections::HashMap};
 
-use gpui::{App, Context, point, px};
+use gpui::{App, Context, Pixels, Point, point, px};
 use wasm_bindgen::prelude::*;
 
 use crate::{
     home::{Command, HELP, Home, Item, Kind, List, NEW, Step},
     import_field::{ArxivImportField, INVALID, State},
     reader::Choice,
+    viewport::Zoom,
 };
 
 /// What the user does on the page.
@@ -23,6 +24,10 @@ pub enum Action {
     /// The panel's button, or ⌃`.
     Panel,
     Answer(Choice),
+    /// The zoom button or a zoom key.
+    Zoom(Zoom),
+    /// Safari's pinch: where in the app, and the change, like a `PinchEvent`'s.
+    Pinch(Point<Pixels>, f32),
     OnHome(Command),
     /// Typing in the field with this name.
     Type(String, String),
@@ -60,6 +65,17 @@ fn parse(action: &str, values: Vec<String>) -> Option<Action> {
         "save" => return Some(Action::Save),
         "panel" => return Some(Action::Panel),
         "answer" => return Some(Action::Answer(choice(&value()?)?)),
+        "zoom" => {
+            let name = value()?;
+            let all = [Zoom::In, Zoom::Out, Zoom::Reset];
+            let zoom = all.into_iter().find(|zoom| format!("{zoom:?}") == name);
+            return zoom.map(Action::Zoom);
+        }
+        "pinch" => {
+            let mut number = || value()?.parse().ok().filter(|n: &f32| n.is_finite());
+            let position = point(px(number()?), px(number()?));
+            return Some(Action::Pinch(position, number()?));
+        }
         "type" => return Some(Action::Type(value()?, value()?)),
         "blur" => return Some(Action::Blur),
         "focus" => Command::Focus(value()?),

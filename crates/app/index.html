@@ -250,8 +250,7 @@
                 z-index: 1;
             }
             #saved,
-            #edited,
-            #zoom {
+            #edited {
                 flex: none;
                 color: var(--muted);
             }
@@ -292,7 +291,7 @@
             <div class="row end">
                 <span id="saved" role="status" aria-live="polite"></span>
                 <span id="save-choices" class="choices"></span>
-                <span id="zoom"></span>
+                <button id="zoom" type="button" title="Reset zoom (⌘0)" hidden></button>
                 <button id="panel-button" type="button" aria-label="Toggle panel" title="Toggle panel (⌃`)" hidden>
                     <svg width="16" height="13" aria-hidden="true">
                         <rect x="0.5" y="0.5" width="15" height="12" rx="2" fill="none" stroke="currentColor" />

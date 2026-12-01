@@ -656,6 +656,17 @@ impl Reader {
                     Action::Save => this.save(cx),
                     Action::Panel => this.toggle_panel(window, cx),
                     Action::Answer(choice) => this.choose(choice, window, cx),
+                    Action::Zoom(zoom) => this.zoom(zoom, cx),
+                    // Like the Mac's, so it only zooms over the paper. Its listeners run later,
+                    // when this reader isn't being updated.
+                    Action::Pinch(position, delta) => window.defer(cx, move |window, cx| {
+                        let pinch = gpui::PinchEvent {
+                            position,
+                            delta,
+                            ..Default::default()
+                        };
+                        window.dispatch_event(gpui::PlatformInput::Pinch(pinch), cx);
+                    }),
                     Action::OnHome(command) => {
                         (this.home).update(cx, |home, cx| home.run(command, window, cx));
                     }
