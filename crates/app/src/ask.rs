@@ -7,7 +7,8 @@ use std::{
 
 use document::{Length, Question};
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, Role, SharedString, Task, div, prelude::*, px,
+    AnyElement, App, Context, Entity, EventEmitter, Pixels, Point, Role, SharedString, Task, div,
+    prelude::*, px,
 };
 
 #[cfg(not(target_family = "wasm"))]
@@ -78,6 +79,8 @@ pub struct Asks {
     closed: HashSet<u64>,
     pub cards: Cards,
     pub composer: Option<Composer>,
+    /// Where the menu is.
+    pub menu: Option<Point<Pixels>>,
 }
 
 impl PaperView {

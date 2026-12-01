@@ -1,4 +1,4 @@
-//! The composer for a question about the selected text.
+//! The composer for a question about the selected text, and the menu that opens it.
 
 use std::{cell::Cell, rc::Rc};
 
@@ -50,8 +50,9 @@ impl Composer {
 }
 
 impl PaperView {
-    /// C
+    /// C, or "Ask Claude" in the menu.
     pub fn open_composer(&mut self, _: &AskClaude, window: &mut Window, cx: &mut Context<Self>) {
+        self.asks.menu = None;
         cx.notify();
         let Some((a, b)) = self.selection else {
             return;
@@ -231,5 +232,39 @@ impl PaperView {
         let overlay = canvas(place, |_, mut card, window, cx| card.paint(window, cx));
         let overlay = deferred(overlay.absolute().size_0()).priority(1);
         Some(overlay.into_any_element())
+    }
+
+    /// The paper's menu, where the right click was, if there was selected text.
+    pub fn menu(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let item = div()
+            .id("Ask Claude")
+            .debug_selector(|| "Ask Claude".into())
+            .role(Role::MenuItem)
+            .aria_label("Ask Claude")
+            .px_3()
+            .py_1()
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.divider))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_composer(&AskClaude, window, cx);
+            }))
+            .child("Ask Claude");
+        let menu = div()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.asks.menu = None;
+                cx.notify();
+            }))
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.divider)
+            .bg(theme.surface)
+            .shadow_md()
+            .text_sm()
+            .child(item);
+        let place = anchored().position(self.asks.menu?);
+        let place = place.snap_to_window_with_margin(px(8.)).child(menu);
+        Some(deferred(place).priority(1).into_any_element())
     }
 }

@@ -1358,10 +1358,13 @@ impl PaperView {
         }
     }
 
-    /// Esc closes the shortcut sheet or turns a tool off first, then clears the
+    /// Esc closes the menu or the shortcut sheet or turns a tool off first, then clears the
     /// selection and the selected mark.
     fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.shortcuts_open) && self.tool.take().is_none() {
+        if self.asks.menu.take().is_none()
+            && !std::mem::take(&mut self.shortcuts_open)
+            && self.tool.take().is_none()
+        {
             self.selection = None;
             self.selected = None;
         }
@@ -1876,13 +1879,18 @@ impl Render for PaperView {
                             // menu for selected text.
                             .on_mouse_down(
                                 MouseButton::Right,
-                                cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                                cx.listener(|view, event: &MouseDownEvent, window, cx| {
                                     view.cites.pressed(
                                         event.button,
                                         event.click_count,
                                         event.position,
                                         cx,
                                     );
+                                    if view.selection.is_some() {
+                                        window.focus(&view.focus, cx);
+                                        view.asks.menu = Some(event.position);
+                                        cx.notify();
+                                    }
                                 }),
                             )
                             .on_mouse_move(cx.listener(Self::drag))
@@ -1906,6 +1914,7 @@ impl Render for PaperView {
                 row.child(self.notes_panel(theme, cx))
             })
             .children(self.composer(window, cx))
+            .children(self.menu(theme, cx))
     }
 }
 

@@ -1710,6 +1710,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(store.cache().root());
     }
 
+    #[gpui::test]
+    fn the_paper_menu_asks_too_and_esc_closes_the_composer(cx: &mut TestAppContext) {
+        let (reader, store, _, cx) = with_paper("menu", cx);
+        let right_click = |cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds("text-1-0").unwrap().center();
+            cx.simulate_mouse_down(at, MouseButton::Right, gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        right_click(cx);
+        assert!(
+            cx.debug_bounds("Ask Claude").is_none(),
+            "nothing is selected"
+        );
+        let paper = select(&reader, cx);
+        right_click(cx);
+        click("Ask Claude", cx);
+        assert!(cx.debug_bounds("Ask Claude").is_none());
+        assert!(cx.debug_bounds("composer").is_some());
+        // From the field to the first button.
+        cx.simulate_keystrokes("tab escape");
+        assert!(cx.debug_bounds("composer").is_none());
+        let focus = paper.read_with(cx, |paper, cx| paper.focus_handle(cx));
+        assert!(cx.update(|window, _| focus.is_focused(window)));
+        let _ = std::fs::remove_dir_all(store.cache().root());
+    }
+
     /// A reader whose panel is open and runs this script instead of Claude Code.
     fn with_terminal<'a>(
         script: &str,
