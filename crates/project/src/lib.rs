@@ -10,7 +10,7 @@ mod doc;
 mod geometry;
 pub mod viewport;
 
-pub use canvas::{Arrow, Content, End, Item, Shape, Side, Target};
+pub use canvas::{Arrow, Content, End, Item, Object, Shape, Side, Target};
 pub use doc::ProjectDoc;
 pub use geometry::{Point, Rect, Size};
 

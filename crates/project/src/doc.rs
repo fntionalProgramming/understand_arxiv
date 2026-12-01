@@ -1,15 +1,17 @@
 //! The user's work in memory, changed only through undoable commands.
 
+use std::collections::HashSet;
+
 use document::Annotation;
 
-use crate::Work;
+use crate::{Object, Work};
 
-/// One undoable command: an annotation before and after it. `None` before adds it, `None` after
-/// deletes it, and undo swaps the two.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Change {
-    pub before: Option<Annotation>,
-    pub after: Option<Annotation>,
+/// One undoable command: only the things it changes, before and after it. What's only in
+/// `after` was added, what's only in `before` was deleted, and undo swaps the two.
+#[derive(Debug)]
+struct Change {
+    before: Work,
+    after: Work,
 }
 
 /// A command that was applied, and the version the document had on the other side of it.
@@ -32,17 +34,26 @@ pub struct ProjectDoc {
     saved_version: Option<u64>,
     undo: Vec<Step>,
     redo: Vec<Step>,
-    /// The annotation whose note is being typed, if typing it was the latest command.
-    typing: Option<u64>,
+    /// What is being typed in, if typing was the latest command.
+    typing: Option<Object>,
 }
 
 impl ProjectDoc {
     /// `work` as it was read from disk.
     pub fn new(mut work: Work) -> Self {
-        work.annotations.sort_by_key(|a| a.id);
+        let annotations = work.annotations.iter().map(|a| a.id);
+        let items = work.items.iter().map(|i| i.id);
+        let ids = annotations.chain(items);
+        let ids = ids.chain(work.arrows.iter().map(|a| a.id));
+        // Only a damaged file has ids this high. The new ones can't run out or reach them.
+        let mut last_id = ids.filter(|id| *id < u64::MAX / 2).max().unwrap_or(0);
+        let last = &mut last_id;
+        sort(&mut work.annotations, last, |a| a.id, |a, id| a.id = id);
+        sort(&mut work.items, last, |i| i.id, |i, id| i.id = id);
+        sort(&mut work.arrows, last, |a| a.id, |a, id| a.id = id);
         Self {
-            last_id: work.annotations.last().map_or(0, |a| a.id),
             work,
+            last_id,
             version: 0,
             last_version: 0,
             saved_version: Some(0),
@@ -90,45 +101,49 @@ impl ProjectDoc {
 
     /// Adds an annotation, giving it its id, which is returned.
     pub fn add(&mut self, mut annotation: Annotation) -> u64 {
-        self.last_id += 1;
-        let id = self.last_id;
-        annotation.id = id;
-        self.apply(Change {
-            before: None,
-            after: Some(annotation),
-        });
+        annotation.id = self.new_id();
+        let id = annotation.id;
+        self.apply(Work::default(), one_annotation(annotation));
         id
     }
 
     pub fn delete(&mut self, id: u64) {
-        let before = self.annotation(id).cloned();
-        self.apply(Change {
-            before,
-            after: None,
-        });
+        if let Some(annotation) = self.annotation(id).cloned() {
+            self.apply(one_annotation(annotation), Work::default());
+        }
     }
 
     pub fn edit(&mut self, id: u64, edit: impl FnOnce(&mut Annotation)) {
-        let before = self.annotation(id).cloned();
-        let mut after = before.clone();
-        if let Some(annotation) = &mut after {
-            edit(annotation);
+        if let Some(before) = self.annotation(id).cloned() {
+            let mut after = before.clone();
+            edit(&mut after);
+            self.apply(one_annotation(before), one_annotation(after));
         }
-        self.apply(Change { before, after });
+    }
+
+    fn new_id(&mut self) -> u64 {
+        self.last_id += 1;
+        self.last_id
     }
 
     /// Changes a note with each key typed, so it can be saved at any time. Until
     /// [`note_done`](Self::note_done) or another command, it's all one command.
     pub fn type_note(&mut self, id: u64, note: Option<String>) {
-        let (same, steps) = (self.typing == Some(id), self.undo.len());
-        self.edit(id, |a| a.note = note);
+        self.type_in(Object::Annotation(id), |doc| {
+            doc.edit(id, |a| a.note = note)
+        });
+    }
+
+    fn type_in(&mut self, object: Object, edit: impl FnOnce(&mut Self)) {
+        let (same, steps) = (self.typing == Some(object), self.undo.len());
+        edit(self);
         if same
             && self.undo.len() > steps
             && let (Some(last), Some(first)) = (self.undo.pop(), self.undo.last_mut())
         {
             first.change.after = last.change.after;
         }
-        self.typing = (self.undo.len() > steps || same).then_some(id);
+        self.typing = (self.undo.len() > steps || same).then_some(object);
     }
 
     /// The note is finished: typing in it again is a new command.
@@ -148,7 +163,8 @@ impl ProjectDoc {
             // The document changes on the other side too, so its old version may not be reused.
             self.last_version += 1;
             step.version = self.last_version;
-            all.extend(step.change.before.iter_mut().chain(&mut step.change.after));
+            let Change { before, after } = &mut step.change;
+            all.extend(before.annotations.iter_mut().chain(&mut after.annotations));
         }
         for annotation in all.into_iter().filter(|a| a.id == id) {
             if let Some(question) = &mut annotation.question {
@@ -160,15 +176,15 @@ impl ProjectDoc {
     }
 
     /// Applies a command, unless it changes nothing.
-    fn apply(&mut self, change: Change) {
-        if change.before == change.after {
+    fn apply(&mut self, before: Work, after: Work) {
+        if before == after {
             return;
         }
-        replace(&mut self.work, &change.before, &change.after);
+        replace(&mut self.work, &before, &after);
         self.typing = None;
         self.redo.clear();
         self.undo.push(Step {
-            change,
+            change: Change { before, after },
             version: self.version,
         });
         self.last_version += 1;
@@ -200,15 +216,38 @@ impl ProjectDoc {
     }
 }
 
-/// Puts `new` where `old` is, keeping the annotations in the order of their ids.
-fn replace(work: &mut Work, old: &Option<Annotation>, new: &Option<Annotation>) {
-    let annotations = &mut work.annotations;
-    if let Some(old) = old {
-        annotations.retain(|a| a.id != old.id);
+/// Sorts things by their ids. If a damaged file uses one twice, the first keeps it, and the
+/// others get new ones.
+fn sort<T>(all: &mut [T], last_id: &mut u64, id: impl Fn(&T) -> u64, set_id: impl Fn(&mut T, u64)) {
+    let mut used = HashSet::new();
+    for one in all.iter_mut() {
+        if !used.insert(id(one)) {
+            *last_id += 1;
+            set_id(one, *last_id);
+        }
     }
-    if let Some(new) = new {
-        let at = annotations.partition_point(|a| a.id < new.id);
-        annotations.insert(at, new.clone());
+    all.sort_by_key(id);
+}
+
+fn one_annotation(annotation: Annotation) -> Work {
+    Work {
+        annotations: vec![annotation],
+        ..Work::default()
+    }
+}
+
+/// Puts everything in `new` where everything in `old` is.
+fn replace(work: &mut Work, old: &Work, new: &Work) {
+    let annotations = (&old.annotations, &new.annotations);
+    replace_in(&mut work.annotations, annotations, |a| a.id);
+}
+
+/// Keeps the things in the order of their ids.
+fn replace_in<T: Clone>(all: &mut Vec<T>, (old, new): (&Vec<T>, &Vec<T>), id: impl Fn(&T) -> u64) {
+    all.retain(|one| !old.iter().any(|old| id(old) == id(one)));
+    for new in new {
+        let at = all.partition_point(|one| id(one) < id(new));
+        all.insert(at, new.clone());
     }
 }
 
@@ -289,6 +328,19 @@ mod tests {
         assert!(doc.annotations().is_empty());
         while doc.redo() {}
         assert_eq!(doc.work(), &end);
+    }
+
+    #[test]
+    fn a_damaged_files_ids_are_made_unique() {
+        let ids = [3, 1, 3, u64::MAX];
+        let annotations = ids.map(|id| Annotation { id, ..mark() }).to_vec();
+        let mut doc = ProjectDoc::new(Work {
+            annotations,
+            ..Work::default()
+        });
+        let ids = |doc: &ProjectDoc| doc.annotations().iter().map(|a| a.id).collect::<Vec<_>>();
+        assert_eq!(ids(&doc), [1, 3, 4, u64::MAX]);
+        assert_eq!(doc.add(mark()), 5);
     }
 
     #[test]

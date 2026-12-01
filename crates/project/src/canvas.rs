@@ -66,6 +66,15 @@ pub enum Shape {
     Elbow,
 }
 
+/// Something the user made that can be seen on the canvas, by its id. In this order, each kind
+/// is drawn over the one before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Object {
+    Annotation(u64),
+    Item(u64),
+    Arrow(u64),
+}
+
 impl Side {
     /// The middle of this side.
     pub fn middle(self, of: Rect) -> Point {
