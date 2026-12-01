@@ -659,4 +659,41 @@ mod tests {
         frame(cx);
         assert!(drawn(cx).size.width > px(30.));
     }
+    #[gpui::test]
+    fn deleting_a_mark_never_deletes_the_item_selected_before_it(cx: &mut TestAppContext) {
+        let (view, cx) = open_canvas(cx);
+        cx.simulate_keystrokes("shift-cmd-n"); // The Notes panel.
+        let counts = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, cx| {
+                let doc = v.doc.read(cx);
+                (doc.annotations().len(), doc.items().len())
+            })
+        };
+        let start = view.read_with(cx, |v, _| v.board.center());
+        let bounds = Rect {
+            x: start.x,
+            y: start.y,
+            width: 80.,
+            height: 60.,
+        };
+        // From its card, and after editing its note.
+        for (click_first, delete) in [("note", "tool-delete"), ("edit-note", "backspace")] {
+            let item = view.update(cx, |v, cx| {
+                let item = v.add_item(Content::Sticky("Keep me".into()), bounds, cx);
+                v.selection = Some(((29, 0), (29, 4)));
+                item
+            });
+            cx.simulate_keystrokes("h");
+            let mark = view.read_with(cx, |v, cx| v.doc.read(cx).annotations()[0].id);
+            view.update(cx, |v, cx| v.select_object(Object::Item(item), cx));
+            frame(cx);
+            let before = counts(cx);
+            click(format!("{click_first}-{mark}").leak(), cx);
+            match delete {
+                "backspace" => cx.simulate_keystrokes("enter backspace"),
+                button => click(button, cx),
+            }
+            assert_eq!(counts(cx), (0, before.1), "{click_first}");
+        }
+    }
 }

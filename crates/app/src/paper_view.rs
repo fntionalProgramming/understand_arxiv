@@ -1078,7 +1078,8 @@ impl PaperView {
                     note: None,
                     question: None,
                 };
-                self.selected = Some(self.edit(cx, |doc| doc.add(annotation)));
+                let id = self.edit(cx, |doc| doc.add(annotation));
+                self.select_mark(Some(id));
             }
         } else if let Some(id) = self.selected {
             self.edit(cx, |doc| doc.edit(id, |a| a.mark = mark));
@@ -1113,7 +1114,7 @@ impl PaperView {
         let field = self.note_field(window, cx);
         field.update(cx, |field, cx| field.set_text(existing, cx));
         window.focus(&field.focus_handle(cx), cx);
-        self.selected = Some(id);
+        self.select_mark(Some(id));
         self.editing = Some(id);
         self.notes_open = true;
         cx.notify();
@@ -1157,9 +1158,16 @@ impl PaperView {
             || self.is_editing_text(window, cx)
     }
 
+    /// Selects a mark (or none), and nothing on the canvas. Otherwise, deleting the mark would
+    /// delete an item or arrow instead.
+    pub(crate) fn select_mark(&mut self, id: Option<u64>) {
+        self.selected = id;
+        self.board.selected = None;
+    }
+
     /// Selects a mark and scrolls its text into view.
     fn jump_to(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.selected = Some(id);
+        self.select_mark(Some(id));
         let mark = self.doc.read(cx).annotation(id);
         if let Some(block) = mark.and_then(|a| self.position(&a.from)) {
             self.go_to(block.0 + 1, cx);
@@ -1434,7 +1442,7 @@ impl PaperView {
             }
         } else if let Some(at) = started.filter(|_| event.button == MouseButton::Left && !cited) {
             // A plain click selects the mark under it, or deselects; a mark with a note shows it.
-            self.selected = self.annotation_at(at, cx);
+            self.select_mark(self.annotation_at(at, cx));
             let mark = self
                 .selected
                 .and_then(|id| self.doc.read(cx).annotation(id));

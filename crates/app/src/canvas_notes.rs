@@ -232,8 +232,7 @@ impl PaperView {
     ) {
         window.focus(&self.focus_handle(cx), cx);
         self.selection = None;
-        self.selected = Some(id);
-        self.board.selected = None;
+        self.select_mark(Some(id));
         if event.click_count == 2 {
             self.edit_note(id, window, cx);
         }
