@@ -62,7 +62,12 @@ pub async fn put(root: &Path, key: &str, bytes: &[u8]) -> io::Result<Stamp> {
     }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
-    let mut file = fs::File::create(&tmp)?;
+    // Always a new file: opening one that's there could follow a link out of the folder.
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut file = fs::File::create_new(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     // Renaming keeps it, and after the rename another program could already have changed it.

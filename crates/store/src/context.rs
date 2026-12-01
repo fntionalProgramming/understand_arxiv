@@ -4,7 +4,8 @@
 
 use std::{fs, io, io::Write as _, path::Path};
 
-use project::Info;
+use document::{Anchor, Annotation, Length, Mark, Position, covered_text};
+use project::{Info, Work};
 
 use crate::{Store, StoreError, projects::key};
 
@@ -16,6 +17,24 @@ impl Store {
         let key = key(id, "CLAUDE.md");
         create(&self.cache.path(&key), &instructions(&info))
             .map_err(|source| StoreError::Cache { key, source })
+    }
+
+    /// Writes `notes.md` and `qa-history.md` again, from what is saved. `texts` holds the id and
+    /// the plain text of each of the paper's blocks.
+    pub async fn write_notes(
+        &self,
+        id: &str,
+        texts: &[(String, String)],
+    ) -> Result<(), StoreError> {
+        let _lock = self.lock.lock().await;
+        let work = self.read_project(id).await?.work;
+        let (notes, history) = (notes(&work, texts), history(&work, texts));
+        self.cache
+            .put(&key(id, "notes.md"), notes.as_bytes())
+            .await?;
+        self.cache
+            .put(&key(id, "qa-history.md"), history.as_bytes())
+            .await
     }
 }
 
@@ -57,10 +76,70 @@ fn code(text: &str) -> String {
     format!("`{text}`")
 }
 
+fn notes(work: &Work, texts: &[(String, String)]) -> String {
+    let marks = work.annotations.iter().map(|a| {
+        let kind = match a.mark {
+            Mark::Highlight => "Highlight",
+            Mark::Underline => "Underline",
+        };
+        let note = a.note.as_deref().map(|note| ("Note", note));
+        (kind, passage(a, texts), note.into_iter().collect())
+    });
+    sections("Notes and highlights", marks)
+}
+
+fn history(work: &Work, texts: &[(String, String)]) -> String {
+    let asked = work.annotations.iter().filter_map(|a| {
+        let question = a.question.as_ref()?;
+        let answer = match (&question.answer, question.length) {
+            (Some(answer), _) => answer,
+            (None, Length::Long) => "The answer is in the terminal.",
+            (None, Length::Short) => "There's no answer yet.",
+        };
+        let parts = vec![("Question", question.text.as_str()), ("Answer", answer)];
+        Some(("Passage", passage(a, texts), parts))
+    });
+    sections("Questions and answers", asked)
+}
+
+/// A section for each passage, with its heading, the passage, and more texts with their names.
+fn sections<'a>(
+    title: &str,
+    all: impl Iterator<Item = (&'a str, String, Vec<(&'a str, &'a str)>)>,
+) -> String {
+    let mut out = format!("# {title}\n");
+    for (heading, passage, parts) in all {
+        out += &format!("\n## {heading}\n\n{}", quoted(&passage));
+        for (name, text) in parts {
+            out += &format!("\n{name}:\n\n{}", quoted(text));
+        }
+    }
+    out
+}
+
+/// A blockquote. Every kind of new line starts with `>`, so no text can look like a heading.
+fn quoted(text: &str) -> String {
+    let ends = |c: char| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}');
+    text.split(ends).map(|line| format!("> {line}\n")).collect()
+}
+
+/// The text that is marked; empty if it isn't in the paper.
+fn passage(annotation: &Annotation, texts: &[(String, String)]) -> String {
+    let position = |anchor: &Anchor| -> Option<Position> {
+        let block = texts.iter().position(|(id, _)| *id == anchor.block)?;
+        Some((block, anchor.offset))
+    };
+    let (from, to) = (position(&annotation.from), position(&annotation.to));
+    let text = |block: usize| Some(texts.get(block)?.1.as_str());
+    let parts = from.zip(to).map(|(from, to)| covered_text(from, to, text));
+    parts.unwrap_or_default().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::projects::tests::with_paper;
+    use crate::projects::tests::{with_paper, work};
+    use document::Question;
     use pollster::block_on;
 
     #[test]
@@ -84,6 +163,50 @@ mod tests {
             fs::write(&file, "mine").unwrap();
             store.write_instructions(&id).await.unwrap();
             assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
+        });
+        fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[test]
+    fn the_notes_and_questions_are_quoted_and_never_follow_a_link() {
+        let (store, meta) = with_paper("notes");
+        let mut work = work();
+        work.annotations[0].note = Some("why\r# not a heading".into());
+        let question = |length, answer: Option<&str>| Question {
+            text: "What\n## is it?".into(),
+            length,
+            answer: answer.map(str::to_string),
+        };
+        for asked in [
+            question(Length::Short, Some("A thing.")),
+            question(Length::Long, None),
+        ] {
+            let mut mark = work.annotations[0].clone();
+            mark.id += 1;
+            mark.question = Some(asked);
+            work.annotations.push(mark);
+        }
+        let texts = [("S1.p1".to_string(), "Attention".to_string())];
+        block_on(async {
+            let id = store.create_project(&meta, "", "", 5).await.unwrap();
+            store.write_work(&id, &work).await.unwrap();
+            let folder = store.project_folder(&id);
+            let outside = store.cache().root().join("outside");
+            fs::write(&outside, "mine").unwrap();
+            for link in ["notes.md", "notes.md.tmp", "qa-history.md.tmp"] {
+                std::os::unix::fs::symlink(&outside, folder.join(link)).unwrap();
+            }
+            store.write_notes(&id, &texts).await.unwrap();
+            assert_eq!(fs::read_to_string(outside).unwrap(), "mine");
+
+            let notes = fs::read_to_string(folder.join("notes.md")).unwrap();
+            let first = "## Underline\n\n> Atte\n\nNote:\n\n> why\n> # not a heading\n";
+            assert!(notes.contains(first), "{notes}");
+            let history = fs::read_to_string(folder.join("qa-history.md")).unwrap();
+            let asked = "> Atte\n\nQuestion:\n\n> What\n> ## is it?\n\nAnswer:\n\n> ";
+            for answer in ["A thing.", "The answer is in the terminal."] {
+                assert!(history.contains(&format!("{asked}{answer}\n")), "{history}");
+            }
         });
         fs::remove_dir_all(store.cache().root()).unwrap();
     }
