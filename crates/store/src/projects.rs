@@ -5,6 +5,9 @@
 //! projects/<id>/project.json       name, description, last opened, size
 //! projects/<id>/document.json      the user's work
 //! projects/<id>/view.json          zoom, scroll, open panels
+//! projects/<id>/CLAUDE.md          what Claude Code reads (see `context.rs`), and:
+//! projects/<id>/notes.md           the marks and notes
+//! projects/<id>/qa-history.md      the questions and answers
 //! projects/<id>/papers/…           its own copy of the paper, laid out like papers/
 //! ```
 //!
@@ -46,7 +49,7 @@ pub struct Trashed {
 }
 
 /// The folder of a project, or the file `name` in it.
-fn key(id: &str, name: &str) -> String {
+pub(crate) fn key(id: &str, name: &str) -> String {
     format!("projects/{id}/{name}")
 }
 
@@ -355,7 +358,7 @@ fn move_to_trash(_: PathBuf) -> io::Result<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use document::{Anchor, Annotation, Color, Document, Mark};
     use pollster::block_on;
@@ -363,7 +366,7 @@ mod tests {
     const FIGURE: &str = "https://arxiv.org/html/a.png";
 
     /// A store in a temporary folder, with one saved paper.
-    fn with_paper(name: &str) -> (Store, Metadata) {
+    pub fn with_paper(name: &str) -> (Store, Metadata) {
         let dir =
             std::env::temp_dir().join(format!("arxiv-projects-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -388,7 +391,7 @@ mod tests {
         (store, meta)
     }
 
-    fn work() -> Work {
+    pub fn work() -> Work {
         let at = |offset| Anchor {
             block: "S1.p1".into(),
             offset,

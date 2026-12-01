@@ -10,6 +10,7 @@
 //! Projects are described in `projects.rs`.
 
 mod cache;
+mod context;
 mod markdown;
 mod projects;
 mod read;
