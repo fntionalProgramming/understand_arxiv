@@ -5,7 +5,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
     rc::Rc,
     sync::Arc,
@@ -1631,31 +1631,35 @@ impl PaperView {
         spans
     }
 
-    /// What to draw over one list item's text.
-    fn paint_for(
-        ix: usize,
-        texts: &[String],
-        spans: &[(Position, Position, HighlightStyle)],
-        pointer: &Pointer,
-        hit: &Hit,
-    ) -> Paint {
-        let block = ix.checked_sub(1).filter(|b| *b < texts.len());
-        let mut marks = Vec::new();
-        if let Some(block) = block {
-            let len = texts[block].chars().count();
-            for (from, to, style) in spans {
-                if let Some(range) = document::covered(*from, *to, block, len) {
-                    marks.push((range, *style));
-                }
-            }
-        }
-        Paint {
-            block,
-            marks,
-            pointer: pointer.clone(),
-            hit: hit.clone(),
-            links: true,
-            ends: Vec::new(),
+    /// How to draw the paper's rows in this frame.
+    pub(crate) fn row_painter(&self, window: &Window, cx: &mut Context<Self>) -> RowPainter {
+        // Blocks where a noted mark starts get a dot in the margin.
+        let noted = self.doc.read(cx).annotations().iter();
+        let noted = noted.filter(|a| a.note.is_some());
+        let noted = noted.filter_map(|a| self.position(&a.from).map(|p| p.0));
+        let asked = self.marks_shown(cx).iter().filter(|a| {
+            let question = a.question.as_ref();
+            question.is_some_and(|question| question.length == Length::Long)
+        });
+        let asked = asked.filter_map(|a| Some((a.id, self.position(&a.to)?)));
+        RowPainter {
+            items: self.items.clone(),
+            images: self.images.clone(),
+            formulas: self.formulas.clone(),
+            pictures: self.pictures.clone(),
+            texts: self.texts.clone(),
+            spans: self.spans(Theme::for_window(window), cx),
+            noted: noted.collect(),
+            asked: asked.collect(),
+            ends: (self.asks.composer.as_ref())
+                .map(Composer::end)
+                .into_iter()
+                .collect(),
+            pointer: self.pointer.clone(),
+            hit: self.cites.hit.clone(),
+            flash: self.jump_flash(window, cx),
+            zoom: self.zoom_level(),
+            view: cx.entity(),
         }
     }
 
@@ -1794,86 +1798,23 @@ impl Render for PaperView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.restore_scroll(window);
         let width = self.clamp_across();
-        let items = self.items.clone();
-        let images = self.images.clone();
-        let formulas = (self.formulas.clone(), self.pictures.clone());
         let zoom = self.across.scale;
         let left = px(self.across.to_screen(0.));
-        let spans = Arc::new(self.spans(Theme::for_window(window), cx));
-        // Blocks where a noted mark starts get a dot in the margin.
-        let noted: Arc<std::collections::HashSet<usize>> = Arc::new(
-            self.doc
-                .read(cx)
-                .annotations()
-                .iter()
-                .filter(|a| a.note.is_some())
-                .filter_map(|a| self.position(&a.from).map(|p| p.0))
-                .collect(),
-        );
-        let (texts, pointer, hit) = (
-            self.texts.clone(),
-            self.pointer.clone(),
-            self.cites.hit.clone(),
-        );
         let (cards, view) = (self.asks.cards.clone(), cx.entity());
-        let end = self.asks.composer.as_ref().map(Composer::end);
-        let asked = self.marks_shown(cx).iter().filter(|a| {
-            let question = a.question.as_ref();
-            question.is_some_and(|question| question.length == Length::Long)
-        });
-        let asked: Vec<_> = asked
-            .filter_map(|a| Some((a.id, self.position(&a.to)?)))
-            .collect();
         let step = self.jump_step(window, cx);
-        let flash = self.jump_flash(window, cx);
+        let rows = self.row_painter(window, cx);
         let paper = list(self.list.clone(), move |ix, window, cx| {
             let theme = Theme::for_window(window);
-            let metrics = Metrics::new(zoom, theme.text, window);
-            let mut paint = Self::paint_for(ix, &texts, &spans, &pointer, &hit);
             // A step lays the rows out twice, and gpui accepts each accessibility node only once
             // per frame (a debug build panics), so the next frame draws them.
-            paint.links = step.is_none();
-            paint.ends.extend(end.clone());
-            let here = asked.iter().filter(|(_, to)| Some(to.0) == paint.block);
-            let mut markers = Vec::new();
-            for &(id, to) in here {
-                let end = TextEnd::default();
-                paint.ends.push((to, end.clone()));
-                markers.push(ask::marker(id, end, &view, zoom, paint.links, theme));
-            }
+            let names = step.is_none();
             let column = div()
                 .flex_none()
                 .w(px(COLUMN_WIDTH * zoom))
                 .relative()
                 .left(left)
-                .child(
-                    div()
-                        .relative()
-                        .when(
-                            ix.checked_sub(1).is_some_and(|b| noted.contains(&b)),
-                            |column| {
-                                column.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(-16. * zoom))
-                                        .top(px(9. * zoom))
-                                        .size(px(8. * zoom))
-                                        .rounded_full()
-                                        .bg(theme.accent),
-                                )
-                            },
-                        )
-                        .child(render_item(
-                            &items[ix], &images, &formulas, theme, metrics, &paint, window, cx,
-                        ))
-                        .children(markers)
-                        .children(
-                            flash
-                                .filter(|(item, _)| *item == ix)
-                                .map(|(_, opacity)| flash_overlay(opacity, zoom, theme)),
-                        ),
-                )
-                .children(cards.under(ix, &view, zoom, paint.links, theme, window))
+                .child(rows.draw(ix, names, window, cx))
+                .children(cards.under(ix, &view, zoom, names, theme, window))
                 .children(step.filter(|step| step.item == ix).map(Step::place_row));
             let row = div().w_full().flex().flex_col().items_center();
             row.child(column).into_any_element()
@@ -2007,6 +1948,98 @@ impl Render for PaperView {
             })
             .children(self.composer(window, cx))
             .children(self.menu(theme, cx))
+    }
+}
+
+/// What it takes to draw the paper's rows (its title, then its blocks) in one frame.
+pub(crate) struct RowPainter {
+    items: Arc<Vec<Item>>,
+    images: Arc<Images>,
+    formulas: Arc<Formulas>,
+    pictures: Pictures,
+    texts: Arc<Vec<String>>,
+    spans: Vec<(Position, Position, HighlightStyle)>,
+    /// The blocks with a dot in the margin.
+    noted: HashSet<usize>,
+    /// Each long question, and where its passage ends.
+    asked: Vec<(u64, Position)>,
+    /// The places to note once they're laid out.
+    pub ends: Vec<(Position, TextEnd)>,
+    pointer: Pointer,
+    hit: Hit,
+    flash: Option<(usize, f32)>,
+    zoom: f32,
+    view: Entity<PaperView>,
+}
+
+impl RowPainter {
+    /// Draws one row, without the cards under it. `names` is whether screen readers get its
+    /// citations and buttons, because that must be only once per frame.
+    pub fn draw(&self, ix: usize, names: bool, window: &mut Window, cx: &mut App) -> Div {
+        let (theme, zoom) = (Theme::for_window(window), self.zoom);
+        let metrics = Metrics::new(zoom, theme.text, window);
+        let mut paint = self.paint_for(ix);
+        paint.links = names;
+        let here = self
+            .asked
+            .iter()
+            .filter(|(_, to)| Some(to.0) == paint.block);
+        let mut markers = Vec::new();
+        for &(id, to) in here {
+            let end = TextEnd::default();
+            paint.ends.push((to, end.clone()));
+            markers.push(ask::marker(id, end, &self.view, zoom, names, theme));
+        }
+        let dot = div()
+            .absolute()
+            .left(px(-16. * zoom))
+            .top(px(9. * zoom))
+            .size(px(8. * zoom))
+            .rounded_full()
+            .bg(theme.accent);
+        let noted = paint.block.is_some_and(|block| self.noted.contains(&block));
+        let formulas = (self.formulas.clone(), self.pictures.clone());
+        div()
+            .relative()
+            .children(noted.then_some(dot))
+            .child(render_item(
+                &self.items[ix],
+                &self.images,
+                &formulas,
+                theme,
+                metrics,
+                &paint,
+                window,
+                cx,
+            ))
+            .children(markers)
+            .children(
+                self.flash
+                    .filter(|(item, _)| *item == ix)
+                    .map(|(_, opacity)| flash_overlay(opacity, zoom, theme)),
+            )
+    }
+
+    /// What to draw over one row's text.
+    fn paint_for(&self, ix: usize) -> Paint {
+        let block = ix.checked_sub(1).filter(|b| *b < self.texts.len());
+        let mut marks = Vec::new();
+        if let Some(block) = block {
+            let len = self.texts[block].chars().count();
+            for (from, to, style) in &self.spans {
+                if let Some(range) = document::covered(*from, *to, block, len) {
+                    marks.push((range, *style));
+                }
+            }
+        }
+        Paint {
+            block,
+            marks,
+            pointer: self.pointer.clone(),
+            hit: self.hit.clone(),
+            links: true,
+            ends: self.ends.clone(),
+        }
     }
 }
 
