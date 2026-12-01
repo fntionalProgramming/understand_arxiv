@@ -8,15 +8,16 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, AvailableSpace, Bounds, Context, Pixels, Role, Window, canvas, div, prelude::*, px,
-    size,
+    AnyElement, App, AvailableSpace, Bounds, Context, DispatchPhase, Entity, Focusable, Hitbox,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Role, ScrollEvent, Task,
+    Window, canvas, div, prelude::*, px, size,
 };
 use project::{Camera, Mode, Point, Rect, Rows, Size};
 use web_time::Instant;
 
 use crate::{
-    jump::{Above, Held},
-    paper_view::{COLUMN_WIDTH, PaperView},
+    jump::{Above, Held, left},
+    paper_view::{COLUMN_WIDTH, FitAll, FitSelection, PaperView},
     theme::Theme,
 };
 
@@ -24,6 +25,17 @@ use crate::{
 const SLICE: Duration = Duration::from_millis(4);
 /// How far the frame's edges are from the paper's text.
 const MARGIN: f32 = 32.;
+const MARGIN_AROUND: Size = Size {
+    width: MARGIN,
+    height: MARGIN,
+};
+/// Below this scale, text is drawn as grey bars.
+const BARS_BELOW: f32 = 0.3;
+
+/// How long the canvas has to rest past its edge before it goes back there, and how long that
+/// takes.
+const REST: Duration = Duration::from_millis(100);
+const RETURN: Duration = Duration::from_millis(200);
 
 pub const LOADING: &str = "Preparing the canvas…";
 
@@ -39,11 +51,26 @@ pub struct Board {
     camera: Camera,
     /// Where the camera has to go before anything is shown.
     start: Option<Start>,
+    /// The camera goes back to the edge from here, since then.
+    returning: Option<(Camera, Instant)>,
+    /// Waits until the wheel rests.
+    rest: Option<Task<()>>,
+    /// Space is held: dragging pans.
+    pub space: bool,
+    gesture: Option<Gesture>,
+    /// Where each jump to a reference started, the latest one last.
+    pub places: Vec<Camera>,
     /// The area and the view that the camera was last kept in.
     kept_in: Option<(Rect, Size)>,
     opened: Instant,
     /// Where the canvas (or the reading view) was last drawn.
     pub view: Rc<Cell<Bounds<Pixels>>>,
+}
+
+/// What the held mouse button does.
+enum Gesture {
+    /// The pointer was here last.
+    Pan(gpui::Point<Pixels>),
 }
 
 /// A place to put in the middle of the view.
@@ -69,6 +96,11 @@ impl Default for Board {
                 scale: 1.,
             },
             start: None,
+            returning: None,
+            rest: None,
+            space: false,
+            gesture: None,
+            places: Vec::new(),
             kept_in: None,
             opened: Instant::now(),
             view: Rc::default(),
@@ -80,6 +112,11 @@ impl Board {
     /// Whether the canvas is open.
     pub fn is_open(&self) -> bool {
         self.mode == Mode::Canvas
+    }
+
+    #[cfg(test)]
+    pub fn is_settled(&self) -> bool {
+        self.settled
     }
 
     /// Opens the canvas of a reopened project, where it was left or else at this place.
@@ -101,6 +138,10 @@ impl Board {
 
     pub fn scale(&self) -> f32 {
         self.camera.scale
+    }
+
+    pub fn camera_now(&self) -> Camera {
+        self.camera
     }
 
     /// What `view.json` keeps.
@@ -134,6 +175,87 @@ impl Board {
         })
     }
 
+    /// Whether the canvas is open and shown.
+    fn is_ready(&self) -> bool {
+        self.is_open() && self.rows.is_some() && self.start.is_none() && self.kept_in.is_some()
+    }
+
+    pub fn is_panning(&self) -> bool {
+        matches!(self.gesture, Some(Gesture::Pan(_)))
+    }
+
+    /// How far the camera can go.
+    fn area(&self) -> Option<Rect> {
+        Some(project::area(self.paper()?, None, self.view_size()))
+    }
+
+    /// Where a point in the window is in the view.
+    fn in_view(&self, point: gpui::Point<Pixels>) -> Point {
+        let point = point - self.view.get().origin;
+        Point {
+            x: point.x.into(),
+            y: point.y.into(),
+        }
+    }
+
+    /// Zooms and moves the camera, and keeps it in the area.
+    pub fn look(&mut self, camera: Camera) {
+        if let Some(area) = self.area().filter(|_| self.is_ready()) {
+            let view = self.view_size();
+            self.returning = None;
+            self.camera = camera.zoomed(camera.scale, self.middle(), area, view);
+        }
+    }
+
+    fn zoom(&mut self, scale: f32, at: Option<gpui::Point<Pixels>>) {
+        if let Some(area) = self.area().filter(|_| self.is_ready()) {
+            let at = at.map_or(self.middle(), |at| self.in_view(at));
+            self.returning = None;
+            self.camera = self.camera.zoomed(scale, at, area, self.view_size());
+        }
+    }
+
+    /// Moves the canvas this far on the screen. It can go a little past its edge.
+    fn pan(&mut self, by: gpui::Point<Pixels>) {
+        if let Some(area) = self.area().filter(|_| self.is_ready()) {
+            let mut camera = self.camera;
+            camera.offset.x -= f32::from(by.x) / camera.scale;
+            camera.offset.y -= f32::from(by.y) / camera.scale;
+            self.returning = None;
+            self.camera = camera.banded(area, self.view_size());
+        }
+    }
+
+    /// Lets go of the canvas, so it goes back if it's past its edge.
+    fn release(&mut self, still: bool, now: Instant) {
+        let Some(area) = self.area() else { return };
+        let rest = self.camera.clamped(area, self.view_size());
+        if still {
+            self.camera = rest;
+        } else if self.camera != rest {
+            self.returning = Some((self.camera, now));
+        }
+    }
+
+    /// Whether the camera is still on its way back after this step.
+    fn step(&mut self, now: Instant) -> bool {
+        let (Some((from, started)), Some(area)) = (self.returning, self.area()) else {
+            return false;
+        };
+        let (to, left) = (
+            from.clamped(area, self.view_size()),
+            left(now - started, RETURN),
+        );
+        self.camera.offset = Point {
+            x: to.offset.x + (from.offset.x - to.offset.x) * left,
+            y: to.offset.y + (from.offset.y - to.offset.y) * left,
+        };
+        if left == 0. {
+            self.returning = None;
+        }
+        left > 0.
+    }
+
     /// The list item at the top of the view, if the canvas is shown.
     pub fn top_item(&self) -> Option<usize> {
         let rows = self.rows.as_ref().filter(|_| self.is_open())?;
@@ -142,9 +264,7 @@ impl Board {
 
     /// Puts the camera where it has to be. Does nothing until the canvas can be shown.
     fn place_camera(&mut self) {
-        let (Some(rows), Some(paper)) = (&self.rows, self.paper()) else {
-            return;
-        };
+        let Some(rows) = &self.rows else { return };
         let view = self.view_size();
         if view.width == 0. {
             return;
@@ -161,9 +281,10 @@ impl Board {
             self.camera = Camera::centred(at, self.camera.scale, view);
             self.kept_in = None;
         }
-        let area = project::area(paper, None, view);
+        let Some(area) = self.area() else { return };
         if self.kept_in != Some((area, view)) {
             self.kept_in = Some((area, view));
+            self.returning = None;
             let Camera { scale, .. } = self.camera;
             self.camera = self.camera.zoomed(scale, self.middle(), area, view);
         }
@@ -240,6 +361,88 @@ impl PaperView {
         }
     }
 
+    pub fn zoom_canvas(
+        &mut self,
+        scale: f32,
+        at: Option<gpui::Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.text_moved(cx);
+        self.board.zoom(scale, at);
+        cx.notify();
+    }
+
+    /// Two-finger scrolling or the wheel.
+    pub fn pan_with_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        self.text_moved(cx);
+        self.board.pan(event.delta.pixel_delta(px(20.)));
+        // Not every device says when the fingers are lifted.
+        self.board.rest = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REST).await;
+            this.update(cx, |this, cx| this.release_canvas(cx)).ok();
+        }));
+        cx.notify();
+    }
+
+    fn release_canvas(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        self.board.release(cx.reduce_motion(), now);
+        cx.notify();
+    }
+
+    /// Puts list item `item` a third of the way down the canvas's view.
+    pub fn show_row(&mut self, item: usize, cx: &mut Context<Self>) {
+        let y = self.board.rows.as_ref().and_then(|rows| rows.y(item, 0.));
+        if let Some(y) = y {
+            let (view, scale) = (self.board.view_size(), self.board.camera.scale);
+            let at = Point {
+                x: COLUMN_WIDTH / 2.,
+                y: y + view.height / scale / 6.,
+            };
+            self.board.look(Camera::centred(at, scale, view));
+            cx.notify();
+        }
+    }
+
+    /// ⇧1
+    pub fn fit_all(&mut self, _: &FitAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.fit(self.board.paper(), cx);
+    }
+
+    /// ⇧2: the selected text or mark.
+    pub fn fit_selection(&mut self, _: &FitSelection, _: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.selection_bounds(cx);
+        self.fit(selected, cx);
+    }
+
+    fn fit(&mut self, rect: Option<Rect>, cx: &mut Context<Self>) {
+        if let Some(rect) = rect {
+            self.text_moved(cx);
+            let rect = rect.grown(MARGIN_AROUND);
+            self.board
+                .look(Camera::fitting(rect, self.board.view_size()));
+            cx.notify();
+        }
+    }
+
+    /// Where what's selected is. For text, that's its blocks.
+    fn selection_bounds(&self, cx: &App) -> Option<Rect> {
+        let mark = self
+            .selected
+            .and_then(|id| self.doc.read(cx).annotation(id));
+        let mark = mark.and_then(|a| Some((self.position(&a.from)?, self.position(&a.to)?)));
+        let (from, to) = self.selection.or(mark)?;
+        let rows = self.board.rows.as_ref()?;
+        // The title is the first row, before the blocks.
+        let top = rows.y(from.0.min(to.0) + 1, 0.)?;
+        let bottom = rows.y(from.0.max(to.0) + 1, 1.)?;
+        Some(Rect {
+            y: top,
+            height: bottom - top,
+            ..self.board.paper()?
+        })
+    }
+
     /// All formulas were rendered, or can't be, so the rows can be measured.
     pub fn formulas_settled(&mut self, cx: &mut Context<Self>) {
         self.board.settled = true;
@@ -287,6 +490,12 @@ impl PaperView {
     pub fn board(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::for_window(window);
         self.board.place_camera();
+        // The release isn't heard once the keyboard is somewhere else.
+        let here = self.focus_handle(cx).is_focused(window) && window.is_window_active();
+        self.board.space &= here;
+        if self.board.step(cx.background_executor().now()) {
+            window.request_animation_frame();
+        }
         let board = div().id("canvas").absolute().inset_0().overflow_hidden();
         let board = board.bg(theme.surface);
         let (camera, view) = (self.board.camera, self.board.view_size());
@@ -302,10 +511,7 @@ impl PaperView {
             });
             div().absolute().left(px(x)).top(px(y)).w(z(rect.width))
         };
-        let frame = paper.grown(Size {
-            width: MARGIN,
-            height: MARGIN,
-        });
+        let frame = paper.grown(MARGIN_AROUND);
         let frame = place(frame)
             .debug_selector(|| "paper-frame".into())
             .h(z(frame.height))
@@ -316,10 +522,91 @@ impl PaperView {
         let painter = self.row_painter(window, cx);
         let rows = rows.between(shown.y, shown.bottom()).map(|row| {
             let y = rows.y(row, 0.).unwrap_or(0.);
-            place(Rect { y, ..paper }).child(painter.draw(row, true, window, cx))
+            let place = place(Rect { y, ..paper });
+            if camera.scale >= BARS_BELOW {
+                return place.child(painter.draw(row, true, window, cx));
+            }
+            let height = rows.y(row, 1.).unwrap_or(y) - y;
+            place.child(painter.draw_bars(row, z(height), window, cx))
         });
         let rows: Vec<_> = rows.collect();
         board.child(frame).children(rows).into_any_element()
+    }
+}
+
+/// Panning. Like zooming, this listens before everything else on the canvas.
+pub fn gestures(view: &Entity<PaperView>, area: Hitbox, window: &mut Window) {
+    let this = view.clone();
+    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+        if phase == DispatchPhase::Capture && area.should_handle_scroll(window) {
+            this.update(cx, |this, cx| this.start_pan(event, window, cx));
+        }
+    });
+    let this = view.clone();
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture {
+            this.update(cx, |this, cx| this.drag_on_canvas(event, cx));
+        }
+    });
+    let this = view.clone();
+    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture {
+            this.update(cx, |this, cx| this.end_gesture(cx));
+        }
+    });
+}
+
+impl PaperView {
+    /// A middle-mouse drag, or a drag while Space is held.
+    fn start_pan(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let pan = match event.button {
+            MouseButton::Middle => true,
+            MouseButton::Left => self.board.space,
+            _ => false,
+        };
+        if pan && self.board.is_ready() {
+            self.text_moved(cx);
+            self.board.gesture = Some(Gesture::Pan(event.position));
+            window.focus(&self.focus_handle(cx), cx);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    /// Space is pressed or released while the paper has the keyboard.
+    pub fn hold_space(&mut self, held: bool, cx: &mut Context<Self>) {
+        let held = held && self.board.is_open();
+        if std::mem::replace(&mut self.board.space, held) != held {
+            cx.notify();
+        }
+    }
+
+    fn drag_on_canvas(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.board.gesture.is_none() {
+            return;
+        }
+        if event.pressed_button.is_none() {
+            // The button was let go somewhere this view didn't hear it.
+            return self.end_gesture(cx);
+        }
+        match &mut self.board.gesture {
+            Some(Gesture::Pan(last)) => {
+                let by = event.position - std::mem::replace(last, event.position);
+                self.board.pan(by);
+            }
+            None => {}
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn end_gesture(&mut self, cx: &mut Context<Self>) {
+        match self.board.gesture.take() {
+            Some(Gesture::Pan(_)) => self.release_canvas(cx),
+            None => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 }
 
@@ -345,8 +632,8 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use document::{Anchor, Annotation, Color, Length, Mark, Question};
-    use gpui::{Entity, Focusable, TestAppContext, VisualTestContext};
-    use project::ViewState;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
+    use project::{ViewState, viewport::Zoom};
 
     use super::*;
     use crate::paper_view::{Images, block_texts, prepare};
@@ -369,7 +656,10 @@ pub(crate) mod tests {
             }
         });
         cx.simulate_resize(size(px(800.), px(700.)));
-        cx.update(|window, cx| window.focus(&paper_view.focus_handle(cx), cx));
+        cx.update(|window, cx| {
+            window.activate_window();
+            window.focus(&paper_view.focus_handle(cx), cx);
+        });
         if view.is_none() {
             paper_view.update(cx, |v, cx| v.go_to(30, cx));
         }
@@ -410,6 +700,126 @@ pub(crate) mod tests {
         }
         let last = found.into_iter().max_by_key(|text| text.1);
         last.expect("there's text above the middle")
+    }
+
+    /// DDPM's canvas.
+    fn open_canvas(cx: &mut TestAppContext) -> (Entity<PaperView>, &mut VisualTestContext) {
+        let (view, cx) = open(None, cx);
+        measure(&view, cx);
+        cx.simulate_keystrokes("tab");
+        frame(cx);
+        (view, cx)
+    }
+
+    fn camera(view: &Entity<PaperView>, cx: &mut VisualTestContext) -> Camera {
+        view.read_with(cx, |v, _| v.board.camera)
+    }
+
+    #[gpui::test]
+    fn the_camera_pans_zooms_and_goes_back_to_the_edge(cx: &mut TestAppContext) {
+        let (view, cx) = open_canvas(cx);
+        let saved = view.read_with(cx, |v, _| v.view_state());
+        let at = view.read_with(cx, |v, _| v.board.view.get().center());
+        let moved = |from: Camera, to: Camera| {
+            let (from, to) = (from.offset, to.offset);
+            ((to.x - from.x).round(), (to.y - from.y).round())
+        };
+        let start = camera(&view, cx);
+        let wheel = |x: f32, y: f32, cx: &mut VisualTestContext| {
+            cx.simulate_event(ScrollEvent {
+                position: at,
+                delta: gpui::ScrollDelta::Pixels(point(px(x), px(y))),
+                ..Default::default()
+            });
+        };
+        wheel(-30., 40., cx);
+        assert_eq!(moved(start, camera(&view, cx)), (30., -40.));
+        // Space and middle-button drags move what's under the pointer along.
+        for button in [MouseButton::Left, MouseButton::Middle] {
+            let start = camera(&view, cx);
+            if button == MouseButton::Left {
+                cx.simulate_keystrokes("space");
+            }
+            cx.simulate_mouse_down(at, button, Modifiers::none());
+            cx.simulate_mouse_move(at + point(px(20.), px(50.)), button, Modifiers::none());
+            cx.simulate_mouse_up(at, button, Modifiers::none());
+            let space = gpui::Keystroke::parse("space").unwrap();
+            cx.simulate_event(gpui::KeyUpEvent { keystroke: space });
+            assert_eq!(moved(start, camera(&view, cx)), (-20., -50.));
+        }
+        assert!(!view.read_with(cx, |v, _| v.board.space || v.selection.is_some()));
+
+        // The keys go past 25 %, and a pinch keeps its point.
+        view.update(cx, |v, cx| v.zoom_step(Zoom::In, cx));
+        assert_eq!(camera(&view, cx).scale, 1.1);
+        let place = |view: &Entity<PaperView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, _| v.board.camera.to_doc(v.board.in_view(at)))
+        };
+        let before = place(&view, cx);
+        cx.simulate_event(gpui::PinchEvent {
+            position: at,
+            delta: 0.5,
+            ..Default::default()
+        });
+        let after = place(&view, cx);
+        assert!((after.x - before.x).hypot(after.y - before.y) < 0.1);
+        for _ in 0..20 {
+            view.update(cx, |v, cx| v.zoom_step(Zoom::Out, cx));
+        }
+        // Now the whole area fits.
+        let (area, size) =
+            view.read_with(cx, |v, _| (v.board.area().unwrap(), v.board.view_size()));
+        let least = camera(&view, cx).scale;
+        assert!(least < 0.25 && (least * area.height - size.height).abs() < 0.1);
+
+        // Far up, past the edge: a short band, which then goes back.
+        view.update(cx, |v, cx| v.zoom_canvas(1., None, cx));
+        wheel(0., 99_999., cx);
+        let past = area.y - camera(&view, cx).offset.y;
+        assert!(past > 50. && past <= 60., "{past}");
+        for _ in 0..4 {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            frame(cx);
+        }
+        assert_eq!(camera(&view, cx).offset.y, area.y);
+        let now = view.read_with(cx, |v, _| v.view_state());
+        let camera = now.camera;
+        assert_eq!(now, ViewState { camera, ..saved });
+    }
+
+    #[gpui::test]
+    fn the_fit_keys_show_everything_or_the_selection(cx: &mut TestAppContext) {
+        let (view, cx) = open_canvas(cx);
+        // Only the rows near the view are laid out.
+        assert!(cx.debug_bounds("text-0-0").is_none());
+        let shown = |cx: &mut VisualTestContext| {
+            let view = view.read_with(cx, |v, _| v.board.view.get());
+            let frame = cx.debug_bounds("paper-frame").unwrap();
+            (view, frame)
+        };
+        // Both platforms send what ⇧1 types, without Shift.
+        cx.simulate_keystrokes("!");
+        frame(cx);
+        let (area, paper) = shown(cx);
+        let around = area.dilate(px(1.));
+        assert!(around.contains(&paper.origin) && around.contains(&paper.bottom_right()));
+        assert!(area.size.height - paper.size.height < px(2.));
+        // That's far below 30 %, so no text is laid out.
+        let text = |block: usize| -> &'static str { format!("text-{block}-0").leak() };
+        assert!((0..219).all(|block| cx.debug_bounds(text(block)).is_none()));
+
+        view.update(cx, |v, cx| {
+            v.selection = Some(((29, 4), (29, 0)));
+            cx.notify();
+        });
+        cx.simulate_keystrokes("@");
+        frame(cx);
+        assert!(camera(&view, cx).scale > 1.);
+        let (area, _) = shown(cx);
+        let row = cx
+            .debug_bounds(text(29))
+            .expect("the selected block is there");
+        assert!(area.contains(&row.origin));
     }
 
     #[gpui::test]

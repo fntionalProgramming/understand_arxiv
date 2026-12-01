@@ -15,20 +15,20 @@ use document::{Anchor, Annotation, BlockKind, Color, Length, Mark, Position, Spa
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, Div, Entity, FocusHandle,
     Focusable, FontStyle, FontWeight, HighlightStyle, Hitbox, HitboxBehavior, Hsla, Image,
-    ImageFormat, ImageSource, KeyBinding, ListAlignment, ListOffset, ListState, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PinchEvent, Pixels, Point,
-    RenderImage, ScrollEvent, SharedString, StyledImage, Subscription, TextStyle, UnderlineStyle,
-    Window, actions, canvas, div, img, list, prelude::*, px, relative,
+    ImageFormat, ImageSource, KeyBinding, KeyDownEvent, KeyUpEvent, ListAlignment, ListOffset,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PinchEvent,
+    Pixels, Point, RenderImage, ScrollEvent, SharedString, StyledImage, Subscription, TextStyle,
+    UnderlineStyle, Window, actions, canvas, div, img, list, prelude::*, px, relative,
 };
 use project::{
     Mode, ProjectDoc, ViewState, Work,
-    viewport::{Axis, clamp_scale},
+    viewport::{self, Axis, Zoom, clamp_scale},
 };
 use store::Paper;
 
 use crate::{
     ask::{self, Asks},
-    canvas_view::Board,
+    canvas_view::{self, Board},
     citations::{Citation, Citations, Cites, Hit, Marker, Seen, Spot, link_node},
     composer::{Composer, TextEnd, text_end},
     contents::{self, Section},
@@ -680,7 +680,9 @@ actions!(
         AskClaude,
         ToggleNotes,
         ToggleShortcuts,
-        ToggleMode
+        ToggleMode,
+        FitAll,
+        FitSelection
     ]
 );
 
@@ -707,6 +709,8 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("⌘\\", "Show or hide contents"),
     ("⌘[", "Back to the text, then Home"),
     ("Space / ⇧Space", "Page down / up"),
+    ("Space-drag or middle-button drag", "Move the canvas"),
+    ("⇧1 / ⇧2", "Show all of the canvas / what's selected on it"),
     ("Esc", "Stop the tool, then clear the selection"),
 ];
 
@@ -714,7 +718,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
 /// never fight the link field. Chosen from the readers people already use: Preview (⌃⌘H, ⌃⌘U),
 /// Hypothesis (single keys on a selection, ⌃⇧H), Zotero (⌥1/⌥2 tools).
 pub fn bind_keys(cx: &mut App) {
-    let paper = Some("PaperView");
+    let (paper, canvas) = (Some("PaperView"), Some("Canvas"));
     cx.bind_keys([
         KeyBinding::new("cmd-c", CopySelection, paper),
         KeyBinding::new("escape", ClearSelection, paper),
@@ -742,6 +746,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-/", ToggleShortcuts, paper),
         // Text fields and the terminal aren't in the paper's context, so there it's just Tab.
         KeyBinding::new("tab", ToggleMode, paper),
+        // The Mac and the browser send ⇧1 and ⇧2 as what they type, which depends on the layout.
+        KeyBinding::new("!", FitAll, canvas),
+        KeyBinding::new("shift-1", FitAll, canvas),
+        KeyBinding::new("@", FitSelection, canvas),
+        KeyBinding::new("\"", FitSelection, canvas),
+        KeyBinding::new("shift-2", FitSelection, canvas),
     ]);
 }
 
@@ -1760,7 +1770,7 @@ impl PaperView {
     pub fn go_to(&mut self, item: usize, cx: &mut Context<Self>) {
         self.text_moved(cx);
         if self.board.is_open() {
-            return;
+            return self.show_row(item, cx);
         }
         self.list.scroll_to(ListOffset {
             item_ix: item,
@@ -1783,9 +1793,12 @@ impl PaperView {
 
     /// Zooms. What's at a point in the window (or else in the middle of the view) stays there.
     pub fn zoom_to(&mut self, scale: f32, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        if self.board.is_open() {
+            return self.zoom_canvas(scale, at, cx);
+        }
         let scale = clamp_scale(scale);
         let old = self.across.scale;
-        if scale == old || self.board.is_open() {
+        if scale == old {
             return;
         }
         let area = self.list.viewport_bounds();
@@ -1800,6 +1813,15 @@ impl PaperView {
         cx.notify();
     }
 
+    /// Zooms with a key or the navbar. The middle of the view stays put.
+    pub fn zoom_step(&mut self, zoom: Zoom, cx: &mut Context<Self>) {
+        let scale = match self.board.mode {
+            Mode::Focus => viewport::zoom(self.zoom_level(), zoom),
+            Mode::Canvas => project::canvas_zoom(self.zoom_level(), zoom),
+        };
+        self.zoom_to(scale, None, cx);
+    }
+
     /// Keeps the column in the view. Returns how wide the view was when it was last drawn.
     pub(crate) fn clamp_across(&mut self) -> Pixels {
         let width = self.list.viewport_bounds().size.width;
@@ -1811,7 +1833,7 @@ impl PaperView {
     /// the column is out of view. Zooming can do that even to a column that fits.
     fn wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.board.is_open() {
-            return;
+            return self.pan_with_wheel(event, cx);
         }
         // Just after a zoom, the list doesn't know its heights, so it can't scroll yet.
         let held = self.jumps.held;
@@ -1887,7 +1909,7 @@ impl Render for PaperView {
             Mode::Canvas => self.board(window, cx),
         };
         let (view, zooming) = (cx.entity(), cx.entity());
-        let drawn = self.board.view.clone();
+        let (drawn, open) = (self.board.view.clone(), self.board.is_open());
         let area = canvas(
             move |area, window, _| {
                 // A new size can change how far the paper or the canvas scrolls.
@@ -1896,7 +1918,12 @@ impl Render for PaperView {
                 }
                 window.insert_hitbox(area, HitboxBehavior::Normal)
             },
-            move |_, paper, window, _| zoom_gestures(zooming, paper, window),
+            move |_, paper, window, _| {
+                if open {
+                    canvas_view::gestures(&zooming, paper.clone(), window);
+                }
+                zoom_gestures(zooming, paper, window);
+            },
         );
         let area = area.absolute().inset_0();
         let theme = Theme::for_window(window);
@@ -1924,7 +1951,22 @@ impl Render for PaperView {
                                 }
                             }))
                             .on_scroll(cx.listener(Self::wheel))
-                            .key_context("PaperView")
+                            .key_context(match open {
+                                true => "PaperView Canvas",
+                                false => "PaperView",
+                            })
+                            .when(open && self.board.space, |area| area.cursor_grab())
+                            .when(self.board.is_panning(), |area| area.cursor_grabbing())
+                            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                                view.hold_space(event.keystroke.key == "space", cx);
+                            }))
+                            .on_key_up(cx.listener(|view, event: &KeyUpEvent, _, cx| {
+                                if event.keystroke.key == "space" {
+                                    view.hold_space(false, cx);
+                                }
+                            }))
+                            .on_action(cx.listener(Self::fit_all))
+                            .on_action(cx.listener(Self::fit_selection))
                             .track_focus(&self.focus)
                             .on_action(cx.listener(Self::copy_selection))
                             .on_action(cx.listener(Self::clear_selection))
@@ -2087,6 +2129,21 @@ impl RowPainter {
                     .filter(|(item, _)| *item == ix)
                     .map(|(_, opacity)| flash_overlay(opacity, zoom, theme)),
             )
+    }
+
+    /// Draws one row of this height without shaping its text: a grey bar, and any pictures.
+    pub fn draw_bars(&self, ix: usize, height: Pixels, window: &mut Window, cx: &mut App) -> Div {
+        let (theme, zoom) = (Theme::for_window(window), self.zoom);
+        let figures = match &self.items[ix] {
+            Item::Figure { images, .. } => images.as_slice(),
+            _ => &[],
+        };
+        let mut row = div().h(height).pb(px(ROW_GAP * zoom));
+        row = row.flex().flex_col().items_center().gap(px(8. * zoom));
+        for figure in figures {
+            row = row.child(figure_box(figure, &self.images, zoom, theme, window, cx));
+        }
+        row.child(div().flex_1().w_full().bg(theme.divider))
     }
 
     /// What to draw over one row's text.

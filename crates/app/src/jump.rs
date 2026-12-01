@@ -139,7 +139,7 @@ impl Step {
 }
 
 /// How much of an ease-out (cubic) over `whole` is left after `elapsed`, from 1 to 0.
-fn left(elapsed: Duration, whole: Duration) -> f32 {
+pub fn left(elapsed: Duration, whole: Duration) -> f32 {
     (1. - elapsed.as_secs_f32() / whole.as_secs_f32())
         .max(0.)
         .powi(3)
@@ -166,6 +166,11 @@ impl PaperView {
     /// or as near to that as the ends of the paper allow.
     pub fn jump(&mut self, item: usize, cx: &mut Context<Self>) {
         self.text_moved(cx);
+        if self.board.is_open() {
+            self.board.places.push(self.board.camera_now());
+            self.show_row(item, cx);
+            return self.flash(item, cx);
+        }
         let place = (self.list.logical_scroll_top(), self.across.offset);
         self.jumps.places.push(place);
         // The list knows where a row is only below the top of the view. Rows it hasn't measured
@@ -184,6 +189,12 @@ impl PaperView {
             started,
             from,
         });
+        self.flash(item, cx);
+    }
+
+    /// Flashes the reference, and shows "Back to text" for a while.
+    fn flash(&mut self, item: usize, cx: &mut Context<Self>) {
+        let started = cx.background_executor().now();
         self.jumps.flash = Some((item, started));
         self.jumps.pill = true;
         let flash = if cx.reduce_motion() {
@@ -225,6 +236,15 @@ impl PaperView {
 
     /// Returns to where the latest jump started; false if there's no jump to return from.
     pub fn back_to_text(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.board.is_open() {
+            return self.board.places.pop().is_some_and(|camera| {
+                self.text_moved(cx);
+                self.jumps.flash = None;
+                self.board.look(camera);
+                cx.notify();
+                true
+            });
+        }
         let Some((place, across)) = self.jumps.places.pop() else {
             return false;
         };
@@ -284,7 +304,11 @@ impl PaperView {
     /// The "Back to text" button at the bottom of the paper. Only the button itself takes clicks;
     /// the wheel scrolls through it.
     pub fn back_pill(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.jumps.pill || self.jumps.places.is_empty() {
+        let stays = match self.board.is_open() {
+            true => self.board.places.is_empty(),
+            false => self.jumps.places.is_empty(),
+        };
+        if !self.jumps.pill || stays {
             return None;
         }
         let button = div()

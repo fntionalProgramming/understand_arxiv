@@ -1022,9 +1022,7 @@ impl Reader {
     /// Zooms with a key or the navbar. The middle of the paper stays put.
     fn zoom(&self, zoom: Zoom, cx: &mut Context<Self>) {
         if let Some(view) = self.paper() {
-            view.update(cx, |view, cx| {
-                view.zoom_to(viewport::zoom(view.zoom_level(), zoom), None, cx)
-            });
+            view.update(cx, |view, cx| view.zoom_step(zoom, cx));
         }
     }
 
@@ -2103,6 +2101,30 @@ mod tests {
             formulas.any(|formula| formula.size == 15. * 1.37)
         });
         assert_eq!(count(), 1);
+        let _ = std::fs::remove_dir_all(store.cache().root());
+    }
+
+    #[gpui::test]
+    fn the_canvas_is_ready_after_failed_and_replaced_formulas(cx: &mut TestAppContext) {
+        let (reader, store, _, cx) = with_edited_project("reader-settled", cx);
+        cx.executor().allow_parking();
+        let formula = |latex: &str| paper_view::FormulaRef {
+            latex: latex.into(),
+            display: true,
+            size: 15.,
+        };
+        let formulas = vec![formula("x"), formula(r"\notacommand{x}")];
+        reader.update_in(cx, |reader, window, cx| {
+            reader.formula_list = Arc::new(formulas);
+            reader.render_math(Duration::ZERO, window, cx);
+        });
+        let view = reader.read_with(cx, |r, _| r.paper().unwrap().clone());
+        // A new zoom replaces that render.
+        reader.update(cx, |reader, cx| reader.zoom(Zoom::In, cx));
+        cx.run_until_parked();
+        citations::tests::wait(cx, 100);
+        wait_until(&reader, cx, |_, cx| view.read(cx).board.is_settled());
+        assert_eq!(view.read_with(cx, |v, _| v.formulas.len()), 1);
         let _ = std::fs::remove_dir_all(store.cache().root());
     }
 
