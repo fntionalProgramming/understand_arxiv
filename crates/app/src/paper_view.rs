@@ -10,8 +10,8 @@ use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable,
     FontStyle, FontWeight, HighlightStyle, Hsla, Image, ImageFormat, ImageSource, KeyBinding,
     ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Pixels, Point, SharedString, StyledImage, Subscription, TextStyle,
-    UnderlineStyle, Window, actions, div, img, list, prelude::*, px, relative,
+    MouseUpEvent, ObjectFit, Pixels, Point, ScrollEvent, SharedString, StyledImage, Subscription,
+    TextStyle, UnderlineStyle, Window, actions, canvas, div, img, list, prelude::*, px, relative,
 };
 use project::{ProjectDoc, ViewState, Work};
 use store::Paper;
@@ -892,7 +892,10 @@ impl PaperView {
 
     /// Shows the paper as it was left. Goes after [`with_texts`](Self::with_texts).
     pub fn with_view(mut self, view: &ViewState) -> Self {
-        self.across.scale = clamp_scale(view.zoom);
+        self.across = Axis {
+            offset: view.across,
+            scale: clamp_scale(view.zoom),
+        };
         self.contents_open = view.contents_open;
         self.notes_open = view.notes_open;
         let block = view.block.as_ref().and_then(|id| self.index.get(id));
@@ -921,6 +924,7 @@ impl PaperView {
         });
         ViewState {
             zoom: self.across.scale,
+            across: self.across.offset,
             block: item.checked_sub(1).and_then(|b| self.ids.get(b).cloned()),
             offset,
             contents_open: self.contents_open,
@@ -1692,11 +1696,33 @@ impl PaperView {
         let held = self.hold(at.y);
         self.text_moved(cx);
         self.jumps.zoomed(held, scale / old);
-        let zoomed = self.across.zoomed(scale, f32::from(at.x - area.center().x));
-        self.across = zoomed.clamped(COLUMN_WIDTH, area.size.width.into());
+        self.across = (self.across).zoomed(scale, f32::from(at.x - area.center().x));
+        self.clamp_across();
         // Every block's height changes with the text size.
         self.list.remeasure();
         cx.notify();
+    }
+
+    /// Keeps the view on the column. Returns how wide the view was when it was last drawn.
+    fn clamp_across(&mut self) -> Pixels {
+        let width = self.list.viewport_bounds().size.width;
+        self.across = self.across.clamped(COLUMN_WIDTH, width.into());
+        width
+    }
+
+    /// The list scrolls up and down by itself, after this. This scrolls sideways.
+    fn wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // Just after a zoom, the list doesn't know its heights, so it can't scroll yet.
+        let held = self.jumps.held;
+        self.text_moved(cx);
+        self.jumps.held = held;
+        let old = self.across;
+        let distance = event.delta.pixel_delta(px(20.)).x;
+        self.across.offset = old.to_doc(-f32::from(distance));
+        self.clamp_across();
+        if self.across != old {
+            cx.notify();
+        }
     }
 
     pub fn scroll(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
@@ -1745,6 +1771,7 @@ impl Focusable for PaperView {
 impl Render for PaperView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.restore_scroll(window);
+        let width = self.clamp_across();
         let items = self.items.clone();
         let images = self.images.clone();
         let formulas = self.formulas.clone();
@@ -1830,6 +1857,17 @@ impl Render for PaperView {
             row.child(column).into_any_element()
         })
         .size_full();
+        // A new width can change how far the paper scrolls sideways.
+        let view = cx.entity();
+        let resized = canvas(
+            move |area, window, _| {
+                if area.size.width != width {
+                    window.on_next_frame(move |_, cx| view.update(cx, |_, cx| cx.notify()));
+                }
+            },
+            |_, _, _, _| {},
+        );
+        let resized = resized.absolute().inset_0();
         let theme = Theme::for_window(window);
         let top = self.top_item();
         let contents = contents::panel(&self.contents, self.contents_open, top, theme, cx);
@@ -1854,9 +1892,7 @@ impl Render for PaperView {
                                     view.cites.reset(cx);
                                 }
                             }))
-                            .on_scroll(cx.listener(|view, _, _, cx| {
-                                view.text_moved(cx);
-                            }))
+                            .on_scroll(cx.listener(Self::wheel))
                             .key_context("PaperView")
                             .track_focus(&self.focus)
                             .on_action(cx.listener(Self::copy_selection))
@@ -1939,6 +1975,7 @@ impl Render for PaperView {
                             .min_h_0()
                             .w_full()
                             .child(paper)
+                            .child(resized)
                             .children(self.back_pill(theme, cx)),
                     ),
             )
@@ -3208,9 +3245,10 @@ mod tests {
     fn the_place_in_the_paper_survives_a_new_zoom(cx: &mut gpui::TestAppContext) {
         let paper = crate::contents::tests::paper(40);
         let left = ViewState {
-            zoom: 2.,
+            zoom: 4.,
             block: Some("S20.p1".into()),
             offset: 0.5,
+            across: 60.,
             contents_open: false,
             notes_open: true,
             ..ViewState::default()
@@ -3291,6 +3329,42 @@ mod tests {
                 assert!(off.x.abs() < px(2.), "{off:?} at {scales:?}");
             }
         }
+    }
+
+    #[gpui::test]
+    fn scrolling_sideways_stops_at_the_columns_edges(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = long_paper(cx);
+        let scroll = |distance: f32, cx: &mut gpui::VisualTestContext| {
+            cx.simulate_event(ScrollEvent {
+                position: gpui::point(px(400.), px(400.)),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(distance), px(0.))),
+                ..Default::default()
+            });
+            view.read_with(cx, |v, _| v.across.to_screen(0.))
+        };
+        // The view is 800 px wide, so the whole column fits.
+        assert_eq!(scroll(-90., cx), 0.);
+        // At 200 %, the column is 1360 px wide, so each side has 280 px more.
+        view.update(cx, |v, cx| v.zoom_to(2., None, cx));
+        cx.run_until_parked();
+        assert_eq!(scroll(-90., cx), -90.);
+        assert_eq!(scroll(-900., cx), -280.);
+        assert_eq!(scroll(900., cx), 280.);
+        // The Notes panel makes the view 280 px narrower, so there's more to scroll.
+        view.update(cx, |v, cx| {
+            v.notes_open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(scroll(900., cx), 420.);
+        view.update(cx, |v, cx| {
+            v.notes_open = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.across.to_screen(0.)), 280.);
     }
 
     #[gpui::test]

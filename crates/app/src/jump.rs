@@ -32,7 +32,7 @@ pub struct Jumps {
     places: Vec<ListOffset>,
     glide: Option<Glide>,
     /// What has to stay where it is, until the next frame draws the new zoom level.
-    held: Option<Held>,
+    pub held: Option<Held>,
     /// The reference (list item) that flashes, and since when.
     flash: Option<(usize, Instant)>,
     /// The "Back to text" pill is shown, if there is somewhere to return to.

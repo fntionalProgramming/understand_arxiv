@@ -45,6 +45,9 @@ pub struct ViewState {
     pub block: Option<String>,
     /// How much of that block is above the view, from 0 to 1.
     pub offset: f32,
+    /// How far the middle of the view is to the right of the middle of the paper, at 100 %.
+    #[serde(default)]
+    pub across: f32,
     pub contents_open: bool,
     pub notes_open: bool,
     /// Not used when the project opens again, because opening the panel starts Claude Code.
@@ -59,6 +62,7 @@ impl Default for ViewState {
             zoom: 1.,
             block: None,
             offset: 0.,
+            across: 0.,
             contents_open: true,
             notes_open: false,
             panel_open: false,
