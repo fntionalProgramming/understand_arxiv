@@ -681,7 +681,13 @@ impl Reader {
             _ => "aRxiv".into(),
         };
         let status = self.project.as_ref().map(|p| p.read(cx).status(cx));
-        let zoom = self.paper().map(|view| view.read(cx).zoom_level());
+        let zoom = self.paper().map(|view| {
+            let zoom = zoom_text(view.read(cx).zoom_level());
+            bar_item("Reset zoom", theme)
+                .aria_label(format!("{zoom}, reset zoom"))
+                .on_click(cx.listener(|this, _, _, cx| this.zoom(Zoom::Reset, cx)))
+                .child(zoom)
+        });
         let home = (!matches!(self.view, View::Home)).then(|| {
             bar_button("Home", theme).on_click(cx.listener(|this, _, window, cx| {
                 this.leave(Next::Home, window, cx);
@@ -743,7 +749,7 @@ impl Reader {
                 side()
                     .justify_end()
                     .children(status.and_then(|status| self.save_status(status, theme, cx)))
-                    .children(zoom.map(|zoom| muted().child(zoom_text(zoom))))
+                    .children(zoom)
                     .children(panel),
             )
     }
@@ -1959,6 +1965,21 @@ mod tests {
         let (zoom, scrolled) = scroll(false, cx);
         assert!(zoom == 1.5 && scrolled != start);
         assert!(scroll(true, cx).0 < 1.5);
+    }
+
+    #[gpui::test]
+    fn a_click_on_the_zoom_resets_it(cx: &mut TestAppContext) {
+        let (reader, store, _, cx) = with_edited_project("reader-zoom", cx);
+        reader.update(cx, |reader, cx| reader.zoom(Zoom::In, cx));
+        cx.run_until_parked();
+        assert_eq!(reader.read_with(cx, |r, _| zoom_text(r.zoom)), "110%");
+        click("Reset zoom", cx);
+        assert_eq!(reader.read_with(cx, |r, _| zoom_text(r.zoom)), "100%");
+        // Home has no zoom.
+        reader.update_in(cx, |reader, window, cx| reader.show_home(window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Reset zoom").is_none());
+        let _ = std::fs::remove_dir_all(store.cache().root());
     }
 
     #[gpui::test]
