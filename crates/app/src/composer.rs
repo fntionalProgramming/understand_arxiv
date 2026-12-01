@@ -5,13 +5,13 @@ use std::{cell::Cell, rc::Rc};
 use document::{Annotation, Length, Mark, Position, Question};
 use gpui::{
     AnyElement, App, AvailableSpace, Context, Entity, FocusHandle, Focusable, KeyDownEvent, Pixels,
-    Point, Role, Subscription, TextLayout, Window, anchored, canvas, deferred, div, point,
-    prelude::*, px,
+    Point, Role, Subscription, Window, anchored, canvas, deferred, div, point, prelude::*, px,
 };
 
 use crate::{
     ask::AskEvent,
     paper_view::{AskClaude, PaperView},
+    scaled_text::ScaledText,
     text_field::{FieldEvent, TextField, boxed},
     theme::Theme,
 };
@@ -33,7 +33,7 @@ pub struct Composer {
 }
 
 /// Goes over a text, and notes where the char at byte `at` is.
-pub fn text_end(layout: TextLayout, at: usize, end: TextEnd) -> impl IntoElement {
+pub fn text_end(layout: ScaledText, at: usize, end: TextEnd) -> impl IntoElement {
     let note = move |_, _: &mut Window, _: &mut App| {
         if let Some(place) = layout.position_for_index(at) {
             end.set(Some(place + point(px(0.), layout.line_height())));

@@ -6,10 +6,10 @@ use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, time::Duration};
 use document::{BlockKind, Document, LinkKind, resolve_links, source_url};
 use gpui::{
     Anchor, AnyElement, AvailableSpace, Bounds, Context, MouseButton, Pixels, Point, Role,
-    SharedString, Task, TextLayout, Window, anchored, canvas, deferred, div, point, prelude::*, px,
+    SharedString, Task, Window, anchored, canvas, deferred, div, point, prelude::*, px,
 };
 
-use crate::{paper_view::PaperView, system, theme::Theme};
+use crate::{paper_view::PaperView, scaled_text::ScaledText, system, theme::Theme};
 
 /// The reference a citation marker points to.
 pub struct Citation {
@@ -116,8 +116,9 @@ pub struct Marker {
 /// are only known once the text is laid out, so a canvas after the text places it. It has no
 /// mouse handlers, so it changes neither layout nor selection. A marker split over lines is
 /// exposed by its first part only.
-pub fn link_node(layout: TextLayout, marker: &Marker) -> AnyElement {
+pub fn link_node(layout: ScaledText, text: &SharedString, marker: &Marker) -> AnyElement {
     let (bytes, cite, name) = (marker.bytes.clone(), marker.cite, marker.name.clone());
+    let text = text.clone();
     canvas(
         move |_, window, cx| {
             let mut start = layout.position_for_index(bytes.start)?;
@@ -127,10 +128,7 @@ pub fn link_node(layout: TextLayout, marker: &Marker) -> AnyElement {
             // the marker really starts at the left edge of the next line.
             let inside = point(start.x + px(1.), start.y + line / 2.);
             if layout.index_for_position(inside).is_err() {
-                let first = layout.text()[bytes.start..]
-                    .chars()
-                    .next()
-                    .map_or(1, char::len_utf8);
+                let first = text[bytes.start..].chars().next().map_or(1, char::len_utf8);
                 let next = layout.position_for_index(bytes.start + first)?;
                 start = point(layout.bounds().left(), next.y);
             }
@@ -655,7 +653,7 @@ pub(crate) mod tests {
     #[test]
     fn markers_attach_in_bytes_and_unresolved_ones_lose_their_underline() {
         let items = prepare(&paper());
-        let Item::Paragraph(Body::Text(rich)) = &items[1] else {
+        let Item::Paragraph(Body::Text { rich, .. }) = &items[1] else {
             panic!("a paragraph without math is one text");
         };
         // "Größe ♥ " is 8 chars but 12 bytes.
@@ -694,14 +692,14 @@ pub(crate) mod tests {
         let Item::Table { caption, grids } = &items[3] else {
             panic!("a table");
         };
-        let Body::Text(caption) = caption else {
+        let Body::Text { rich: caption, .. } = caption else {
             panic!("a caption without math is one text");
         };
         assert_eq!(caption.cites.len(), 1);
         let marked: Vec<_> = grids
             .iter()
             .flat_map(|g| &g.cells)
-            .map(|c| matches!(&c.body, Body::Text(r) if !r.cites.is_empty()))
+            .map(|c| matches!(&c.body, Body::Text { rich: r, .. } if !r.cites.is_empty()))
             .collect();
         assert_eq!(marked, [false, false, true]);
     }

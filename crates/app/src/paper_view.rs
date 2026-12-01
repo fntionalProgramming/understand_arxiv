@@ -7,11 +7,11 @@ use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 
 use document::{Anchor, Annotation, BlockKind, Color, Length, Mark, Position, Span};
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontStyle,
-    FontWeight, HighlightStyle, Image, ImageFormat, ImageSource, KeyBinding, ListAlignment,
-    ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    Pixels, Point, SharedString, StyledImage, StyledText, Subscription, UnderlineStyle, Window,
-    actions, div, img, list, prelude::*, px, relative,
+    AnyElement, App, Bounds, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable,
+    FontStyle, FontWeight, HighlightStyle, Hsla, Image, ImageFormat, ImageSource, KeyBinding,
+    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Pixels, Point, SharedString, StyledImage, Subscription, TextStyle,
+    UnderlineStyle, Window, actions, div, img, list, prelude::*, px, relative,
 };
 use project::{ProjectDoc, ViewState, Work};
 use store::Paper;
@@ -22,6 +22,7 @@ use crate::{
     composer::{Composer, TextEnd, text_end},
     contents::{self, Section},
     jump::{Jumps, Step, flash_overlay},
+    scaled_text::{ScaledText, Styles},
     text_field::{FieldEvent, TextField},
     theme::Theme,
 };
@@ -38,9 +39,7 @@ const MONO_FONT: &str = "Lilex";
 /// Text with its inline styling, ready for a `StyledText`.
 pub struct Rich {
     text: SharedString,
-    pub(crate) styles: Vec<(Range<usize>, HighlightStyle)>,
-    /// Ranges shown in the monospace font (math, as raw LaTeX in Phase 1).
-    mono: Vec<Range<usize>>,
+    pub(crate) styles: Styles,
     /// Where this text starts in its block's plain text (chars), so a point in it maps to an
     /// anchor; `None` for text that can't be selected (table cells).
     start: Option<usize>,
@@ -145,7 +144,7 @@ pub fn formulas(items: &[Item]) -> Vec<FormulaRef> {
         _ => None,
     });
     let inline = items.iter().flat_map(bodies).flat_map(|body| match body {
-        Body::Text(_) => Vec::new(),
+        Body::Text { .. } => Vec::new(),
         Body::Flow { ty, pieces } => pieces
             .iter()
             .filter_map(|piece| match piece {
@@ -212,10 +211,9 @@ fn heading_type(level: u8) -> Type {
 /// A text that can hold inline math: a heading, paragraph, list item, caption, table cell or note.
 pub enum Body {
     /// No math: one styled text, laid out by gpui's text system.
-    Text(Rich),
+    Text { ty: Type, rich: Rich },
     /// Has inline math: words and formulas as pieces that wrap like a line of text (gpui text
-    /// can't hold images). It sets its own text size, so its words, its formulas (rendered for
-    /// `ty.size`) and its baseline always agree.
+    /// can't hold images).
     Flow { ty: Type, pieces: Vec<Piece> },
 }
 
@@ -234,7 +232,7 @@ pub enum Piece {
 fn linked(spans: &[Span], ty: Type, spots: &[Spot]) -> Body {
     let mut body = body(spans, ty);
     match &mut body {
-        Body::Text(rich) => rich.attach(0, spots),
+        Body::Text { rich, .. } => rich.attach(0, spots),
         Body::Flow { pieces, .. } => {
             for piece in pieces {
                 if let Piece::Word(rich) = piece {
@@ -248,7 +246,8 @@ fn linked(spans: &[Span], ty: Type, spots: &[Spot]) -> Body {
 
 fn body(spans: &[Span], ty: Type) -> Body {
     if !has_math(spans) {
-        return Body::Text(rich(spans));
+        let rich = rich(spans);
+        return Body::Text { ty, rich };
     }
     let mut pieces = Vec::new();
     collect_pieces(spans, HighlightStyle::default(), &mut 0, &mut pieces);
@@ -258,7 +257,7 @@ fn body(spans: &[Span], ty: Type) -> Body {
 /// Text that isn't part of its block's plain text (table cells), so it can't be selected.
 fn unselectable(mut body: Body) -> Body {
     match &mut body {
-        Body::Text(rich) => rich.start = None,
+        Body::Text { rich, .. } => rich.start = None,
         Body::Flow { pieces, .. } => {
             for piece in pieces {
                 match piece {
@@ -292,7 +291,6 @@ fn collect_pieces(spans: &[Span], style: HighlightStyle, at: &mut usize, out: &m
             out.push(Piece::Word(Rich {
                 text: word.to_string().into(),
                 styles,
-                mono: Vec::new(),
                 start: Some(*at),
                 cites: Vec::new(),
             }));
@@ -549,7 +547,6 @@ fn rich(spans: &[Span]) -> Rich {
     let mut out = Rich {
         text: SharedString::default(),
         styles: Vec::new(),
-        mono: Vec::new(),
         start: Some(0),
         cites: Vec::new(),
     };
@@ -563,11 +560,10 @@ fn rich(spans: &[Span]) -> Rich {
 fn flatten(spans: &[Span], style: HighlightStyle, text: &mut String, out: &mut Rich) {
     let link = link_style(style);
     for span in spans {
-        let (leaf, leaf_style, mono) = match span {
-            Span::Text(t) => (t.as_str(), style, false),
-            Span::Math(latex) => (latex.as_str(), style, true),
+        let (leaf, leaf_style) = match span {
+            Span::Text(t) | Span::Math(t) => (t.as_str(), style),
             Span::Cite { text: t, .. } | Span::Ref { text: t, .. } | Span::Url { text: t, .. } => {
-                (t.as_str(), link, false)
+                (t.as_str(), link)
             }
             Span::Emph(inner) => {
                 let italic = HighlightStyle {
@@ -589,10 +585,7 @@ fn flatten(spans: &[Span], style: HighlightStyle, text: &mut String, out: &mut R
         let range = text.len()..text.len() + leaf.len();
         text.push_str(leaf);
         if leaf_style != HighlightStyle::default() {
-            out.styles.push((range.clone(), leaf_style));
-        }
-        if mono {
-            out.mono.push(range);
+            out.styles.push((range, leaf_style));
         }
     }
 }
@@ -1774,7 +1767,7 @@ impl Render for PaperView {
         let flash = self.jump_flash(window, cx);
         let paper = list(self.list.clone(), move |ix, window, cx| {
             let theme = Theme::for_window(window);
-            let metrics = Metrics::for_window(window, zoom);
+            let metrics = Metrics::new(zoom, theme.text, window);
             let mut paint = Self::paint_for(ix, &texts, &spans, &pointer, &hit);
             // A step lays the rows out twice, and gpui accepts each accessibility node only once
             // per frame (a debug build panics), so the next frame draws them.
@@ -1792,11 +1785,10 @@ impl Render for PaperView {
                 .flex()
                 .flex_col()
                 .items_center()
-                .px_8()
                 .child(
                     div()
-                        .w(px(COLUMN_WIDTH))
-                        .max_w_full()
+                        .flex_none()
+                        .w(px(COLUMN_WIDTH * zoom))
                         .relative()
                         .when(
                             ix.checked_sub(1).is_some_and(|b| noted.contains(&b)),
@@ -1804,9 +1796,9 @@ impl Render for PaperView {
                                 column.child(
                                     div()
                                         .absolute()
-                                        .left(px(-16.))
-                                        .top(px(9.))
-                                        .size_2()
+                                        .left(px(-16. * zoom))
+                                        .top(px(9. * zoom))
+                                        .size(px(8. * zoom))
                                         .rounded_full()
                                         .bg(theme.accent),
                                 )
@@ -1826,7 +1818,7 @@ impl Render for PaperView {
                 .children(
                     cards
                         .under(ix, &view, zoom, paint.links, theme)
-                        .map(|cards| div().w(px(COLUMN_WIDTH)).max_w_full().child(cards)),
+                        .map(|cards| div().flex_none().w(px(COLUMN_WIDTH * zoom)).child(cards)),
                 )
                 .into_any_element()
         })
@@ -2022,17 +2014,24 @@ pub struct Paint {
     ends: Vec<(Position, TextEnd)>,
 }
 
-/// A text, with the block's marks drawn over it. Selectable text reports the char under the
+/// A text, with the block's marks drawn over it. `style`, `width` (where its lines break) and the
+/// size it returns are for 100 %.
+/// Selectable text reports the char under the
 /// pointer, so the view can select by dragging; text with citations reports the citation under it.
-fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
+fn styled(
+    rich: &Rich,
+    style: &TextStyle,
+    width: Option<f32>,
+    zoom: f32,
+    paint: &Paint,
+    window: &Window,
+) -> (AnyElement, (f32, f32)) {
+    let text = rich.text.clone();
     let selectable = rich.start.zip(paint.block);
     if selectable.is_none() && rich.cites.is_empty() {
-        return StyledText::new(rich.text.clone())
-            .with_highlights(rich.styles.iter().cloned())
-            .with_font_family_overrides(rich.mono.iter().map(|r| (r.clone(), MONO_FONT.into())))
-            .into_any_element();
+        let text = ScaledText::new(&text, &rich.styles, style, width, zoom, window);
+        return (text.draw().into_any_element(), text.size());
     }
-    let text = rich.text.clone();
     let len = text.chars().count();
     let byte = |chars: usize| {
         text.char_indices()
@@ -2050,10 +2049,8 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
             .collect(),
         None => Vec::new(),
     };
-    let styled = StyledText::new(text.clone())
-        .with_highlights(overlay(&rich.styles, &local))
-        .with_font_family_overrides(rich.mono.iter().map(|r| (r.clone(), MONO_FONT.into())));
-    let layout = styled.layout().clone();
+    let styles = overlay(&rich.styles, &local);
+    let layout = ScaledText::new(&text, &styles, style, width, zoom, window);
     // The last text that starts before a passage ends is the one it ends in, or the one before
     // the formula it ends with.
     let ends = paint.ends.iter().filter_map(|((in_block, at), end)| {
@@ -2124,17 +2121,18 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
                 release_hit.set(on_release(event.position))
             });
     }
-    wrapper
+    let size = layout.size();
+    let element = wrapper
         .relative()
-        .child(styled)
+        .child(layout.draw())
         .children(ends)
         .children(
             rich.cites
                 .iter()
                 .filter(|marker| paint.links && marker.first)
-                .map(|marker| link_node(layout.clone(), marker)),
-        )
-        .into_any_element()
+                .map(|marker| link_node(layout.clone(), &rich.text, marker)),
+        );
+    (element.into_any_element(), size)
 }
 
 /// Merges extra styled ranges (marks) into a text's own styles. gpui wants sorted,
@@ -2143,7 +2141,7 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
 fn overlay(
     base: &[(Range<usize>, HighlightStyle)],
     extra: &[(Range<usize>, HighlightStyle)],
-) -> Vec<(Range<usize>, HighlightStyle)> {
+) -> Styles {
     if extra.is_empty() {
         return base.to_vec();
     }
@@ -2167,44 +2165,65 @@ fn overlay(
         .collect()
 }
 
-/// The text font's vertical metrics, so inline formulas can sit on the baseline of any text size.
+/// How text is drawn: its look, and the font's vertical metrics, so inline formulas can sit on
+/// the baseline of any text size.
 #[derive(Clone, Copy)]
 struct Metrics {
     zoom: f32,
+    weight: FontWeight,
+    color: Hsla,
     /// Ascent and descent at 1 px; gpui scales them linearly with the size.
     ascent: f32,
     descent: f32,
 }
 
-/// One text size's line box, in px at the current zoom.
-struct Line {
-    size: f32,
-    height: f32,
-    /// From the top of the line box to its baseline.
-    baseline: f32,
-}
-
 impl Metrics {
-    fn for_window(window: &Window, zoom: f32) -> Self {
+    fn new(zoom: f32, color: Hsla, window: &Window) -> Self {
         let text_system = window.text_system();
         let font = text_system.resolve_font(&window.text_style().font());
         Self {
             zoom,
+            weight: FontWeight::default(),
+            color,
             ascent: text_system.ascent(font, px(1.)).as_f32(),
             descent: text_system.descent(font, px(1.)).as_f32(),
         }
     }
 
-    fn line(&self, ty: Type) -> Line {
-        let size = ty.size * self.zoom;
-        let height = size * ty.line_height;
-        let (ascent, descent) = (self.ascent * size, self.descent * size);
-        Line {
-            size,
-            height,
-            // As gpui's line painter does: padding split evenly above and below the glyphs.
-            baseline: (height - ascent - descent) / 2. + ascent,
+    fn semibold(self) -> Self {
+        Self {
+            weight: FontWeight::SEMIBOLD,
+            ..self
         }
+    }
+
+    /// The style of a text that isn't drawn yet, at 100 %.
+    fn style(&self, ty: Type, window: &Window) -> TextStyle {
+        TextStyle {
+            font_size: px(ty.size).into(),
+            line_height: relative(ty.line_height),
+            font_weight: self.weight,
+            color: self.color,
+            ..window.text_style()
+        }
+    }
+
+    fn mono(&self, ty: Type, window: &Window) -> TextStyle {
+        TextStyle {
+            font_family: MONO_FONT.into(),
+            ..self.style(ty, window)
+        }
+    }
+
+    /// A text in one style.
+    fn text(
+        &self,
+        text: &SharedString,
+        ty: Type,
+        width: Option<f32>,
+        window: &Window,
+    ) -> ScaledText {
+        ScaledText::new(text, &[], &self.style(ty, window), width, self.zoom, window)
     }
 }
 
@@ -2220,250 +2239,300 @@ fn render_item(
     cx: &mut App,
 ) -> AnyElement {
     let zoom = metrics.zoom;
-    let block = div()
-        .pb(px(ROW_GAP))
-        .text_size(px(BODY.size * zoom))
-        .line_height(relative(BODY.line_height));
+    // Lengths are for 100 %.
+    let z = |length: f32| px(length * zoom);
+    let text = Text {
+        width: Some(COLUMN_WIDTH),
+        metrics,
+        formulas,
+        paint,
+    };
+    let muted = Metrics {
+        color: theme.muted,
+        ..metrics
+    };
+    let caption = Text {
+        metrics: muted,
+        ..text
+    };
+    let block = div().pb(z(ROW_GAP));
     match item {
-        Item::Title { title, authors } => block
-            .pt(px(40.))
-            .pb(px(28.))
-            .child(
-                div()
-                    .text_size(px(26. * zoom))
-                    .line_height(relative(1.25))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title.clone()),
-            )
-            .child(div().pt_2().text_color(theme.muted).child(authors.clone()))
-            .into_any_element(),
+        Item::Title { title, authors } => {
+            let ty = Type {
+                size: 26.,
+                line_height: 1.25,
+            };
+            let title = metrics.semibold().text(title, ty, text.width, window);
+            let authors = muted.text(authors, BODY, text.width, window);
+            block
+                .pt(z(40.))
+                .pb(z(28.))
+                .child(title.draw())
+                .child(div().pt(z(8.)).child(authors.draw()))
+                .into_any_element()
+        }
         Item::Heading {
             level,
             number,
             body,
         } => {
             let ty = heading_type(*level);
-            block
-                .pt(px(if *level == 1 { 18. } else { 8. }))
-                .text_size(px(ty.size * zoom))
-                .line_height(relative(ty.line_height))
-                .font_weight(FontWeight::SEMIBOLD)
-                .flex()
-                .gap(px(ty.size * zoom * 0.6))
-                .children(number.clone().map(|n| div().flex_none().child(n)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(render_body(body, formulas, metrics, paint)),
-                )
-                .into_any_element()
+            let metrics = metrics.semibold();
+            let number = number.as_ref().map(|n| metrics.text(n, ty, None, window));
+            let top = if *level == 1 { 18. } else { 8. };
+            let text = Text { metrics, ..text };
+            let block = block.pt(z(top));
+            text.beside(block, number, 0., ty.size * 0.6, body, window)
         }
-        Item::Paragraph(body) => block
-            .child(render_body(body, formulas, metrics, paint))
-            .into_any_element(),
+        Item::Paragraph(body) => block.child(text.draw(body, window)).into_any_element(),
         Item::Bullet {
             depth,
             marker,
             body,
-        } => block
-            .pl(px(f32::from(*depth) * 22.))
-            .flex()
-            .gap_2()
-            .child(
-                div()
-                    .flex_none()
-                    .min_w(px(18.))
-                    .text_color(theme.muted)
-                    .child(marker.clone()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(render_body(body, formulas, metrics, paint)),
-            )
-            .into_any_element(),
+        } => {
+            let indent = f32::from(*depth) * 22.;
+            let marker = muted.text(marker, BODY, None, window);
+            let width = Some(COLUMN_WIDTH - indent);
+            let text = Text { width, ..text };
+            text.beside(block.pl(z(indent)), Some(marker), 18., 8., body, window)
+        }
         Item::Figure {
             images: parts,
-            caption,
+            caption: body,
         } => block
             .flex()
             .flex_col()
             .items_center()
-            .gap_2()
+            .gap(z(8.))
             .children(
                 parts
                     .iter()
-                    .map(|figure| figure_box(figure, images, theme, window, cx)),
+                    .map(|figure| figure_box(figure, images, zoom, theme, window, cx)),
             )
-            .child(
-                div()
-                    .text_size(px(SMALL.size * zoom))
-                    .text_color(theme.muted)
-                    .child(render_body(caption, formulas, metrics, paint)),
-            )
+            .child(caption.draw(body, window))
             .into_any_element(),
-        Item::Table { caption, grids } => block
+        Item::Table {
+            caption: body,
+            grids,
+        } => block
             .flex()
             .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_size(px(SMALL.size * zoom))
-                    .text_color(theme.muted)
-                    .child(render_body(caption, formulas, metrics, paint)),
-            )
+            .gap(z(8.))
+            .child(caption.draw(body, window))
             .children(
                 grids
                     .iter()
-                    .map(|grid| render_table(grid, formulas, metrics, theme, paint)),
+                    .map(|grid| render_table(grid, text, theme, window)),
             )
             .into_any_element(),
-        Item::Math { latex, number } => block
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(match formulas.get(&formula_key(latex, true, BODY.size)) {
+        Item::Math { latex, number } => {
+            let (gap, pad) = (12., 12.);
+            let number = number.as_ref().map(|n| muted.text(n, BODY, None, window));
+            let used = number.as_ref().map_or(0., |n| n.size().0 + gap);
+            let formula = match formulas.get(&formula_key(latex, true, BODY.size)) {
                 Some(formula) => display_formula(formula, zoom),
-                None => div()
-                    .flex_1()
-                    .min_w_0()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(theme.surface)
-                    .font_family(MONO_FONT)
-                    .text_size(px(SMALL.size * zoom))
-                    .child(latex.clone())
-                    .into_any_element(),
-            })
-            .children(
-                number
-                    .clone()
-                    .map(|n| div().text_color(theme.muted).child(n)),
-            )
-            .into_any_element(),
-        Item::Note { label, body } => block
-            .flex()
-            .gap_2()
-            .text_size(px(SMALL.size * zoom))
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(theme.muted)
-                    .child(label.clone()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(render_body(body, formulas, metrics, paint)),
-            )
-            .into_any_element(),
+                None => {
+                    let style = metrics.mono(SMALL, window);
+                    let width = Some(COLUMN_WIDTH - used - 2. * pad);
+                    let latex = ScaledText::new(latex, &[], &style, width, zoom, window);
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(z(pad))
+                        .py(z(8.))
+                        .rounded(z(6.))
+                        .bg(theme.surface)
+                        .child(latex.draw())
+                        .into_any_element()
+                }
+            };
+            block
+                .flex()
+                .items_center()
+                .gap(z(gap))
+                .child(formula)
+                .children(number.map(|number| number.draw()))
+                .into_any_element()
+        }
+        Item::Note { label, body } => {
+            let label = muted.text(label, SMALL, None, window);
+            text.beside(block, Some(label), 0., 8., body, window)
+        }
     }
 }
 
-fn render_body(body: &Body, formulas: &Formulas, metrics: Metrics, paint: &Paint) -> AnyElement {
-    match body {
-        Body::Text(rich) => styled(rich, paint),
-        Body::Flow { ty, pieces } => flow(pieces, *ty, formulas, metrics, paint),
-    }
-}
-
-/// Words and inline formulas wrapped like a line of text. Every piece hangs its baseline on the
-/// bottom of its flex line (a negative bottom margin of its depth below the baseline), so text
-/// and formulas share one baseline; the gap between lines then makes room for the deepest part.
-fn flow(
-    pieces: &[Piece],
-    ty: Type,
-    formulas: &Formulas,
+/// How to draw a text that can have inline math.
+#[derive(Clone, Copy)]
+struct Text<'a> {
+    /// How wide it can be at 100 %, before its lines break. `None` never breaks them.
+    width: Option<f32>,
     metrics: Metrics,
-    paint: &Paint,
-) -> AnyElement {
-    let line = metrics.line(ty);
-    let text_depth = line.height - line.baseline;
-    let mut deepest = text_depth;
-    let children: Vec<AnyElement> = pieces
-        .iter()
-        .map(|piece| match piece {
-            Piece::Word(rich) => div()
-                .mb(px(-text_depth))
-                .child(styled(rich, paint))
-                .into_any_element(),
-            Piece::Math { latex, start } => match formulas.get(&formula_key(latex, false, ty.size))
-            {
-                Some(formula) => {
-                    let scale = line.size / formula.size;
-                    let (width, height) = (formula.width * scale, formula.height * scale);
-                    let depth = (formula.height - formula.baseline) * scale;
-                    deepest = deepest.max(depth);
-                    let image = img(ImageSource::Image(formula.image.clone()))
-                        .w(px(width))
-                        .h(px(height));
-                    // A formula inside a mark gets the mark's tint or underline.
-                    // The topmost (last) mark wins, as for text.
-                    let mark = start.and_then(|start| {
-                        let end = start + latex.chars().count();
-                        paint
-                            .marks
-                            .iter()
-                            .rev()
-                            .find(|(r, _)| r.start < end && start < r.end)
-                            .map(|(_, style)| *style)
-                    });
-                    let mut wrapper = div().mb(px(-depth));
-                    if let Some(style) = mark {
-                        if let Some(bg) = style.background_color {
-                            wrapper = wrapper.bg(bg);
+    formulas: &'a Formulas,
+    paint: &'a Paint,
+}
+
+impl Text<'_> {
+    fn draw(self, body: &Body, window: &Window) -> AnyElement {
+        match body {
+            Body::Text { ty, rich } => {
+                let style = self.metrics.style(*ty, window);
+                let zoom = self.metrics.zoom;
+                styled(rich, &style, self.width, zoom, self.paint, window).0
+            }
+            Body::Flow { ty, pieces } => self.flow(pieces, *ty, window),
+        }
+    }
+
+    /// Adds a label (with at least some width at 100 %), and the text in the space next to it.
+    fn beside(
+        self,
+        block: Div,
+        label: Option<ScaledText>,
+        min_width: f32,
+        gap: f32,
+        body: &Body,
+        window: &Window,
+    ) -> AnyElement {
+        let z = |length: f32| px(length * self.metrics.zoom);
+        let label_width = label.as_ref().map(|label| label.size().0.max(min_width));
+        let used = label_width.map_or(0., |width| width + gap);
+        let width = self.width.map(|width| width - used);
+        let text = Text { width, ..self };
+        let label = label.zip(label_width);
+        block
+            .flex()
+            .gap(z(gap))
+            .children(label.map(|(label, w)| div().flex_none().w(z(w)).child(label.draw())))
+            .child(div().flex_1().min_w_0().child(text.draw(body, window)))
+            .into_any_element()
+    }
+
+    /// Words and inline formulas, wrapped like a line of text. Each one is placed for 100 %, and
+    /// then its place is multiplied by the zoom. All of them share their line's baseline, and the
+    /// space under it fits the deepest one.
+    fn flow(self, pieces: &[Piece], ty: Type, window: &Window) -> AnyElement {
+        let Metrics {
+            zoom,
+            ascent,
+            descent,
+            ..
+        } = self.metrics;
+        let z = |length: f32| px(length * zoom);
+        let style = self.metrics.style(ty, window);
+        let line_height = window.pixel_snap(px(ty.size * ty.line_height)).as_f32();
+        // As gpui's line painter does: padding split evenly above and below the glyphs.
+        let text_depth = (line_height + (descent - ascent) * ty.size) / 2.;
+        let mut deepest = text_depth;
+        let mut x = 0.;
+        let mut widest = 0_f32;
+        // Each line's height above its baseline.
+        let mut lines = vec![0_f32];
+        let mut placed = Vec::new();
+        for piece in pieces {
+            let (part, (width, height), depth) = match piece {
+                Piece::Word(rich) => {
+                    let (word, size) = styled(rich, &style, self.width, zoom, self.paint, window);
+                    (word, size, text_depth)
+                }
+                Piece::Math { latex, start } => {
+                    match self.formulas.get(&formula_key(latex, false, ty.size)) {
+                        Some(formula) => {
+                            let scale = ty.size / formula.size;
+                            let size = (formula.width * scale, formula.height * scale);
+                            let depth = (formula.height - formula.baseline) * scale;
+                            (self.formula(formula, latex, *start, size), size, depth)
                         }
-                        if let Some(line) = style.underline {
-                            wrapper = wrapper
-                                .border_b_2()
-                                .border_color(line.color.unwrap_or_default());
+                        None => {
+                            let text = format!("{latex} ").into();
+                            let style = self.metrics.mono(ty, window);
+                            let text =
+                                ScaledText::new(&text, &[], &style, self.width, zoom, window);
+                            (text.draw().into_any_element(), text.size(), text_depth)
                         }
                     }
-                    wrapper.child(image).into_any_element()
                 }
-                None => div()
-                    .mb(px(-text_depth))
-                    .font_family(MONO_FONT)
-                    .child(format!("{latex} "))
-                    .into_any_element(),
-            },
-        })
-        .collect();
-    div()
-        .text_size(px(line.size))
-        .line_height(px(line.height))
-        .flex()
-        .flex_wrap()
-        .items_end()
-        .gap_y(px(deepest))
-        .pb(px(deepest))
-        .children(children)
-        .into_any_element()
+            };
+            let above = height - depth;
+            if x > 0. && self.width.is_some_and(|most| x + width > most) {
+                x = 0.;
+                lines.push(0.);
+            }
+            let line = lines.len() - 1;
+            lines[line] = lines[line].max(above);
+            deepest = deepest.max(depth);
+            placed.push((part, x, line, above));
+            x += width;
+            widest = widest.max(x);
+        }
+        let mut height = 0.;
+        for line in &mut lines {
+            *line += height; // Now it's where its baseline is.
+            height = *line + deepest;
+        }
+        let placed = placed.into_iter().map(|(part, x, line, above)| {
+            let part = div().absolute().left(z(x)).child(part);
+            part.top(z(lines[line] - above))
+        });
+        div()
+            .relative()
+            .flex_none()
+            .w(z(widest))
+            .h(z(height))
+            .children(placed)
+            .into_any_element()
+    }
+
+    /// An inline formula, `size` big at 100 %. Inside a mark, it gets the mark's tint or
+    /// underline. The topmost (last) mark wins, as for text.
+    fn formula(
+        self,
+        formula: &Formula,
+        latex: &str,
+        start: Option<usize>,
+        size: (f32, f32),
+    ) -> AnyElement {
+        let zoom = self.metrics.zoom;
+        let mark = start.and_then(|start| {
+            let end = start + latex.chars().count();
+            let mut marks = self.paint.marks.iter().rev();
+            let mark = marks.find(|(r, _)| r.start < end && start < r.end);
+            mark.map(|(_, style)| *style)
+        });
+        let mut wrapper = div();
+        if let Some(style) = mark {
+            if let Some(bg) = style.background_color {
+                wrapper = wrapper.bg(bg);
+            }
+            if let Some(line) = style.underline {
+                wrapper = wrapper
+                    .border_b(px(2. * zoom))
+                    .border_color(line.color.unwrap_or_default());
+            }
+        }
+        let image = img(ImageSource::Image(formula.image.clone()));
+        let image = image.w(px(size.0 * zoom)).h(px(size.1 * zoom));
+        wrapper.child(image).into_any_element()
+    }
 }
 
-/// A tabular as a gpui grid: columns shrink to their content and share spare width, merged cells
-/// span their rows and columns, and the source's rules (`\hline`, booktabs) become borders. A
-/// table wider than the column scrolls sideways in its own box.
-fn render_table(
-    grid: &TableGrid,
-    formulas: &Formulas,
-    metrics: Metrics,
-    theme: Theme,
-    paint: &Paint,
-) -> AnyElement {
+/// A tabular as a gpui grid: columns fit their content and share spare width, merged cells
+/// span their rows and columns, and the source's rules (`\hline`, booktabs) become borders.
+/// Cells are one line, and a table wider than the column scrolls sideways in its own box.
+fn render_table(grid: &TableGrid, text: Text, theme: Theme, window: &Window) -> AnyElement {
     use document::{Align, Rule};
+    let text = Text {
+        width: None,
+        ..text
+    };
+    let z = |length: f32| px(length * text.metrics.zoom);
     let cells = grid.cells.iter().map(|cell| {
         let mut slot = div()
             .col_start(cell.col as i16 + 1)
             .col_span(cell.colspan)
             .row_start(cell.row as i16 + 1)
             .row_span(cell.rowspan)
-            .px_2()
-            .py(px(3.))
+            .px(z(8.))
+            .py(z(3.))
             .flex()
             .items_center()
             .border_color(theme.muted);
@@ -2472,20 +2541,19 @@ fn render_table(
             Align::Center => slot.justify_center(),
             Align::Right => slot.justify_end(),
         };
-        slot = match cell.rule_above {
-            Rule::None => slot,
-            Rule::Thin => slot.border_t_1(),
-            Rule::Thick => slot.border_t_2(),
+        let rule = |rule| match rule {
+            Rule::None => z(0.),
+            Rule::Thin => z(1.),
+            Rule::Thick => z(2.),
         };
-        slot = match cell.rule_below {
-            Rule::None => slot,
-            Rule::Thin => slot.border_b_1(),
-            Rule::Thick => slot.border_b_2(),
-        };
+        slot = slot
+            .border_t(rule(cell.rule_above))
+            .border_b(rule(cell.rule_below));
+        let mut text = text;
         if cell.header {
-            slot = slot.font_weight(FontWeight::SEMIBOLD);
+            text.metrics = text.metrics.semibold();
         }
-        slot.child(render_body(&cell.body, formulas, metrics, paint))
+        slot.child(text.draw(&cell.body, window))
     });
     div()
         .id(gpui::ElementId::Name(grid.key.clone()))
@@ -2495,7 +2563,6 @@ fn render_table(
             div()
                 .grid()
                 .grid_cols_min_content(grid.columns.max(1))
-                .text_size(px(SMALL.size * metrics.zoom))
                 .children(cells),
         )
         .into_any_element()
@@ -2504,7 +2571,7 @@ fn render_table(
 /// A display equation, centred; scaled down to fit the column if it's wider (numbers stay visible).
 fn display_formula(formula: &Formula, zoom: f32) -> AnyElement {
     let room = COLUMN_WIDTH - 48.;
-    let scale = (BODY.size * zoom / formula.size).min(room / formula.width.max(1.));
+    let scale = (BODY.size / formula.size).min(room / formula.width.max(1.)) * zoom;
     div()
         .flex_1()
         .min_w_0()
@@ -2527,12 +2594,14 @@ const FIGURE_PAD: f32 = 4.;
 fn figure_box(
     figure: &Figure,
     images: &Images,
+    zoom: f32,
     theme: Theme,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    let z = |length: f32| px(length * zoom);
     let (width, height) = display_size(figure.width, figure.height);
-    let frame = div().w(px(width)).h(px(height));
+    let frame = div().w(z(width)).h(z(height));
     // Decoded once by gpui's asset cache, which redraws this view when it's ready.
     let decoded = images
         .get(&figure.src)
@@ -2542,7 +2611,7 @@ fn figure_box(
         fit((width, height), (size.width.0 as f32, size.height.0 as f32))
     });
     let (Some(image), Some((w, h))) = (decoded, fitted) else {
-        return frame.rounded_md().bg(theme.surface).into_any_element();
+        return frame.rounded(z(6.)).bg(theme.surface).into_any_element();
     };
     frame
         .flex()
@@ -2551,10 +2620,10 @@ fn figure_box(
         .child(
             div()
                 .debug_selector(|| "figure-card".into())
-                .p(px(FIGURE_PAD))
-                .rounded(px(FIGURE_PAD))
+                .p(z(FIGURE_PAD))
+                .rounded(z(FIGURE_PAD))
                 .bg(theme.figure_paper)
-                .child(img(ImageSource::Render(image)).w(px(w)).h(px(h))),
+                .child(img(ImageSource::Render(image)).w(z(w)).h(z(h))),
         )
         .into_any_element()
 }
@@ -2611,13 +2680,15 @@ mod tests {
         assert_eq!(ranges, [2..4, 4..5, 8..9]);
         assert_eq!(r.styles[1].1.font_weight, Some(FontWeight::BOLD));
         assert_eq!(r.styles[1].1.font_style, Some(FontStyle::Italic));
-        assert_eq!(r.mono, vec![5..8_usize]);
     }
 
     #[test]
     fn paragraphs_with_math_become_word_and_formula_pieces() {
         let text = |s: &str| Span::Text(s.into());
-        assert!(matches!(body(&[text("no math here")], BODY), Body::Text(_)));
+        assert!(matches!(
+            body(&[text("no math here")], BODY),
+            Body::Text { .. }
+        ));
 
         let Body::Flow { pieces, .. } = body(
             &[
@@ -2840,7 +2911,7 @@ mod tests {
                 let mut pieces: Vec<(usize, String)> = Vec::new();
                 for body in bodies(item) {
                     match body {
-                        Body::Text(rich) => {
+                        Body::Text { rich, .. } => {
                             pieces.extend(rich.start.map(|s| (s, rich.text.to_string())))
                         }
                         Body::Flow { pieces: flow, .. } => {
@@ -3298,7 +3369,14 @@ mod tests {
     impl Render for OneFigure {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let theme = Theme::for_window(window);
-            div().child(figure_box(&self.figure, &self.images, theme, window, cx))
+            div().child(figure_box(
+                &self.figure,
+                &self.images,
+                1.,
+                theme,
+                window,
+                cx,
+            ))
         }
     }
 

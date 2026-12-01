@@ -17,7 +17,6 @@ mod paper_view;
 mod perf;
 mod reader;
 mod saving;
-#[allow(dead_code)] // Until the paper uses it, in the next commit.
 mod scaled_text;
 #[cfg(not(target_family = "wasm"))]
 mod session;
