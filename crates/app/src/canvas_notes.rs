@@ -8,9 +8,10 @@ use gpui::{
     AnyElement, App, Context, Div, Focusable, MouseButton, MouseDownEvent, Role, SharedString,
     TextStyle, Window, canvas, div, prelude::*, px,
 };
-use project::{Camera, Point, Rect};
+use project::{Camera, Point, Rect, Size};
 
 use crate::{
+    canvas_arrows::passages,
     canvas_view::{BARS_BELOW, MARGIN},
     composer::TextEnd,
     paper_view::{COLUMN_WIDTH, PaperView},
@@ -34,6 +35,8 @@ pub struct Drawn {
     /// The bottom of the line at each place in the text.
     spots: Rc<RefCell<HashMap<Position, Point>>>,
     heights: Rc<RefCell<HashMap<u64, f32>>>,
+    /// How big the arrows' labels are.
+    pub labels: Rc<RefCell<HashMap<u64, Size>>>,
 }
 
 fn is_note(annotation: &Annotation) -> bool {
@@ -86,7 +89,10 @@ impl PaperView {
     pub fn spots_to_note(&self, rows: &std::ops::Range<usize>, cx: &App) -> Vec<Position> {
         let known = self.board.drawn.spots.borrow();
         let notes = self.marks_shown(cx).iter().filter(|a| is_note(a));
-        let spots = notes.filter_map(|a| self.position(&a.from));
+        let passages = self.doc.read(cx).arrows().iter().flat_map(passages);
+        let ends = passages.flat_map(|(from, to)| [from, to]);
+        let spots = notes.map(|a| &a.from).chain(ends);
+        let spots = spots.filter_map(|anchor| self.position(anchor));
         let new = |at: &Position| rows.contains(&(at.0 + 1)) && !known.contains_key(at);
         spots.filter(new).collect()
     }

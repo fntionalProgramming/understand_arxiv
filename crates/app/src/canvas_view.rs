@@ -53,9 +53,12 @@ pub struct Board {
     heights: Rc<RefCell<Vec<f32>>>,
     /// Where the rows are. `None` until all of them are measured.
     rows: Option<Rows>,
-    /// Everything else on the canvas. It's made again, with the notes' places, after `moved`.
+    /// Everything else on the canvas. It's made again, with the notes' places and the
+    /// arrows' paths, after `moved`.
     index: Option<Index>,
     notes: HashMap<u64, Rect>,
+    /// Where the arrows go, except those with an end that's nowhere.
+    paths: HashMap<u64, Vec<Point>>,
     pub moved: bool,
     pub drawn: Drawn,
     camera: Camera,
@@ -120,6 +123,7 @@ impl Default for Board {
             rows: None,
             index: None,
             notes: HashMap::new(),
+            paths: HashMap::new(),
             moved: true,
             drawn: Drawn::default(),
             camera: Camera {
@@ -524,7 +528,18 @@ impl PaperView {
             let notes = notes.map(|(id, rect)| (Object::Annotation(*id), *rect));
             let items = self.doc.read(cx).items().iter();
             let items = items.map(|item| (Object::Item(item.id), self.board.bounds(item)));
-            self.board.index = Some(Index::new(notes.chain(items)));
+            let arrows = self.doc.read(cx).arrows().iter();
+            let arrows = arrows.filter_map(|arrow| {
+                let path = self.arrow_path(arrow, cx)?;
+                Some((arrow.id, self.arrow_rect(arrow, &path)?, path))
+            });
+            let arrows: Vec<_> = arrows.collect();
+            let rects = arrows
+                .iter()
+                .map(|(id, rect, _)| (Object::Arrow(*id), *rect));
+            self.board.index = Some(Index::new(notes.chain(items).chain(rects)));
+            let paths = arrows.into_iter().map(|(id, _, path)| (id, path));
+            self.board.paths = paths.collect();
         }
     }
 
@@ -619,7 +634,10 @@ impl PaperView {
                 self.draw_note(id, place(rect), rect.height, window, cx)
             }
             Object::Item(id) => self.draw_item(id, window, cx),
-            Object::Arrow(_) => None,
+            Object::Arrow(id) => {
+                let arrow = self.doc.read(cx).arrow(id)?.clone();
+                self.draw_arrow(&arrow, self.board.paths.get(&id)?, window, cx)
+            }
         });
         let objects: Vec<_> = objects.collect();
         board
