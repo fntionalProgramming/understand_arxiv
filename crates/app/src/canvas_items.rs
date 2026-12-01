@@ -448,7 +448,7 @@ fn framed(content: &Content, place: Div, selected: bool, zoom: f32, theme: Theme
 #[cfg(test)]
 mod tests {
     use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext, point};
-    use project::Mode;
+    use project::{Camera, Mode};
 
     use super::*;
     use crate::canvas_view::tests::{frame, open_canvas};
@@ -529,6 +529,41 @@ mod tests {
         cx.simulate_keystrokes("cmd-z");
         assert_eq!(items(&view, cx), placed);
         frame(cx);
+
+        // Moving it back from far out makes the area smaller, but the view stays still until then.
+        let far = Rect { x: 8000., ..start };
+        view.update(cx, |v, cx| v.set_bounds(id, far, cx));
+        frame(cx);
+        let camera = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.board.camera_now());
+        // As far right as it goes.
+        let edge = Camera {
+            offset: Point {
+                x: 9e4,
+                y: far.y - 500.,
+            },
+            scale: 0.5,
+        };
+        view.update(cx, |v, cx| {
+            v.board.look(edge);
+            cx.notify();
+        });
+        frame(cx);
+        let (shown, from, none) = (camera(cx), drawn(cx).center(), Modifiers::none());
+        let to = from - point(px(100.), px(0.));
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
+        cx.simulate_mouse_move(to, MouseButton::Left, none);
+        frame(cx);
+        assert_eq!(camera(cx), shown);
+        assert!((drawn(cx).center() - to).magnitude() < 2.);
+        cx.simulate_mouse_up(to, MouseButton::Left, none);
+        frame(cx);
+        assert!(
+            camera(cx).offset.x < shown.offset.x,
+            "now it's kept in the smaller area"
+        );
+        cx.simulate_keystrokes("cmd-z cmd-z @");
+        frame(cx);
+        assert_eq!(items(&view, cx), placed);
 
         // A double-click edits it. ⌘Z there takes back what was typed, and ends the edit.
         let center = drawn(cx).center();

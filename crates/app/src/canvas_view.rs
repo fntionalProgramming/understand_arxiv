@@ -78,7 +78,6 @@ pub struct Board {
     pub places: Vec<Camera>,
     /// The area and the view that the camera was last kept in.
     kept_in: Option<(Rect, Size)>,
-    opened: Instant,
     /// Where the canvas (or the reading view) was last drawn.
     pub view: Rc<Cell<Bounds<Pixels>>>,
 }
@@ -138,7 +137,6 @@ impl Default for Board {
             gallery: Gallery::default(),
             places: Vec::new(),
             kept_in: None,
-            opened: Instant::now(),
             view: Rc::default(),
         }
     }
@@ -361,6 +359,10 @@ impl Board {
             self.kept_in = None;
         }
         let Some(area) = self.area() else { return };
+        // The area can get smaller while an item is dragged, but the view stays still until then.
+        if self.gesture.is_some() && self.kept_in.is_some() {
+            return;
+        }
         if let Some((_, old)) = self.kept_in {
             // What's in the middle stays there.
             self.camera.offset.x += (old.width - view.width) / 2. / self.camera.scale;
@@ -565,10 +567,6 @@ impl PaperView {
         let count = self.list.item_count();
         if heights.borrow().len() == count {
             self.board.rows = Some(Rows::new(heights.take()));
-            eprintln!(
-                "the canvas was ready after {:?}",
-                self.board.opened.elapsed()
-            );
             return None;
         }
         let (rows, view) = (self.rows_to_measure(cx), cx.entity());

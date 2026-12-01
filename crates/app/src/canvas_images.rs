@@ -287,7 +287,7 @@ impl PaperView {
                 .with_fallback(move || broken(theme))
                 .into_any_element(),
             Some(Loaded::Broken) => broken(theme),
-            Some(Loaded::Loading) | None => div().size_full().bg(theme.surface).into_any_element(),
+            Some(Loaded::Loading) | None => div().size_full().bg(theme.divider).into_any_element(),
         }
     }
 }
