@@ -87,7 +87,8 @@ pub struct Menu {
 
 /// What the user does on Home. A cell is a project's id, or [`NEW`].
 pub enum Command {
-    /// Makes this the current cell.
+    /// The page's keyboard is on this cell.
+    #[allow(dead_code)]
     Focus(String),
     /// Moves by one cell, in a grid with this many columns.
     Step(Step, usize),

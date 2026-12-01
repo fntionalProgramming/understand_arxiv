@@ -1,4 +1,4 @@
-//! The window's root view: top bar with the link input, and the paper area.
+//! The window's root view: the navbar, and Home or the open project below it.
 
 use std::sync::Arc;
 
@@ -7,19 +7,18 @@ use web_time::Instant;
 use arxiv::{ArxivId, Client};
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseMoveEvent,
-    Pixels, SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
+    Pixels, Role, SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
 };
 use project::ViewState;
 use store::Store;
 
 use crate::{
     citations, contents, formulas,
-    history::History,
+    home::{self, Home},
     load,
     paper_view::{self, PaperView, Scroll},
     perf,
     saving::{Closing, OpenProject, Status},
-    text_field::{FieldEvent, TextField},
     theme::Theme,
     tokio_bridge,
 };
@@ -28,6 +27,7 @@ actions!(
     reader,
     [
         Back,
+        NewProject,
         Save,
         TogglePanel,
         ToggleContents,
@@ -54,7 +54,7 @@ pub enum Mode {
 }
 
 enum View {
-    Empty,
+    Home,
     Loading(SharedString),
     Paper {
         title: SharedString,
@@ -63,10 +63,18 @@ enum View {
     Error(SharedString),
 }
 
+/// What to open.
+pub enum Target {
+    /// The project for an arXiv link or ID, or a new one.
+    Link(String),
+    /// A project's id.
+    Project(String),
+}
+
 /// What happens once the open project can close.
 pub enum Next {
-    Back,
-    Open(String),
+    Home,
+    Open(Target),
     CloseWindow,
     Quit,
 }
@@ -84,11 +92,8 @@ pub enum Choice {
 pub struct Reader {
     /// The window's root focus: paper scrolling and shortcuts.
     focus: FocusHandle,
-    /// The link field: a real text field (cursor, selection, shortcuts, paste).
-    field: Entity<TextField>,
-    /// Why the typed link can't be opened (`field.invalid`), shown at the field.
-    field_error: Option<SharedString>,
-    history: History,
+    home: Entity<Home>,
+    _open: Subscription,
     mode: Mode,
     view: View,
     /// The project behind the paper on screen.
@@ -117,8 +122,7 @@ pub struct Reader {
     resizing_panel: bool,
     _appearance: Subscription,
     _activation: Subscription,
-    _field_events: Subscription,
-    /// The page's open/back requests (browser build).
+    /// The page's requests (browser build).
     #[cfg(target_family = "wasm")]
     _page: Task<()>,
 }
@@ -130,24 +134,16 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let field = cx.new(|cx| TextField::new("Paste an arXiv link or ID", cx));
-        let _field_events = cx.subscribe_in(&field, window, |this, _, event, window, cx| {
-            match event {
-                // Editing fixes the problem, so the message about the old text goes; the Open
-                // button appears or disappears with the text.
-                FieldEvent::Changed => this.field_error = None,
-                FieldEvent::Submitted => this.open(window, cx),
-                FieldEvent::Cancelled => {}
-            }
-            cx.notify();
+        let home = cx.new(|cx| Home::new(client.clone(), store.clone(), window, cx));
+        let _open = cx.subscribe_in(&home, window, |this, _, home::Open(id), window, cx| {
+            this.leave(Next::Open(Target::Project(id.clone())), window, cx);
         });
         Self {
             focus: cx.focus_handle(),
-            field,
-            field_error: None,
-            history: History::default(),
+            home,
+            _open,
             mode: Mode::Focus,
-            view: View::Empty,
+            view: View::Home,
             project: None,
             _project_changed: None,
             next: None,
@@ -175,81 +171,57 @@ impl Reader {
                     project.update(cx, OpenProject::check_disk);
                 }
             }),
-            _field_events,
             #[cfg(target_family = "wasm")]
             _page: Self::listen_to_page(window, cx),
         }
     }
 
-    /// Puts `link` in the field and opens it (launch argument, Back).
-    pub fn open_input(&mut self, link: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.field.update(cx, |field, cx| field.set_text(link, cx));
-        self.open(window, cx);
-    }
-
-    /// ⌘[ or the Back button: where the latest jump in the paper started, then the previous paper
-    /// (from disk), or the start screen.
+    /// ⌘[: where the latest jump in the paper started, then Home.
     fn back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(view) = self.paper().cloned()
             && view.update(cx, |view, cx| view.back_to_text(cx))
         {
             return;
         }
-        self.leave(Next::Back, window, cx);
-    }
-
-    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let showing_paper = matches!(self.view, View::Paper { .. });
-        match self.history.back(showing_paper) {
-            Some(id) => self.open_input(id.to_string(), window, cx),
-            None => {
-                self.leave_paper(cx);
-                self.view = View::Empty;
-                self.field.update(cx, |field, cx| field.clear(window, cx));
-                self.field_error = None;
-                self.loading = None;
-                self.figures = None;
-                self.math = None;
-                self.focus_field(window, cx);
-                self.announce();
-                cx.notify();
-            }
+        if !matches!(self.view, View::Home) {
+            self.leave(Next::Home, window, cx);
         }
     }
 
-    /// Space pages down, like Preview, unless a text field (link or note) is focused.
+    fn show_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_paper(cx);
+        self.view = View::Home;
+        self.loading = None;
+        self.figures = None;
+        self.math = None;
+        self.home.update(cx, |home, cx| home.show(window, cx));
+        self.announce();
+        cx.notify();
+    }
+
+    /// ⌘N
+    fn new_project(&mut self, _: &NewProject, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.view, View::Home) {
+            let new = home::Command::Open(home::NEW.into());
+            self.home.update(cx, |home, cx| home.run(new, window, cx));
+        }
+    }
+
+    /// Space pages down, like Preview, unless a note is being written.
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
-        let typing = self.field.focus_handle(cx).is_focused(window)
-            || matches!(&self.view, View::Paper { view, .. } if view.read(cx).is_typing(window, cx));
+        let paper = self.paper();
+        let typing = paper.is_some_and(|paper| paper.read(cx).is_typing(window, cx));
         if keystroke.key == "space" && !keystroke.modifiers.platform && !typing {
             let page = if keystroke.modifiers.shift { -1. } else { 1. };
             self.scroll(Scroll::Page(page), cx);
         }
     }
 
-    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = self.field.read(cx).text().trim().to_string();
-        if input.is_empty() {
-            return;
-        }
-        // A link that can't be an arXiv ID is reported at the field; the typed text stays.
-        if let Err(e) = arxiv::parse_id(&input) {
-            self.field_error = Some(e.to_string().into());
-            self.focus_field(window, cx);
-            self.announce();
-            return cx.notify();
-        }
-        self.field_error = None;
-        cx.notify();
-        self.leave(Next::Open(input), window, cx);
-    }
-
-    /// Opens the project for a link that [`open`](Self::open) has checked.
-    fn show(&mut self, input: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn show(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_paper(cx);
         window.focus(&self.focus, cx);
-        self.view = View::Loading(format!("Opening {input}…").into());
+        self.view = View::Loading("Opening paper…".into());
         self.announce();
         cx.notify();
         let (client, store) = (self.client.clone(), self.store.clone());
@@ -259,7 +231,10 @@ impl Reader {
             let net_store = store.clone();
             let net_client = client.clone();
             let result = tokio_bridge::spawn(async move {
-                let (id, origin) = load::project_for(&net_client, &net_store, &input).await?;
+                let (id, origin) = match target {
+                    Target::Link(link) => load::project_for(&net_client, &net_store, &link).await?,
+                    Target::Project(id) => (id, load::Origin::Saved),
+                };
                 let (project, paper) = load::open_project(&net_store, &id).await?;
                 let papers = net_store.project_papers(&id);
                 let sections = contents::sections(&paper.doc);
@@ -300,7 +275,6 @@ impl Reader {
                             paper.meta.id,
                             started.elapsed()
                         );
-                        this.history.opened(paper.meta.id.clone());
                         let items_for_math = items.clone();
                         let left = project.view.clone();
                         this.contents_open = left.contents_open;
@@ -441,8 +415,8 @@ impl Reader {
         self._project_changed = None;
         self.announce_save(cx);
         match next {
-            Next::Back => self.go_back(window, cx),
-            Next::Open(input) => self.show(input, window, cx),
+            Next::Home => self.show_home(window, cx),
+            Next::Open(target) => self.show(target, window, cx),
             Next::CloseWindow => window.remove_window(),
             Next::Quit => cx.quit(),
         }
@@ -579,27 +553,17 @@ impl Reader {
         }
     }
 
-    /// Puts the keyboard in the link field. In the browser the page's own `<input>` is the field
-    /// and its JS owns focus: focusing gpui's field there would move the browser's focus to
-    /// gpui's hidden text area and away from the page's input.
-    fn focus_field(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if cfg!(not(target_family = "wasm")) {
-            window.focus(&self.field.focus_handle(cx), cx);
-        }
-    }
-
     /// In the browser the page's HTML bar shows the state, so tell it; natively the gpui top bar
     /// reads the same state when it renders.
     fn announce(&self) {
         #[cfg(target_family = "wasm")]
         {
             use crate::web_shell::{Status, status};
-            match (&self.field_error, &self.view) {
-                (Some(error), _) => status(Status::Error, error, ""),
-                (None, View::Empty) => status(Status::Empty, "", ""),
-                (None, View::Loading(message)) => status(Status::Loading, message, ""),
-                (None, View::Error(message)) => status(Status::Error, message, ""),
-                (None, View::Paper { title, .. }) => status(Status::Ready, "", title),
+            match &self.view {
+                View::Home => status(Status::Empty, "", ""),
+                View::Loading(message) => status(Status::Loading, message, ""),
+                View::Error(message) => status(Status::Error, message, ""),
+                View::Paper { title, .. } => status(Status::Ready, "", title),
             }
         }
     }
@@ -621,7 +585,9 @@ impl Reader {
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(command) = commands.recv().await {
                 let applied = this.update_in(cx, |this, window, cx| match command {
-                    Command::Open(link) => this.open_input(link, window, cx),
+                    Command::Open(link) => {
+                        this.leave(Next::Open(Target::Link(link)), window, cx);
+                    }
                     Command::Back => this.back(&Back, window, cx),
                     Command::Save => this.save(cx),
                     Command::Choose(choice) => this.choose(choice, window, cx),
@@ -633,161 +599,102 @@ impl Reader {
         })
     }
 
-    fn top_bar(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (title, title_color): (SharedString, _) = match (&self.field_error, &self.view) {
-            (Some(error), _) => (error.clone(), theme.error),
-            (None, View::Paper { title, .. }) => (title.clone(), theme.text),
-            (None, _) => ("aRxiv".into(), theme.text),
+    /// Home: the app's name. A project: "Home", the paper's title and whether it's edited, and
+    /// the zoom and save status.
+    fn navbar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let title: SharedString = match &self.view {
+            View::Paper { title, .. } => title.clone(),
+            _ => "aRxiv".into(),
         };
+        let status = self.project.as_ref().map(|p| p.read(cx).status(cx));
+        let zoom = self.paper().map(|view| view.read(cx).zoom_level());
+        let home = (!matches!(self.view, View::Home)).then(|| {
+            bar_button("Home", theme).on_click(cx.listener(|this, _, window, cx| {
+                this.leave(Next::Home, window, cx);
+            }))
+        });
+        let muted = || div().flex_none().text_color(theme.muted);
+        let side = || div().flex_1().flex().items_center().gap_2();
+        let middle = div()
+            .min_w_0()
+            .flex()
+            .gap_2()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(title),
+            )
+            .when(status == Some(Status::Edited), |middle| {
+                middle.child(muted().child("Edited"))
+            });
         div()
             .h(px(38.))
             .flex_none()
             .flex()
             .items_center()
             .gap_3()
-            // Room for the traffic lights of the transparent macOS title bar.
-            .pl(px(if cfg!(target_family = "wasm") {
-                12.
-            } else {
-                80.
-            }))
-            .pr_3()
+            // Room for the traffic lights, and the same on the right to keep the title centred.
+            .px(px(80.))
+            .text_sm()
             .border_b_1()
             .border_color(theme.divider)
             .bg(theme.surface)
-            // The title bar is transparent, so this bar is what the user drags the window by.
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
-            .when(!matches!(self.view, View::Empty), |bar| {
-                bar.child(
-                    div()
-                        .id("back")
-                        .flex_none()
-                        .px_2()
-                        .py(px(2.))
-                        .rounded_sm()
-                        .text_sm()
-                        .text_color(theme.accent)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.divider))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, window, cx| this.back(&Back, window, cx)))
-                        .child("‹ Back"),
-                )
+            // The title bar is transparent, so this bar is what the user drags the window by. The
+            // keyboard stays where it is.
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.prevent_default();
+                window.start_window_move();
             })
+            .child(side().children(home))
+            .child(middle)
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(title_color)
-                    .child(title),
+                side()
+                    .justify_end()
+                    .children(status.and_then(|status| self.save_status(status, theme, cx)))
+                    .children(zoom.map(|zoom| muted().child(zoom_text(zoom)))),
             )
-            .children(self.save_status(theme, cx))
-            // The empty state has its own, centered input: show only one.
-            .when(!matches!(self.view, View::Empty), |bar| {
-                bar.child(self.input_field(theme, px(360.), window, cx))
-            })
     }
 
     /// `status.saving`, `status.success`, `status.error` or `status.conflict`, with its choices.
-    fn save_status(&self, theme: Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let (text, color, choices): (_, _, &[(Choice, &str)]) =
-            match self.project.as_ref()?.read(cx).status(cx) {
-                Status::Idle => return None,
-                Status::Edited => ("Edited", theme.muted, &[]),
-                Status::Saving => ("Saving…", theme.muted, &[]),
-                Status::Saved => ("Saved", theme.muted, &[]),
-                Status::Failed => ("Not saved", theme.error, &[(Choice::Retry, "Retry")]),
-                Status::Conflict => (
-                    "Changed by another program",
-                    theme.error,
-                    &[
-                        (Choice::KeepMine, "Keep mine"),
-                        (Choice::LoadFromDisk, "Load from disk"),
-                    ],
-                ),
-            };
+    fn save_status(
+        &self,
+        status: Status,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let (text, color, choices): (_, _, &[(Choice, &str)]) = match status {
+            // "Edited" is next to the title.
+            Status::Idle | Status::Edited => return None,
+            Status::Saving => ("Saving…", theme.muted, &[]),
+            Status::Saved => ("Saved", theme.muted, &[]),
+            Status::Failed => ("Not saved", theme.error, &[(Choice::Retry, "Retry")]),
+            Status::Conflict => (
+                "Changed by another program",
+                theme.error,
+                &[
+                    (Choice::KeepMine, "Keep mine"),
+                    (Choice::LoadFromDisk, "Load from disk"),
+                ],
+            ),
+        };
         let buttons = choices.iter().map(|&(choice, label)| {
-            div()
-                .id(label)
-                .px_2()
-                .py(px(2.))
-                .rounded_sm()
-                .text_color(theme.accent)
-                .cursor_pointer()
-                .hover(|style| style.bg(theme.divider))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            bar_button(label, theme)
                 .on_click(cx.listener(move |this, _, window, cx| this.choose(choice, window, cx)))
-                .child(label)
         });
-        let status = div().flex_none().flex().items_center().gap_1().text_sm();
-        let text = div().text_color(color).child(text);
+        let status = div().flex_none().flex().items_center().gap_1();
+        let text = div()
+            .id("save-status")
+            .role(Role::Status)
+            .aria_label(text)
+            .text_color(color)
+            .child(text);
         Some(status.child(text).children(buttons))
     }
 
-    /// The link field (`field.focus`: accent ring while focused). The Open paper button appears
-    /// once there's something to open.
-    fn input_field(
-        &self,
-        theme: Theme,
-        width: Pixels,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let focused = self.field.focus_handle(cx).is_focused(window);
-        let has_text = !self.field.read(cx).text().trim().is_empty();
-        let border = match (&self.field_error, focused) {
-            (Some(_), _) => theme.error,
-            (None, true) => theme.accent,
-            (None, false) => theme.divider,
-        };
-        div()
-            .id("link-input")
-            // Don't start a window drag from the top bar when clicking into the field.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .w(width)
-            .h(px(28.))
-            .pl_2()
-            .pr(px(3.))
-            .flex()
-            .items_center()
-            .gap_1()
-            .rounded_md()
-            .border_1()
-            .border_color(border)
-            .bg(theme.background)
-            .text_color(theme.text)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(self.field.clone()),
-            )
-            .when(has_text, |row| {
-                row.child(
-                    div()
-                        .id("open-paper")
-                        .flex_none()
-                        .px_2()
-                        .py(px(2.))
-                        .rounded_sm()
-                        .text_xs()
-                        .text_color(theme.accent)
-                        .bg(theme.surface)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.divider))
-                        .on_click(cx.listener(|this, _, window, cx| this.open(window, cx)))
-                        .child("Open paper"),
-                )
-            })
-    }
-
-    fn body(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // In the browser the page shows the empty, loading and error states; the canvas holds
-        // only the paper.
+    fn body(&self, theme: Theme) -> impl IntoElement {
+        // In the browser the page shows everything but the paper.
         if cfg!(target_family = "wasm") && !matches!(self.view, View::Paper { .. }) {
             return div().flex_1();
         }
@@ -800,14 +707,7 @@ impl Reader {
             .gap_3()
             .text_color(theme.muted);
         match &self.view {
-            View::Empty => centered
-                .child(self.input_field(theme, px(460.), window, cx))
-                .child(match &self.field_error {
-                    Some(error) => div().text_xs().text_color(theme.error).child(error.clone()),
-                    None => div()
-                        .text_xs()
-                        .child("Paste or type a link, then press Return"),
-                }),
+            View::Home => div().flex_1().min_h_0().child(self.home.clone()),
             View::Loading(message) => centered.child(message.clone()),
             View::Error(message) => centered.child(
                 div()
@@ -818,6 +718,28 @@ impl Reader {
             View::Paper { view, .. } => div().flex_1().min_h_0().child(view.clone()),
         }
     }
+}
+
+fn bar_button(label: &'static str, theme: Theme) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(label)
+        .debug_selector(|| label.into())
+        .role(Role::Button)
+        .aria_label(label)
+        .flex_none()
+        .px_2()
+        .py(px(2.))
+        .rounded_sm()
+        .text_color(theme.accent)
+        .cursor_pointer()
+        .hover(|style| style.bg(theme.divider))
+        // A click here doesn't drag the window.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(label)
+}
+
+fn zoom_text(zoom: f32) -> String {
+    format!("{:.0}%", zoom * 100.)
 }
 
 /// Renders each formula (or loads it from the cache) after the paper is on screen, so opening
@@ -946,6 +868,7 @@ impl Reader {
             view.update(cx, |view, cx| view.zoom(step, cx));
             // Rendered again at the new size, so formulas stay sharp.
             self.render_math(window, cx);
+            cx.notify(); // The navbar shows the zoom.
         }
     }
 
@@ -1014,9 +937,9 @@ impl Reader {
 }
 
 impl Focusable for Reader {
-    /// The link field: the first thing to use in an empty window.
+    /// The projects: the first thing to use in a new window.
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.field.focus_handle(cx)
+        self.home.read(cx).focus.clone()
     }
 }
 
@@ -1027,6 +950,7 @@ impl Render for Reader {
             .key_context("Reader")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::back))
+            .on_action(cx.listener(Self::new_project))
             .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
                 this.panel_open = !this.panel_open;
                 this.keep_view(cx);
@@ -1060,13 +984,13 @@ impl Render for Reader {
             .flex_col()
             .bg(theme.background)
             .text_color(theme.text)
-            // In the browser the page's HTML bar stands in for the gpui top bar.
+            // In the browser the navbar is HTML.
             .when(cfg!(not(target_family = "wasm")), |root| {
-                root.child(self.top_bar(theme, window, cx))
+                root.child(self.navbar(theme, cx))
             })
             .child(match self.mode {
                 // Canvas mode will zoom out to the whiteboard; until then it shows the paper.
-                Mode::Focus | Mode::Canvas => self.body(theme, window, cx),
+                Mode::Focus | Mode::Canvas => self.body(theme),
             })
             .when(self.panel_open, |root| {
                 root.child(self.bottom_panel(theme, cx))
@@ -1077,48 +1001,7 @@ impl Render for Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{ClipboardItem, TestAppContext};
-
-    #[gpui::test]
-    fn pasting_fills_the_field_without_opening(cx: &mut TestAppContext) {
-        cx.update(crate::text_field::bind_keys);
-        let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));
-        let client = Arc::new(Client::new().unwrap());
-        let (reader, cx) = cx.add_window_view(|window, cx| Reader::new(client, store, window, cx));
-        cx.update(|window, cx| window.focus(&reader.focus_handle(cx), cx));
-        cx.run_until_parked();
-
-        cx.write_to_clipboard(ClipboardItem::new_string(
-            "https://arxiv.org/abs/2402.08954".into(),
-        ));
-        cx.simulate_keystrokes("cmd-v");
-        cx.update(|_, cx| {
-            let reader = reader.read(cx);
-            assert_eq!(
-                reader.field.read(cx).text(),
-                "https://arxiv.org/abs/2402.08954"
-            );
-            assert!(
-                matches!(reader.view, View::Empty),
-                "paste must not open the paper"
-            );
-        });
-
-        // Return opens; a link that can't be an arXiv ID is reported at the field instead.
-        cx.simulate_keystrokes("cmd-a backspace");
-        cx.simulate_input("not a link");
-        cx.simulate_keystrokes("enter");
-        cx.update(|_, cx| {
-            let reader = reader.read(cx);
-            assert!(reader.field_error.is_some());
-            assert!(matches!(reader.view, View::Empty));
-            assert_eq!(
-                reader.field.read(cx).text(),
-                "not a link",
-                "the typed text stays"
-            );
-        });
-    }
+    use gpui::TestAppContext;
 
     /// A reader showing the test paper with a link behind each citation, and a click on its
     /// first citation that is waiting to open it.
@@ -1183,7 +1066,7 @@ mod tests {
         let (reader, view, cx) = waiting_to_open(cx, store);
         cx.update(|window, cx| {
             reader.update(cx, |reader, cx| {
-                reader.open_input("2402.99999v1".into(), window, cx)
+                reader.leave(Next::Open(Target::Link("2402.99999v1".into())), window, cx)
             })
         });
         assert!(citations::tests::opens(cx).is_empty());
@@ -1210,10 +1093,10 @@ mod tests {
         assert_ne!(top(cx), start, "the second jump started elsewhere");
         cx.simulate_keystrokes("cmd-[");
         assert_eq!(top(cx), start);
-        // Nothing to return to: there's no earlier paper, so Back leads to the start screen.
+        // Nothing to return to, so Back leads Home.
         assert!(reader.read_with(cx, |r, _| r.paper().is_some()));
         cx.simulate_keystrokes("cmd-[");
-        assert!(reader.read_with(cx, |r, _| matches!(r.view, View::Empty)));
+        assert!(reader.read_with(cx, |r, _| matches!(r.view, View::Home)));
     }
 
     /// A reader with a new project open, which has one unsaved edit.
@@ -1236,6 +1119,9 @@ mod tests {
                 let view =
                     cx.new(|cx| PaperView::new(Arc::default(), paper_view::Images::new(), cx));
                 reader.set_project(project.clone(), &view, window, cx);
+                let title = "A paper".into();
+                reader.view = View::Paper { title, view };
+                cx.notify();
             })
         });
         crate::saving::tests::edit(&project, cx);
@@ -1279,6 +1165,181 @@ mod tests {
         cx.run_until_parked();
         assert!(reader.read_with(cx, |r, _| r.project.is_none()));
         assert_eq!(marks_on_disk(&store, &id), 0);
+        std::fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    /// A window that shows Home, with room for four columns.
+    fn at_home(
+        store: Arc<Store>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Reader>, &mut gpui::VisualTestContext) {
+        cx.executor().allow_parking();
+        cx.update(crate::text_field::bind_keys);
+        cx.update(crate::home_view::bind_keys);
+        cx.update(|cx| cx.bind_keys([gpui::KeyBinding::new("cmd-n", NewProject, None)]));
+        let client = Arc::new(Client::new().unwrap());
+        let (reader, cx) = cx.add_window_view(|window, cx| Reader::new(client, store, window, cx));
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        cx.run_until_parked();
+        (reader, cx)
+    }
+
+    /// Clicks the element with this debug name.
+    fn click(name: &'static str, cx: &mut gpui::VisualTestContext) {
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds(name).expect(name);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    /// Lets work on the network thread finish.
+    fn wait_until(
+        reader: &Entity<Reader>,
+        cx: &mut gpui::VisualTestContext,
+        done: impl Fn(&Reader, &App) -> bool,
+    ) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if reader.read_with(cx, |reader, cx| done(reader, cx)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("it took too long");
+    }
+
+    #[gpui::test]
+    fn the_new_project_tile_is_after_the_last_card(cx: &mut TestAppContext) {
+        let store = crate::home::tests::store_with(3, "reader-grid");
+        let (_reader, cx) = at_home(store.clone(), cx);
+        // The last opened project is first.
+        let cards = [
+            "card-2402.99999v1-3",
+            "card-2402.99999v1-2",
+            "card-2402.99999v1-1",
+        ];
+        let cells = cards.map(|card| cx.debug_bounds(card).expect(card).origin);
+        let tile = cx.debug_bounds("new-project").unwrap().origin;
+        let in_order = [cells[0], cells[1], cells[2], tile].map(|cell| (cell.x, cell.y));
+        let expected = [0., 1., 2., 3.].map(|n| (cells[0].x + px(256. * n), cells[0].y));
+        assert_eq!(in_order, expected);
+        std::fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[gpui::test]
+    fn without_projects_there_is_only_the_tile_and_help(cx: &mut TestAppContext) {
+        let store = crate::home::tests::store_with(0, "reader-empty");
+        let (reader, cx) = at_home(store.clone(), cx);
+        assert!(cx.debug_bounds("new-project").is_some());
+        assert!(cx.debug_bounds("help").is_some());
+        assert!(reader.read_with(cx, |r, cx| r.home.read(cx).cards().is_empty()));
+        std::fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[gpui::test]
+    fn importing_a_pdf_link_opens_a_project_with_that_version(cx: &mut TestAppContext) {
+        // The paper is saved, so this doesn't use the network.
+        let store = crate::home::tests::store_with(0, "reader-import");
+        let (reader, cx) = at_home(store.clone(), cx);
+        let url = "https://arxiv.org/pdf/2402.99999v1";
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.into()));
+        // From the keyboard: the link, and then the name.
+        cx.simulate_keystrokes("cmd-n cmd-v tab");
+        cx.simulate_input("Mine");
+        click("submit", cx);
+        wait_until(&reader, cx, |r, _| r.paper().is_some());
+
+        click("Home", cx);
+        wait_until(&reader, cx, |r, cx| r.home.read(cx).cards().len() == 1);
+        let card = reader.read_with(cx, |r, cx| r.home.read(cx).cards().remove(0));
+        assert_eq!(card.name, "Mine");
+        assert_eq!(card.lines[..2], ["Saved", "2402.99999v1"]);
+        // Return opens the card.
+        cx.simulate_keystrokes("enter");
+        wait_until(&reader, cx, |r, _| r.paper().is_some());
+        std::fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_failed_import_keeps_the_dialog_and_the_link(cx: &mut TestAppContext) {
+        use crate::{home::Kind, import_field::State};
+        let store = crate::home::tests::store_with(0, "reader-failed");
+        let paper = store.cache().root().join("v1/papers/2402.99999v1.md");
+        std::fs::write(paper, "broken").unwrap();
+        let (reader, cx) = at_home(store.clone(), cx);
+        click("new-project", cx);
+        cx.simulate_input("2402.99999v1");
+        let field = |reader: &Reader, cx: &App| {
+            let Kind::Create(link) = &reader.home.read(cx).form().unwrap().kind else {
+                panic!("it isn't the create dialog");
+            };
+            let link = link.read(cx);
+            (
+                link.state().clone(),
+                link.field().read(cx).text().to_string(),
+            )
+        };
+        // "Import paper", and then "Try again".
+        for _ in 0..2 {
+            click("submit", cx);
+            wait_until(&reader, cx, |r, cx| {
+                matches!(field(r, cx).0, State::Error(_))
+            });
+            assert!(cx.debug_bounds("dialog").is_some());
+            assert_eq!(reader.read_with(cx, field).1, "2402.99999v1");
+        }
+        cx.simulate_keystrokes("escape");
+        reader.read_with(cx, |r, cx| {
+            let home = r.home.read(cx);
+            assert!(home.form().is_none());
+            assert_eq!(home.current(), home::NEW);
+        });
+        cx.update(|window, cx| assert!(reader.read(cx).focus_handle(cx).is_focused(window)));
+        std::fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[gpui::test]
+    fn undo_brings_a_card_back_from_the_trash(cx: &mut TestAppContext) {
+        let store = crate::home::tests::store_with(2, "reader-undo");
+        let (_reader, cx) = at_home(store.clone(), cx);
+        let card = "card-2402.99999v1-1";
+        let at = cx.debug_bounds(card).unwrap().center();
+        cx.simulate_mouse_down(at, MouseButton::Right, gpui::Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Right, gpui::Modifiers::none());
+        click("Move to Trash", cx);
+        assert!(cx.debug_bounds(card).is_none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(9));
+        click("undo", cx);
+        assert!(cx.debug_bounds(card).is_some());
+
+        // The same menu from the keyboard.
+        cx.simulate_keystrokes("left left shift-f10 down down down down down enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("card-2402.99999v1-2").is_none());
+        std::fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[gpui::test]
+    fn after_a_save_the_card_has_the_new_size(cx: &mut TestAppContext) {
+        let (reader, store, id, cx) = with_edited_project("reader-size", cx);
+        let size = || crate::tokio_bridge::block_on(store.read_project(&id)).map(|p| p.info.size);
+        let before = size().unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        let status = reader.read_with(cx, |r, cx| r.project.as_ref().unwrap().read(cx).status(cx));
+        assert_eq!(status, Status::Saved);
+        let saved = size().unwrap();
+        assert!(saved > before);
+
+        click("Home", cx);
+        reader.read_with(cx, |r, cx| {
+            let home::List::Ready(projects) = r.home.read(cx).list() else {
+                panic!("the projects aren't listed");
+            };
+            assert_eq!(projects[0].1.as_ref().unwrap().size, saved);
+        });
         std::fs::remove_dir_all(store.cache().root()).unwrap();
     }
 

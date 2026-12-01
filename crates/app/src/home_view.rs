@@ -110,6 +110,7 @@ impl Home {
             .children(message.map(|(text, color)| {
                 div()
                     .id("help")
+                    .debug_selector(|| "help".into())
                     .role(Role::Status)
                     .aria_label(text.clone())
                     .w_full()

@@ -1,16 +1,11 @@
 #![cfg_attr(target_family = "wasm", no_main)]
 
-#[allow(dead_code)] // Until Home uses it.
 mod card;
 mod citations;
 mod contents;
 mod formulas;
-mod history;
-#[allow(dead_code)] // Until the window shows it.
 mod home;
-#[allow(dead_code)] // As above.
 mod home_view;
-#[allow(dead_code)] // Until the create dialog uses it.
 mod import_field;
 mod jump;
 mod load;
@@ -33,8 +28,8 @@ use gpui::{
 };
 
 use reader::{
-    Back, Bottom, LineDown, LineUp, Next, PageDown, PageUp, Reader, Save, ToggleContents,
-    TogglePanel, Top, ZoomIn, ZoomOut, ZoomReset,
+    Back, Bottom, LineDown, LineUp, NewProject, Next, PageDown, PageUp, Reader, Save, Target,
+    ToggleContents, TogglePanel, Top, ZoomIn, ZoomOut, ZoomReset,
 };
 
 actions!(app, [Quit]);
@@ -84,9 +79,11 @@ fn run() {
         load_fonts(cx);
         cx.set_reduce_motion(system::reduce_motion());
         text_field::bind_keys(cx);
+        home_view::bind_keys(cx);
         paper_view::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-[", Back, None),
+            KeyBinding::new("cmd-n", NewProject, None),
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-s", Save, None),
             KeyBinding::new("cmd-j", TogglePanel, None),
@@ -129,13 +126,15 @@ fn run() {
             window.on_window_should_close(cx, move |window, cx| {
                 closing.update(cx, |reader, cx| reader.can_close(window, cx))
             });
-            // The browser page focuses its own link field (web/shell.js).
+            // In the browser the page decides (web/shell.js).
             if cfg!(not(target_family = "wasm")) {
                 window.focus(&reader.focus_handle(cx), cx);
             }
             // `arxiv-reader <link>` opens a paper at launch.
             if let Some(link) = std::env::args().nth(1) {
-                reader.update(cx, |reader, cx| reader.open_input(link, window, cx));
+                reader.update(cx, |reader, cx| {
+                    reader.leave(Next::Open(Target::Link(link)), window, cx);
+                });
             }
             reader
         });
