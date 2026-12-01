@@ -838,7 +838,7 @@ pub struct PaperView {
     across: Axis,
     /// Figures loaded from the cache; the rest show placeholders until downloaded.
     images: Arc<Images>,
-    formulas: Arc<Formulas>,
+    pub(crate) formulas: Arc<Formulas>,
     pictures: Pictures,
     pub(crate) list: ListState,
     /// The item that a reopened project was left at, and how much of it was above the view, until

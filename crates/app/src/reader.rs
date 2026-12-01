@@ -2037,6 +2037,16 @@ mod tests {
         wait_until(&reader, cx, |_, _| count() > 0);
         // One picture for each size, so the first two zooms didn't render any.
         assert_eq!(count(), 1);
+
+        // Between the steps, formulas are rendered too, but not cached.
+        view.update(cx, |v, cx| v.zoom_to(1.37, None, cx));
+        cx.run_until_parked();
+        citations::tests::wait(cx, 100);
+        wait_until(&reader, cx, |_, cx| {
+            let mut formulas = view.read(cx).formulas.values();
+            formulas.any(|formula| formula.size == 15. * 1.37)
+        });
+        assert_eq!(count(), 1);
         let _ = std::fs::remove_dir_all(store.cache().root());
     }
 

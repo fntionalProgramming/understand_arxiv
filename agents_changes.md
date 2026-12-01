@@ -394,5 +394,5 @@ Agents and branches (all start from `try/math`):
 - New: `scaled_text.rs` (text laid out at 100 % and scaled) and `viewport.rs` (the transform and the zoom steps, without gpui types). `Jumps::held` is the point that a zoom keeps in place. `ViewState` has `across`.
 - A click on the zoom % in the navbar goes back to 100 %. On the web, `shell.js` sends that click, the zoom keys (only with a project open and no dialog) and Safari's pinch as `zoom` and `pinch` actions.
 - Also fixed: the app comes to the front before it asks about unsaved work on quit, a click on a card that's being renamed no longer opens it, and the ⌘/ sheet says ⌘[ leads Home.
-- Choices: Z1 to Z5 in `decisions.md`. No crates were added.
+- Choices: Z1 to Z6 in `decisions.md`. No crates were added.
 - Not verified: anything on screen or in a browser.
