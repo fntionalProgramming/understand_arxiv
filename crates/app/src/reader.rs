@@ -521,6 +521,10 @@ impl Reader {
         }
         #[cfg(not(target_family = "wasm"))]
         {
+            if matches!(self.next, Some(Next::Quit)) {
+                // The Dock or a logout can quit the app while it's behind other windows.
+                cx.activate(true);
+            }
             let (choices, labels): (Vec<_>, Vec<_>) = choices.into_iter().unzip();
             let level = gpui::PromptLevel::Warning;
             let answer = window.prompt(level, message, Some(&reason), &labels, cx);
