@@ -302,15 +302,17 @@ impl Reader {
                         let project_id = project.id.clone();
                         let (store_too, id) = (this.store.clone(), project.id.clone());
                         let resume = project.info.claude_started;
+                        let texts = Arc::new(paper_view::block_texts(&paper));
                         this.terminal = Some(cx.new(|cx| Terminal::new(store_too, id, resume, cx)));
-                        let project =
-                            cx.new(|cx| OpenProject::new(project, this.store.clone(), cx));
+                        let project = cx.new(|cx| {
+                            OpenProject::new(project, this.store.clone(), cx)
+                                .with_texts(texts.clone())
+                        });
                         let doc = project.read(cx).doc().clone();
-                        let texts = paper_view::block_texts(&paper);
                         let view = cx.new(|cx| {
                             PaperView::new(items, images, cx)
                                 .with_contents(sections, left.contents_open)
-                                .with_texts(texts)
+                                .with_texts(texts.to_vec())
                                 .with_links(links)
                                 .with_doc(doc, cx)
                                 .with_view(&left)

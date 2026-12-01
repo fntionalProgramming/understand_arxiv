@@ -39,10 +39,14 @@ pub enum Closing {
     Blocked,
 }
 
+/// The id and the plain text of each of the paper's blocks, to quote marked text from.
+pub type Texts = Arc<Vec<(String, String)>>;
+
 pub struct OpenProject {
     id: String,
     name: String,
     store: Arc<Store>,
+    texts: Texts,
     doc: Entity<ProjectDoc>,
     /// The version of `doc` when it was last looked at.
     seen: u64,
@@ -76,6 +80,7 @@ impl OpenProject {
             id: project.id,
             name: project.info.name,
             store,
+            texts: Texts::default(),
             doc,
             seen: 0,
             on_disk: project.on_disk,
@@ -91,6 +96,11 @@ impl OpenProject {
             timer: None,
             just_saved: None,
         }
+    }
+
+    pub fn with_texts(mut self, texts: Texts) -> Self {
+        self.texts = texts;
+        self
     }
 
     pub fn doc(&self) -> &Entity<ProjectDoc> {
@@ -193,9 +203,16 @@ impl OpenProject {
         let doc = self.doc.read(cx);
         let (version, work) = (doc.version(), doc.work().clone());
         let (store, id) = (self.store.clone(), self.id.clone());
+        let texts = self.texts.clone();
         let save = off_thread(
             async move {
                 let on_disk = store.write_work(&id, &work).await?;
+                // Claude Code, which reads them, needs the Mac app.
+                if cfg!(not(target_family = "wasm"))
+                    && let Err(e) = store.write_notes(&id, &texts).await
+                {
+                    eprintln!("the notes for Claude Code weren't updated: {e}");
+                }
                 if let Err(e) = store.refresh_size(&id).await {
                     eprintln!("the project's size wasn't updated: {e}");
                 }
@@ -427,7 +444,8 @@ pub mod tests {
     fn an_edit_is_saved_after_a_second(cx: &mut TestAppContext) {
         let (store, project) = new_project("autosave");
         let (root, id) = (store.cache().root().to_path_buf(), project.id.clone());
-        let project = cx.new(|cx| OpenProject::new(project, store.clone(), cx));
+        let texts = Arc::new(vec![("S1.p1".to_string(), "Attention".to_string())]);
+        let project = cx.new(|cx| OpenProject::new(project, store.clone(), cx).with_texts(texts));
         edit(&project, cx);
         assert_eq!(status(&project, cx), Status::Edited);
         assert_eq!(counts(&project, cx), (1, 0));
@@ -436,10 +454,21 @@ pub mod tests {
         assert_eq!(status(&project, cx), Status::Saved);
         let info = block_on(store.read_project(&id)).unwrap().info;
         assert!(info.size.is_some(), "the size is updated with each save");
+        let notes = fs::read_to_string(store.project_folder(&id).join("notes.md")).unwrap();
+        assert!(notes.contains("> Atte\n"), "{notes}");
         // Nothing closes the project, as when the app is force-quit, and the edit is there.
         assert_eq!(counts(&project, cx), (1, 1));
         wait(cx, 2);
         assert_eq!(status(&project, cx), Status::Idle);
+
+        // A save works without them too.
+        let notes = store.project_folder(&id).join("notes.md");
+        fs::remove_file(&notes).unwrap();
+        fs::create_dir(&notes).unwrap();
+        edit(&project, cx);
+        wait(cx, 1);
+        assert_eq!(status(&project, cx), Status::Saved);
+        assert_eq!(counts(&project, cx), (2, 2));
         fs::remove_dir_all(root).unwrap();
     }
 
