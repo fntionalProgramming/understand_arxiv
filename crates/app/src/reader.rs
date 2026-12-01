@@ -268,7 +268,9 @@ impl Reader {
                 let sections = contents::sections(&paper.doc);
                 let cites = citations::resolve(&paper.doc);
                 for href in &cites.unresolved {
-                    eprintln!("link to {href} leads nowhere in {}", paper.meta.id);
+                    // Escaped, because the paper's HTML can put anything in it.
+                    let id = &paper.meta.id;
+                    crate::log_error(&format!("link to {href:?} leads nowhere in {id}"));
                 }
                 let items = Arc::new(paper_view::prepare_with(&paper, &cites));
                 // Figures already in the cache show at once; the rest download afterwards.
