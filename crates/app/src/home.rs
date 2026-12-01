@@ -4,12 +4,22 @@
 
 use std::sync::Arc;
 
-use arxiv::Client;
-use gpui::{Context, EventEmitter, FocusHandle, ScrollHandle, SharedString, Task, Window};
+use arxiv::{ArxivId, Client};
+use gpui::{
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, ScrollHandle, SharedString,
+    Subscription, Task, Window, prelude::*,
+};
 use project::Info;
 use store::{Store, StoreError};
 
-use crate::{card::Card, load, saving::off_thread};
+use crate::{
+    card::Card,
+    import_field::{ArxivImportField, Submitted},
+    load,
+    saving::off_thread,
+    text_field::{FieldEvent, TextField},
+    tokio_bridge,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -26,6 +36,10 @@ pub enum Command {
     /// Moves by one cell, in a grid with this many columns.
     Step(Step, usize),
     Open(String),
+    /// "Import paper", "Try again", "Save changes", or Return in a field.
+    Submit,
+    /// Esc or "Cancel".
+    Cancel,
 }
 
 /// The "New project" tile.
@@ -41,6 +55,36 @@ pub enum List {
     Failed(SharedString),
 }
 
+/// What a [`Form`] is for.
+pub enum Kind {
+    /// The create dialog.
+    Create(Entity<ArxivImportField>),
+}
+
+/// The fields being filled in.
+pub struct Form {
+    pub kind: Kind,
+    pub name: Entity<TextField>,
+    pub description: Entity<TextField>,
+    /// Imports the paper. Dropping it stops that.
+    importing: Option<Task<()>>,
+    _events: Vec<Subscription>,
+}
+
+impl Form {
+    /// The name and the description.
+    fn texts(&self, cx: &App) -> [String; 2] {
+        [&self.name, &self.description].map(|field| field.read(cx).text().trim().to_string())
+    }
+}
+
+/// Moves the keyboard. In the browser the page does that.
+fn focus(to: &FocusHandle, window: &mut Window, cx: &mut App) {
+    if cfg!(not(target_family = "wasm")) {
+        window.focus(to, cx);
+    }
+}
+
 /// A project to open.
 pub struct Open(pub String);
 
@@ -54,6 +98,7 @@ pub struct Home {
     current: usize,
     /// Reads the list, and then works out missing sizes.
     reading: Option<Task<()>>,
+    form: Option<Form>,
 }
 
 impl EventEmitter<Open> for Home {}
@@ -73,6 +118,7 @@ impl Home {
             list: List::Loading,
             current: 0,
             reading: None,
+            form: None,
         };
         home.show(window, cx);
         home
@@ -82,17 +128,20 @@ impl Home {
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.list = List::Loading;
         self.current = 0;
+        self.form = None;
         self.take_focus(window, cx);
         self.read(cx);
     }
 
-    /// Puts the keyboard on the grid. In the browser the page does that.
+    /// Puts the keyboard on the grid.
     fn take_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if cfg!(not(target_family = "wasm")) {
-            window.focus(&self.focus, cx);
-        }
+        focus(&self.focus, window, cx);
         self.scroll.scroll_to_item(self.current);
         cx.notify();
+    }
+
+    pub fn form(&self) -> Option<&Form> {
+        self.form.as_ref()
     }
 
     pub fn list(&self) -> &List {
@@ -138,8 +187,134 @@ impl Home {
                 }
             }
             Command::Step(step, columns) => self.step(step, columns, window, cx),
+            Command::Open(id) if id == NEW => self.create(window, cx),
             Command::Open(id) => self.open(&id, cx),
+            Command::Submit => self.submit(cx),
+            Command::Cancel => self.cancel(window, cx),
         }
+    }
+
+    /// Opens the create dialog.
+    fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let link = cx.new(|cx| ArxivImportField::new(window, cx));
+        let field = link.read(cx).field().clone();
+        let mut form = self.new_form(Kind::Create(link.clone()), ["", ""], window, cx);
+        form._events.extend([
+            cx.observe(&link, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&link, window, |this, _, Submitted(id), window, cx| {
+                this.import(id.clone(), window, cx);
+            }),
+            cx.subscribe_in(&field, window, |this, _, event, window, cx| {
+                if matches!(event, FieldEvent::Cancelled) {
+                    this.cancel(window, cx);
+                }
+            }),
+        ]);
+        self.form = Some(form);
+        focus(&field.focus_handle(cx), window, cx);
+        cx.notify();
+    }
+
+    fn new_form(
+        &self,
+        kind: Kind,
+        texts: [&str; 2],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Form {
+        let mut events = Vec::new();
+        let mut field = |name: &'static str, text: &str| {
+            let field = cx.new(|cx| {
+                let mut field = TextField::new("", cx).named(name);
+                field.set_text(text.to_string(), cx);
+                field
+            });
+            let on_event =
+                cx.subscribe_in(&field, window, |this, _, event, window, cx| match event {
+                    FieldEvent::Changed => cx.notify(),
+                    FieldEvent::Submitted => this.submit(cx),
+                    FieldEvent::Cancelled => this.cancel(window, cx),
+                });
+            events.push(on_event);
+            field
+        };
+        Form {
+            kind,
+            name: field("Name (optional)", texts[0]),
+            description: field("Description (optional)", texts[1]),
+            importing: None,
+            _events: events,
+        }
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        if let Some(form) = &self.form {
+            match &form.kind {
+                Kind::Create(link) => link.update(cx, ArxivImportField::submit),
+            }
+        }
+    }
+
+    /// Closes the form. An import stops at its next step: the paper may still be saved, but
+    /// nothing opens, and no project is made unless that had already begun.
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = self.form.take() {
+            match form.kind {
+                Kind::Create(_) => self.current = self.projects().len(),
+            }
+        }
+        self.take_focus(window, cx);
+    }
+
+    /// Fetches a paper, unless it's saved, and makes a new project for it.
+    fn import(&mut self, id: ArxivId, window: &mut Window, cx: &mut Context<Self>) {
+        let (client, store) = (self.client.clone(), self.store.clone());
+        let importing = cx.spawn_in(window, async move |this, cx| {
+            let fetched = {
+                let store = store.clone();
+                let open = async move { load::open(&client, &store, &id.to_string()).await };
+                tokio_bridge::spawn(open).await
+            };
+            let result = match fetched {
+                Ok((paper, _)) => {
+                    let create = this.update(cx, |this, cx| {
+                        let [name, description] = this.form.as_ref()?.texts(cx);
+                        let create = async move {
+                            let now = load::now();
+                            let meta = &paper.meta;
+                            store.create_project(meta, &name, &description, now).await
+                        };
+                        Some(off_thread(create, cx))
+                    });
+                    let Ok(Some(create)) = create else { return };
+                    create.await.map_err(load::LoadError::from)
+                }
+                Err(e) => Err(e),
+            };
+            this.update(cx, |this, cx| this.imported(result, cx)).ok();
+        });
+        if let Some(form) = &mut self.form {
+            form.importing = Some(importing);
+        }
+    }
+
+    fn imported(&mut self, project: Result<String, load::LoadError>, cx: &mut Context<Self>) {
+        let Some(Form {
+            kind: Kind::Create(link),
+            ..
+        }) = &self.form
+        else {
+            return;
+        };
+        match project {
+            Ok(id) => {
+                link.update(cx, ArxivImportField::done);
+                self.form = None;
+                cx.emit(Open(id));
+            }
+            Err(e) => link.update(cx, |link, cx| link.failed(e.to_string(), cx)),
+        }
+        cx.notify();
     }
 
     fn step(&mut self, step: Step, columns: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -227,7 +402,7 @@ impl Home {
 
 #[cfg(test)]
 pub mod tests {
-    use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext};
 
     use super::*;
     use crate::tokio_bridge::block_on;
@@ -271,6 +446,45 @@ pub mod tests {
         }
         assert!(seen[0].ends_with("· —"), "{seen:?}");
         assert!(!seen[seen.len() - 1].ends_with("· —"), "{seen:?}");
+        std::fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    /// Opens the create dialog and submits a link to the paper in the temporary store.
+    fn import(home: &Entity<Home>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            home.update(cx, |home, cx| {
+                home.run(Command::Open(NEW.into()), window, cx);
+                if let Some(Form {
+                    kind: Kind::Create(link),
+                    ..
+                }) = &home.form
+                {
+                    let field = link.read(cx).field().clone();
+                    let url = "https://arxiv.org/pdf/2402.99999v1";
+                    field.update(cx, |field, cx| field.set_text(url, cx));
+                }
+                home.run(Command::Submit, window, cx);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn esc_stops_an_import(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (home, store, cx) = home(0, "home-cancel", cx);
+        cx.run_until_parked();
+        import(&home, cx);
+        cx.update(|window, cx| {
+            home.update(cx, |home, cx| {
+                assert!(home.form.as_ref().unwrap().importing.is_some());
+                home.run(Command::Cancel, window, cx);
+                assert_eq!((home.form.is_none(), home.current()), (true, NEW));
+            });
+        });
+        // The fetch runs on the network thread. Nothing waits for it any more.
+        block_on(tokio_bridge::spawn(async {}));
+        cx.run_until_parked();
+        assert!(block_on(store.projects()).unwrap().is_empty());
         std::fs::remove_dir_all(store.cache().root()).unwrap();
     }
 
