@@ -17,6 +17,7 @@ use project::{ProjectDoc, ViewState, Work};
 use store::Paper;
 
 use crate::{
+    ask::Asks,
     citations::{Citation, Citations, Cites, Hit, Marker, Seen, Spot, link_node},
     contents::{self, Section},
     jump::{Jumps, Step, flash_overlay},
@@ -805,7 +806,7 @@ pub struct PaperView {
     ids: Arc<Vec<String>>,
     index: HashMap<String, usize>,
     /// The project's highlights and underlines, changed only through its commands.
-    doc: Entity<ProjectDoc>,
+    pub(crate) doc: Entity<ProjectDoc>,
     _doc_changed: Subscription,
     /// The annotation clicked last (recoloured by ⌃⌘1–5, deleted by ⌫).
     selected: Option<u64>,
@@ -838,6 +839,7 @@ pub struct PaperView {
     contents_open: bool,
     pub(crate) cites: Cites,
     pub(crate) jumps: Jumps,
+    pub(crate) asks: Asks,
 }
 
 impl PaperView {
@@ -845,7 +847,7 @@ impl PaperView {
         let list = ListState::new(items.len(), ListAlignment::Top, px(1000.));
         let doc = cx.new(|_| ProjectDoc::new(Work::default()));
         Self {
-            _doc_changed: cx.observe(&doc, |_, _, cx| cx.notify()),
+            _doc_changed: cx.observe(&doc, |this, _, cx| this.update_asks(cx)),
             doc,
             focus: cx.focus_handle(),
             texts: Arc::default(),
@@ -874,13 +876,16 @@ impl PaperView {
             contents_open: false,
             cites: Cites::default(),
             jumps: Jumps::default(),
+            asks: Asks::default(),
         }
     }
 
-    /// The project whose marks are shown and changed.
+    /// The project whose marks are shown and changed. Goes after
+    /// [`with_texts`](Self::with_texts).
     pub fn with_doc(mut self, doc: Entity<ProjectDoc>, cx: &mut Context<Self>) -> Self {
-        self._doc_changed = cx.observe(&doc, |_, _, cx| cx.notify());
+        self._doc_changed = cx.observe(&doc, |this, _, cx| this.update_asks(cx));
         self.doc = doc;
+        self.update_asks(cx);
         self
     }
 
@@ -940,7 +945,7 @@ impl PaperView {
     }
 
     /// Changes the project's marks.
-    fn edit<R>(&self, cx: &mut App, edit: impl FnOnce(&mut ProjectDoc) -> R) -> R {
+    pub(crate) fn edit<R>(&self, cx: &mut App, edit: impl FnOnce(&mut ProjectDoc) -> R) -> R {
         self.doc.update(cx, |doc, cx| {
             cx.notify();
             edit(doc)
@@ -966,7 +971,7 @@ impl PaperView {
         self
     }
 
-    fn position(&self, anchor: &Anchor) -> Option<Position> {
+    pub(crate) fn position(&self, anchor: &Anchor) -> Option<Position> {
         Some((*self.index.get(&anchor.block)?, anchor.offset))
     }
 
@@ -1084,7 +1089,7 @@ impl PaperView {
     }
 
     /// The text a mark covers, for the Notes panel.
-    fn quote(&self, annotation: &Annotation) -> Option<String> {
+    pub(crate) fn quote(&self, annotation: &Annotation) -> Option<String> {
         let (from, to) = (
             self.position(&annotation.from)?,
             self.position(&annotation.to)?,

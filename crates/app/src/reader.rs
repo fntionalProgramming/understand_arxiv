@@ -14,6 +14,7 @@ use project::ViewState;
 use store::Store;
 
 use crate::{
+    ask::AskEvent,
     citations, contents, formulas,
     home::{self, Home},
     load,
@@ -111,7 +112,7 @@ pub struct Reader {
     view: View,
     /// The project behind the paper on screen.
     project: Option<Entity<OpenProject>>,
-    _project_changed: Option<[Subscription; 2]>,
+    _project_changed: Option<[Subscription; 3]>,
     /// Set while the project is closing.
     next: Option<Next>,
     /// The dialog about a project that can't be saved is open.
@@ -311,13 +312,22 @@ impl Reader {
                                 .with_texts(texts.clone())
                         });
                         let doc = project.read(cx).doc().clone();
+                        #[cfg(not(target_family = "wasm"))]
+                        let asker = crate::claude::Asker {
+                            folders: crate::claude::search_path(),
+                            project: this.store.project_folder(&project_id),
+                            paper: store::paper_key(&paper.meta.id),
+                        };
                         let view = cx.new(|cx| {
-                            PaperView::new(items, images, cx)
+                            let view = PaperView::new(items, images, cx)
                                 .with_contents(sections, left.contents_open)
                                 .with_texts(texts.to_vec())
                                 .with_links(links)
                                 .with_doc(doc, cx)
-                                .with_view(&left)
+                                .with_view(&left);
+                            #[cfg(not(target_family = "wasm"))]
+                            let view = view.with_asker(asker);
+                            view
                         });
                         this.set_project(project, &view, window, cx);
                         // The paper takes the keyboard, so its keys (⌘/, ⇧⌘N, …) work before
@@ -367,6 +377,10 @@ impl Reader {
             }),
             // Scrolling, zooming and the panels all notify.
             cx.observe(view, |this, _, cx| this.keep_view(cx)),
+            cx.subscribe_in(view, window, |this, _, event, window, cx| match event {
+                AskEvent::Save => this.save(cx),
+                AskEvent::Terminal => this.open_panel(window, cx),
+            }),
         ]);
         self.project = Some(project);
     }
@@ -404,7 +418,7 @@ impl Reader {
         self.keep_view(cx);
         let project = self.project.as_ref();
         if project.is_none_or(|p| p.read(cx).closing(cx) == Closing::Ready) {
-            self.stop_terminal(cx);
+            self.stop_claude(cx);
             return true;
         }
         self.leave(Next::CloseWindow, window, cx);
@@ -445,7 +459,7 @@ impl Reader {
         };
         self.project = None;
         self._project_changed = None;
-        self.stop_terminal(cx);
+        self.stop_claude(cx);
         self.hold_quits(cx);
         match next {
             Next::Home => self.show_home(window, cx),
@@ -978,8 +992,11 @@ impl Reader {
         cx.notify();
     }
 
-    /// Closes the panel and stops Claude Code, because the project closes.
-    fn stop_terminal(&mut self, cx: &mut Context<Self>) {
+    /// Closes the panel and stops Claude Code everywhere, because the project closes.
+    fn stop_claude(&mut self, cx: &mut Context<Self>) {
+        if let Some(paper) = self.paper() {
+            paper.update(cx, |paper, _| paper.stop_asking());
+        }
         self.reserved = None;
         if let Some(terminal) = self.terminal.take() {
             terminal.update(cx, |terminal, _| terminal.stop());

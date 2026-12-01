@@ -19,14 +19,13 @@ use gpui::{
 use store::Store;
 
 use crate::{
+    ask::{INSTALL_STEPS, NOT_INSTALLED},
     claude,
     saving::Texts,
     session::{Palette, Session, Size},
     system, terminal_grid, terminal_keys,
     theme::Theme,
 };
-
-const INSTALL_STEPS: &str = "https://code.claude.com/docs/en/setup";
 
 actions!(terminal, [Copy, Paste]);
 
@@ -340,10 +339,7 @@ impl Terminal {
         let (text, button): (SharedString, _) = match &self.status {
             Status::Idle | Status::Ready => return None,
             Status::Starting => ("Starting Claude Code…".into(), None),
-            Status::NotInstalled => (
-                "Claude Code isn't installed".into(),
-                Some("Open the install steps"),
-            ),
+            Status::NotInstalled => (NOT_INSTALLED.into(), Some("Open the install steps")),
             Status::Exited(reason) => (reason.clone(), Some("Restart")),
         };
         let button = button.map(|label| {

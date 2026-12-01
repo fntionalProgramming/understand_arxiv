@@ -73,6 +73,11 @@ impl ProjectDoc {
         self.saved_version != Some(self.version)
     }
 
+    /// Whether this version, or one after it, is on disk.
+    pub fn is_saved(&self, version: u64) -> bool {
+        !self.is_dirty() || self.saved_version >= Some(version)
+    }
+
     /// `version`, which may be older than the current one, was written to disk.
     pub fn saved(&mut self, version: u64) {
         self.saved_version = Some(version);
@@ -243,7 +248,9 @@ mod tests {
         let id = doc.add(question());
         let asked = doc.version();
         doc.edit(id, |a| a.color = Color::Blue);
+        assert!(!doc.is_saved(asked));
         doc.saved(asked);
+        assert!(doc.is_saved(asked) && doc.is_dirty());
         doc.add(mark());
         doc.undo();
         doc.answer(id, "Because".into());
