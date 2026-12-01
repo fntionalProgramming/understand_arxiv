@@ -1370,10 +1370,11 @@ impl PaperView {
         }
     }
 
-    /// Esc closes the menu or the shortcut sheet or turns a tool off first, then clears the
+    /// Esc closes the menu, the composer or the shortcut sheet or turns a tool off first, then clears the
     /// selection and the selected mark.
     fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
         if self.asks.menu.take().is_none()
+            && self.asks.composer.take().is_none()
             && !std::mem::take(&mut self.shortcuts_open)
             && self.tool.take().is_none()
         {

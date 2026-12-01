@@ -163,6 +163,23 @@ mod tests {
             fs::write(&file, "mine").unwrap();
             store.write_instructions(&id).await.unwrap();
             assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
+
+            // They're copied, counted, and moved to the Trash and back like the other files.
+            store.write_notes(&id, &[]).await.unwrap();
+            let size = store.refresh_size(&id).await.unwrap().size;
+            fs::write(&file, "mine too").unwrap();
+            let bigger = store.refresh_size(&id).await.unwrap().size;
+            assert!(bigger > size);
+            let copy = store.duplicate_project(&id, 6).await.unwrap();
+            let trashed = store.trash_project(&id).await.unwrap();
+            store.restore_project(&trashed).await.unwrap();
+            for id in [&id, &copy] {
+                let folder = store.project_folder(id);
+                for name in ["CLAUDE.md", "notes.md", "qa-history.md"] {
+                    assert!(folder.join(name).is_file(), "{name}");
+                }
+                assert!(store.write_notes(id, &[]).await.is_ok());
+            }
         });
         fs::remove_dir_all(store.cache().root()).unwrap();
     }
