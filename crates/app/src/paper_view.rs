@@ -7,11 +7,12 @@ use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 
 use document::{Anchor, Annotation, BlockKind, Color, Length, Mark, Position, Span};
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable,
-    FontStyle, FontWeight, HighlightStyle, Hsla, Image, ImageFormat, ImageSource, KeyBinding,
-    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Pixels, Point, ScrollEvent, SharedString, StyledImage, Subscription,
-    TextStyle, UnderlineStyle, Window, actions, canvas, div, img, list, prelude::*, px, relative,
+    AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, Div, Entity, FocusHandle,
+    Focusable, FontStyle, FontWeight, HighlightStyle, Hitbox, HitboxBehavior, Hsla, Image,
+    ImageFormat, ImageSource, KeyBinding, ListAlignment, ListOffset, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PinchEvent, Pixels, Point,
+    ScrollEvent, SharedString, StyledImage, Subscription, TextStyle, UnderlineStyle, Window,
+    actions, canvas, div, img, list, prelude::*, px, relative,
 };
 use project::{ProjectDoc, ViewState, Work};
 use store::Paper;
@@ -1857,17 +1858,18 @@ impl Render for PaperView {
             row.child(column).into_any_element()
         })
         .size_full();
-        // A new width can change how far the paper scrolls sideways.
-        let view = cx.entity();
-        let resized = canvas(
+        let (view, zooming) = (cx.entity(), cx.entity());
+        let area = canvas(
             move |area, window, _| {
+                // A new width can change how far the paper scrolls sideways.
                 if area.size.width != width {
                     window.on_next_frame(move |_, cx| view.update(cx, |_, cx| cx.notify()));
                 }
+                window.insert_hitbox(area, HitboxBehavior::Normal)
             },
-            |_, _, _, _| {},
+            move |_, paper, window, _| zoom_gestures(zooming, paper, window),
         );
-        let resized = resized.absolute().inset_0();
+        let area = area.absolute().inset_0();
         let theme = Theme::for_window(window);
         let top = self.top_item();
         let contents = contents::panel(&self.contents, self.contents_open, top, theme, cx);
@@ -1974,8 +1976,8 @@ impl Render for PaperView {
                             .flex_1()
                             .min_h_0()
                             .w_full()
+                            .child(area)
                             .child(paper)
-                            .child(resized)
                             .children(self.back_pill(theme, cx)),
                     ),
             )
@@ -1985,6 +1987,30 @@ impl Render for PaperView {
             .children(self.composer(window, cx))
             .children(self.menu(theme, cx))
     }
+}
+
+/// Pinching and Ctrl + scroll zoom, if the pointer is over the paper with nothing in between. Each
+/// listens before everything else, because the list would scroll, and a div ignores a pinch
+/// after a key press.
+fn zoom_gestures(view: Entity<PaperView>, paper: Hitbox, window: &mut Window) {
+    let zoom = move |ratio: f32, at, phase, window: &Window, cx: &mut App| {
+        if phase == DispatchPhase::Capture && paper.should_handle_scroll(window) {
+            view.update(cx, |v, cx| v.zoom_to(v.zoom_level() * ratio, at, cx));
+            cx.stop_propagation();
+        }
+    };
+    let zoom_by_scrolling = zoom.clone();
+    window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
+        zoom(1. + event.delta, Some(event.position), phase, window, cx);
+    });
+    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+        if event.modifiers.control {
+            // A browser's pinch is a lot of short scrolls. One click of a wheel is a long one.
+            let distance = f32::from(event.delta.pixel_delta(px(20.)).y);
+            let ratio = (distance / 100.).clamp(-0.25, 0.25).exp();
+            zoom_by_scrolling(ratio, Some(event.position), phase, window, cx);
+        }
+    });
 }
 
 /// The text position under the pointer, reported by the text it's over on each mouse event and

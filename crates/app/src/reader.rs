@@ -1898,6 +1898,60 @@ mod tests {
     }
 
     #[gpui::test]
+    fn gestures_zoom_only_over_the_paper_itself(cx: &mut TestAppContext) {
+        cx.update(crate::bind_keys);
+        let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));
+        let (reader, view, cx) = waiting_to_open(cx, store.clone());
+        reader.update_in(cx, |reader, window, cx| {
+            let new = |cx: &mut Context<Terminal>| Terminal::new(store, "none".into(), false, cx);
+            reader.terminal = Some(cx.new(new));
+            reader.open_panel(None, window, cx);
+            reader.set_panel_height(Some(px(400.)), window, cx);
+        });
+        cx.run_until_parked();
+        let area = view.read_with(cx, |v, _| v.list.viewport_bounds());
+        let panel = cx.debug_bounds("panel").unwrap();
+        let covered = gpui::point(area.center().x, area.bottom() - px(20.));
+        assert!(panel.contains(&covered));
+        let pinch = |position, cx: &mut gpui::VisualTestContext| {
+            // A div would ignore a pinch after this.
+            cx.simulate_keystrokes("shift");
+            cx.simulate_event(gpui::PinchEvent {
+                position,
+                delta: 0.5,
+                ..Default::default()
+            });
+            view.read_with(cx, |v, _| v.zoom_level())
+        };
+        assert_eq!(pinch(covered, cx), 1.);
+        assert_eq!(
+            pinch(area.center() - gpui::point(px(0.), px(150.)), cx),
+            1.5
+        );
+
+        let top = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |v, _| v.list.logical_scroll_top())
+        };
+        let scroll = |control, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.simulate_event(gpui::ScrollEvent {
+                position: area.origin + gpui::point(px(50.), px(50.)),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-10.))),
+                modifiers: gpui::Modifiers {
+                    control,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            (view.read_with(cx, |v, _| v.zoom_level()), top(cx))
+        };
+        let start = top(cx);
+        let (zoom, scrolled) = scroll(false, cx);
+        assert!(zoom == 1.5 && scrolled != start);
+        assert!(scroll(true, cx).0 < 1.5);
+    }
+
+    #[gpui::test]
     fn resizing_the_panel_leaves_the_paper_as_it_is(cx: &mut TestAppContext) {
         cx.update(crate::bind_keys);
         let store = Arc::new(Store::at(std::env::temp_dir().join("arxiv-reader-test")));
