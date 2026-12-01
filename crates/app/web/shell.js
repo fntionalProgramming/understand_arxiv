@@ -56,6 +56,14 @@ const showChoices = (parent, choices) => {
     parent.replaceChildren(...buttons);
 };
 
+// gpui reads the keyboard from its own text area.
+const focusApp = () => document.querySelector("body > textarea")?.focus();
+
+const togglePanel = () => {
+    send("panel");
+    focusApp();
+};
+
 const markCurrent = () => {
     const [current] = parts.current;
     for (const card of grid.querySelectorAll("[data-id]")) {
@@ -91,8 +99,8 @@ const show = {
             byId("saved").dataset.state = save;
             showChoices(byId("save-choices"), choices);
         }
-        // gpui reads the keyboard from its own text area.
-        if (view === "paper" && view !== oldView) document.querySelector("body > textarea")?.focus();
+        byId("panel-button").hidden = view !== "paper";
+        if (view === "paper" && view !== oldView) focusApp();
     },
     cards: showCards,
     current: markCurrent,
@@ -168,6 +176,7 @@ window.arxivShell = (part, fields) => {
 };
 
 byId("home-button").addEventListener("click", () => send("home"));
+byId("panel-button").addEventListener("click", togglePanel);
 
 const idOf = (element) => element.closest("[data-id]")?.dataset.id;
 
@@ -250,15 +259,19 @@ byId("undo").addEventListener("click", () => send("undo"));
 // One of the buttons has to be chosen, so Esc doesn't close it.
 unsaved.addEventListener("cancel", (event) => event.preventDefault());
 
-// ⌘S saves the project, not the page, wherever the keyboard is. Some browsers keep ⌘N.
+// ⌘S saves the project, not the page, and ⌃` toggles the panel, wherever the keyboard is. Some
+// browsers keep ⌘N.
 window.addEventListener(
     "keydown",
     (event) => {
         // A second Esc could otherwise close it, even though its `cancel` is prevented.
         if (unsaved.open && event.key === "Escape") event.preventDefault();
-        if (!event.metaKey || event.shiftKey || event.altKey) return;
+        if (event.shiftKey || event.altKey || event.ctrlKey === event.metaKey) return;
         const home = parts.bar[0] === "home";
-        if (event.key === "s") {
+        if (event.ctrlKey) {
+            if (event.key !== "`" || parts.bar[0] !== "paper" || unsaved.open) return;
+            if (!event.repeat) togglePanel();
+        } else if (event.key === "s") {
             if (!unsaved.open) send("save");
         } else if (event.key === "n" && home) {
             send("open", "");

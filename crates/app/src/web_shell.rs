@@ -20,6 +20,8 @@ pub enum Action {
     /// The "Home" button.
     Home,
     Save,
+    /// The panel's button, or ⌃`.
+    Panel,
     Answer(Choice),
     OnHome(Command),
     /// Typing in the field with this name.
@@ -56,6 +58,7 @@ fn parse(action: &str, values: Vec<String>) -> Option<Action> {
     let command = match action {
         "home" => return Some(Action::Home),
         "save" => return Some(Action::Save),
+        "panel" => return Some(Action::Panel),
         "answer" => return Some(Action::Answer(choice(&value()?)?)),
         "type" => return Some(Action::Type(value()?, value()?)),
         "blur" => return Some(Action::Blur),

@@ -619,6 +619,7 @@ impl Reader {
                 let applied = this.update_in(cx, |this, window, cx| match action {
                     Action::Home => this.leave(Next::Home, window, cx),
                     Action::Save => this.save(cx),
+                    Action::Panel => this.toggle_panel(window, cx),
                     Action::Answer(choice) => this.choose(choice, window, cx),
                     Action::OnHome(command) => {
                         (this.home).update(cx, |home, cx| home.run(command, window, cx));
