@@ -3,7 +3,13 @@
 //! [`prepare`] turns the paper into display items once per open, off the UI thread; rendering
 //! only lays out the blocks near the viewport (gpui's virtualized `list`).
 
-use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+};
 
 use document::{Anchor, Annotation, BlockKind, Color, Length, Mark, Position, Span};
 use gpui::{
@@ -11,8 +17,8 @@ use gpui::{
     Focusable, FontStyle, FontWeight, HighlightStyle, Hitbox, HitboxBehavior, Hsla, Image,
     ImageFormat, ImageSource, KeyBinding, ListAlignment, ListOffset, ListState, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PinchEvent, Pixels, Point,
-    ScrollEvent, SharedString, StyledImage, Subscription, TextStyle, UnderlineStyle, Window,
-    actions, canvas, div, img, list, prelude::*, px, relative,
+    RenderImage, ScrollEvent, SharedString, StyledImage, Subscription, TextStyle, UnderlineStyle,
+    Window, actions, canvas, div, img, list, prelude::*, px, relative,
 };
 use project::{ProjectDoc, ViewState, Work};
 use store::Paper;
@@ -112,6 +118,9 @@ pub struct Formula {
 
 /// Rendered formulas by [`formula_key`]. Formulas not in here show as LaTeX text.
 pub type Formulas = HashMap<String, Formula>;
+
+/// Each formula's picture that was drawn last. A new one isn't drawn until it's decoded.
+type Pictures = Rc<RefCell<HashMap<String, Arc<RenderImage>>>>;
 
 /// `size` is the unzoomed text size the formula sits in: each size gets its own sharp picture.
 fn formula_key(latex: &str, display: bool, size: f32) -> String {
@@ -830,6 +839,7 @@ pub struct PaperView {
     /// Figures loaded from the cache; the rest show placeholders until downloaded.
     images: Arc<Images>,
     formulas: Arc<Formulas>,
+    pictures: Pictures,
     pub(crate) list: ListState,
     /// The item that a reopened project was left at, and how much of it was above the view, until
     /// that item has been measured.
@@ -872,6 +882,7 @@ impl PaperView {
             },
             images: Arc::new(images),
             formulas: Arc::default(),
+            pictures: Pictures::default(),
             list,
             restore: None,
             contents: Vec::new(),
@@ -1753,7 +1764,11 @@ impl PaperView {
     }
 
     pub fn formula_ready(&mut self, key: String, formula: Formula, cx: &mut Context<Self>) {
-        Arc::make_mut(&mut self.formulas).insert(key, formula);
+        let old = Arc::make_mut(&mut self.formulas).insert(key, formula);
+        if let Some(old) = old {
+            // The picture on screen is in `pictures`.
+            old.image.remove_asset(cx);
+        }
         cx.notify();
     }
 
@@ -1775,7 +1790,7 @@ impl Render for PaperView {
         let width = self.clamp_across();
         let items = self.items.clone();
         let images = self.images.clone();
-        let formulas = self.formulas.clone();
+        let formulas = (self.formulas.clone(), self.pictures.clone());
         let zoom = self.across.scale;
         let left = px(self.across.to_screen(0.));
         let spans = Arc::new(self.spans(Theme::for_window(window), cx));
@@ -2301,7 +2316,7 @@ impl Metrics {
 fn render_item(
     item: &Item,
     images: &Images,
-    formulas: &Formulas,
+    (formulas, pictures): &(Arc<Formulas>, Pictures),
     theme: Theme,
     metrics: Metrics,
     paint: &Paint,
@@ -2315,6 +2330,7 @@ fn render_item(
         width: Some(COLUMN_WIDTH),
         metrics,
         formulas,
+        pictures,
         paint,
     };
     let muted = Metrics {
@@ -2352,9 +2368,9 @@ fn render_item(
             let top = if *level == 1 { 18. } else { 8. };
             let text = Text { metrics, ..text };
             let block = block.pt(z(top));
-            text.beside(block, number, 0., ty.size * 0.6, body, window)
+            text.beside(block, number, 0., ty.size * 0.6, body, window, cx)
         }
-        Item::Paragraph(body) => block.child(text.draw(body, window)).into_any_element(),
+        Item::Paragraph(body) => block.child(text.draw(body, window, cx)).into_any_element(),
         Item::Bullet {
             depth,
             marker,
@@ -2364,7 +2380,7 @@ fn render_item(
             let marker = muted.text(marker, BODY, None, window);
             let width = Some(COLUMN_WIDTH - indent);
             let text = Text { width, ..text };
-            text.beside(block.pl(z(indent)), Some(marker), 18., 8., body, window)
+            text.beside(block.pl(z(indent)), Some(marker), 18., 8., body, window, cx)
         }
         Item::Figure {
             images: parts,
@@ -2379,7 +2395,7 @@ fn render_item(
                     .iter()
                     .map(|figure| figure_box(figure, images, zoom, theme, window, cx)),
             )
-            .child(caption.draw(body, window))
+            .child(caption.draw(body, window, cx))
             .into_any_element(),
         Item::Table {
             caption: body,
@@ -2388,19 +2404,31 @@ fn render_item(
             .flex()
             .flex_col()
             .gap(z(8.))
-            .child(caption.draw(body, window))
+            .child(caption.draw(body, window, cx))
             .children(
                 grids
                     .iter()
-                    .map(|grid| render_table(grid, text, theme, window)),
+                    .map(|grid| render_table(grid, text, theme, window, cx)),
             )
             .into_any_element(),
         Item::Math { latex, number } => {
             let (gap, pad) = (12., 12.);
             let number = number.as_ref().map(|n| muted.text(n, BODY, None, window));
             let used = number.as_ref().map_or(0., |n| n.size().0 + gap);
-            let formula = match formulas.get(&formula_key(latex, true, BODY.size)) {
-                Some(formula) => display_formula(formula, zoom),
+            let key = formula_key(latex, true, BODY.size);
+            let formula = match formulas.get(&key) {
+                Some(formula) => {
+                    let room = COLUMN_WIDTH - 48.;
+                    let scale = (BODY.size / formula.size).min(room / formula.width.max(1.));
+                    let size = (z(formula.width * scale), z(formula.height * scale));
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .justify_center()
+                        .child(picture(key, formula, size, pictures, window, cx))
+                        .into_any_element()
+                }
                 None => {
                     let style = metrics.mono(SMALL, window);
                     let width = Some(COLUMN_WIDTH - used - 2. * pad);
@@ -2426,7 +2454,7 @@ fn render_item(
         }
         Item::Note { label, body } => {
             let label = muted.text(label, SMALL, None, window);
-            text.beside(block, Some(label), 0., 8., body, window)
+            text.beside(block, Some(label), 0., 8., body, window, cx)
         }
     }
 }
@@ -2438,22 +2466,24 @@ struct Text<'a> {
     width: Option<f32>,
     metrics: Metrics,
     formulas: &'a Formulas,
+    pictures: &'a Pictures,
     paint: &'a Paint,
 }
 
 impl Text<'_> {
-    fn draw(self, body: &Body, window: &Window) -> AnyElement {
+    fn draw(self, body: &Body, window: &mut Window, cx: &mut App) -> AnyElement {
         match body {
             Body::Text { ty, rich } => {
                 let style = self.metrics.style(*ty, window);
                 let zoom = self.metrics.zoom;
                 styled(rich, &style, self.width, zoom, self.paint, window).0
             }
-            Body::Flow { ty, pieces } => self.flow(pieces, *ty, window),
+            Body::Flow { ty, pieces } => self.flow(pieces, *ty, window, cx),
         }
     }
 
     /// Adds a label (with at least some width at 100 %), and the text in the space next to it.
+    #[allow(clippy::too_many_arguments)]
     fn beside(
         self,
         block: Div,
@@ -2461,7 +2491,8 @@ impl Text<'_> {
         min_width: f32,
         gap: f32,
         body: &Body,
-        window: &Window,
+        window: &mut Window,
+        cx: &mut App,
     ) -> AnyElement {
         let z = |length: f32| px(length * self.metrics.zoom);
         let label_width = label.as_ref().map(|label| label.size().0.max(min_width));
@@ -2473,14 +2504,14 @@ impl Text<'_> {
             .flex()
             .gap(z(gap))
             .children(label.map(|(label, w)| div().flex_none().w(z(w)).child(label.draw())))
-            .child(div().flex_1().min_w_0().child(text.draw(body, window)))
+            .child(div().flex_1().min_w_0().child(text.draw(body, window, cx)))
             .into_any_element()
     }
 
     /// Words and inline formulas, wrapped like a line of text. Each one is placed for 100 %, and
     /// then its place is multiplied by the zoom. All of them share their line's baseline, and the
     /// space under it fits the deepest one.
-    fn flow(self, pieces: &[Piece], ty: Type, window: &Window) -> AnyElement {
+    fn flow(self, pieces: &[Piece], ty: Type, window: &mut Window, cx: &mut App) -> AnyElement {
         let Metrics {
             zoom,
             ascent,
@@ -2505,12 +2536,21 @@ impl Text<'_> {
                     (word, size, text_depth)
                 }
                 Piece::Math { latex, start } => {
-                    match self.formulas.get(&formula_key(latex, false, ty.size)) {
+                    let key = formula_key(latex, false, ty.size);
+                    match self.formulas.get(&key) {
                         Some(formula) => {
                             let scale = ty.size / formula.size;
                             let size = (formula.width * scale, formula.height * scale);
                             let depth = (formula.height - formula.baseline) * scale;
-                            (self.formula(formula, latex, *start, size), size, depth)
+                            let picture = picture(
+                                key,
+                                formula,
+                                (z(size.0), z(size.1)),
+                                self.pictures,
+                                window,
+                                cx,
+                            );
+                            (self.marked(picture, latex, *start), size, depth)
                         }
                         None => {
                             let text = format!("{latex} ").into();
@@ -2552,16 +2592,9 @@ impl Text<'_> {
             .into_any_element()
     }
 
-    /// An inline formula, `size` big at 100 %. Inside a mark, it gets the mark's tint or
-    /// underline. The topmost (last) mark wins, as for text.
-    fn formula(
-        self,
-        formula: &Formula,
-        latex: &str,
-        start: Option<usize>,
-        size: (f32, f32),
-    ) -> AnyElement {
-        let zoom = self.metrics.zoom;
+    /// An inline formula's picture. Inside a mark, it gets the mark's tint or underline. The
+    /// topmost (last) mark wins, as for text.
+    fn marked(self, picture: AnyElement, latex: &str, start: Option<usize>) -> AnyElement {
         let mark = start.and_then(|start| {
             let end = start + latex.chars().count();
             let mut marks = self.paint.marks.iter().rev();
@@ -2575,20 +2608,24 @@ impl Text<'_> {
             }
             if let Some(line) = style.underline {
                 wrapper = wrapper
-                    .border_b(px(2. * zoom))
+                    .border_b(px(2. * self.metrics.zoom))
                     .border_color(line.color.unwrap_or_default());
             }
         }
-        let image = img(ImageSource::Image(formula.image.clone()));
-        let image = image.w(px(size.0 * zoom)).h(px(size.1 * zoom));
-        wrapper.child(image).into_any_element()
+        wrapper.child(picture).into_any_element()
     }
 }
 
 /// A tabular as a gpui grid: columns fit their content and share spare width, merged cells
 /// span their rows and columns, and the source's rules (`\hline`, booktabs) become borders.
 /// Cells are one line, and a table wider than the column scrolls sideways in its own box.
-fn render_table(grid: &TableGrid, text: Text, theme: Theme, window: &Window) -> AnyElement {
+fn render_table(
+    grid: &TableGrid,
+    text: Text,
+    theme: Theme,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     use document::{Align, Rule};
     let text = Text {
         width: None,
@@ -2623,7 +2660,7 @@ fn render_table(grid: &TableGrid, text: Text, theme: Theme, window: &Window) -> 
         if cell.header {
             text.metrics = text.metrics.semibold();
         }
-        slot.child(text.draw(&cell.body, window))
+        slot.child(text.draw(&cell.body, window, cx))
     });
     div()
         .id(gpui::ElementId::Name(grid.key.clone()))
@@ -2638,21 +2675,30 @@ fn render_table(grid: &TableGrid, text: Text, theme: Theme, window: &Window) -> 
         .into_any_element()
 }
 
-/// A display equation, centred; scaled down to fit the column if it's wider (numbers stay visible).
-fn display_formula(formula: &Formula, zoom: f32) -> AnyElement {
-    let room = COLUMN_WIDTH - 48.;
-    let scale = (BODY.size / formula.size).min(room / formula.width.max(1.)) * zoom;
-    div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .justify_center()
-        .child(
-            img(ImageSource::Image(formula.image.clone()))
-                .w(px(formula.width * scale))
-                .h(px(formula.height * scale))
-                .object_fit(ObjectFit::Contain),
-        )
+/// A formula's newest picture, or its old one until gpui has decoded the new one.
+fn picture(
+    key: String,
+    formula: &Formula,
+    (width, height): (Pixels, Pixels),
+    pictures: &Pictures,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let decoded = formula.image.clone().use_render_image(window, cx);
+    let mut pictures = pictures.borrow_mut();
+    if let Some(new) = &decoded
+        && let Some(old) = pictures.insert(key.clone(), new.clone())
+        && old.id != new.id
+    {
+        cx.drop_image(old, Some(window));
+    }
+    let Some(picture) = decoded.or_else(|| pictures.get(&key).cloned()) else {
+        return div().w(width).h(height).into_any_element();
+    };
+    img(ImageSource::Render(picture))
+        .w(width)
+        .h(height)
+        .object_fit(ObjectFit::Contain)
         .into_any_element()
 }
 

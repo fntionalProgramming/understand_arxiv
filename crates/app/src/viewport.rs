@@ -8,15 +8,23 @@ pub fn clamp_scale(scale: f32) -> f32 {
     scale.clamp(0.25, 4.)
 }
 
-/// The next zoom level for the zoom keys, if there is one.
-pub fn next_step(scale: f32, zoom_in: bool) -> Option<f32> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Zoom {
+    In,
+    Out,
+    Reset,
+}
+
+/// The new scale after a zoom key. It stays the same if there's no step in that direction.
+pub fn zoom(scale: f32, zoom: Zoom) -> f32 {
     // A level that looks like a step, because it's shown as a whole percentage, counts as one.
     let same = 0.005;
-    if zoom_in {
-        STEPS.into_iter().find(|step| *step > scale + same)
-    } else {
-        STEPS.into_iter().rfind(|step| *step < scale - same)
-    }
+    let step = match zoom {
+        Zoom::In => STEPS.into_iter().find(|step| *step > scale + same),
+        Zoom::Out => STEPS.into_iter().rfind(|step| *step < scale - same),
+        Zoom::Reset => Some(1.),
+    };
+    step.unwrap_or(scale)
 }
 
 /// The transform along one axis. Where each space starts is up to the view.
@@ -59,15 +67,14 @@ mod tests {
     fn zoom_keys_go_through_the_steps_and_scales_are_clamped() {
         let mut scale = 1.;
         for expected in [1.1, 1.25, 1.5] {
-            scale = next_step(scale, true).unwrap();
+            scale = zoom(scale, Zoom::In);
             assert_eq!(scale, expected);
         }
         // From between two steps, they go to the next one.
-        assert_eq!(next_step(1.37, true), Some(1.5));
-        assert_eq!(next_step(1.37, false), Some(1.25));
-        assert_eq!(next_step(0.3, true), Some(0.5));
-        assert_eq!(next_step(0.3, false), None);
-        assert_eq!((next_step(0.5, false), next_step(4., true)), (None, None));
+        assert_eq!((zoom(1.37, Zoom::In), zoom(1.37, Zoom::Out)), (1.5, 1.25));
+        assert_eq!((zoom(0.3, Zoom::In), zoom(0.3, Zoom::Out)), (0.5, 0.3));
+        assert_eq!((zoom(4., Zoom::In), zoom(0.5, Zoom::Out)), (4., 0.5));
+        assert_eq!(zoom(1.37, Zoom::Reset), 1.);
         assert_eq!((clamp_scale(0.1), clamp_scale(9.)), (0.25, 4.));
     }
 

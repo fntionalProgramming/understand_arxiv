@@ -1,6 +1,6 @@
 //! The window's root view: the navbar, and Home or the open project below it.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use web_time::Instant;
 
@@ -25,7 +25,7 @@ use crate::{
     terminal::Terminal,
     theme::Theme,
     tokio_bridge,
-    viewport::next_step,
+    viewport::{self, Zoom},
 };
 
 actions!(
@@ -49,6 +49,9 @@ actions!(
         Bottom
     ]
 );
+
+/// How long the zoom has to stay the same before the formulas are rendered again.
+const ZOOM_PAUSE: Duration = Duration::from_millis(100);
 
 const PANEL_MIN_HEIGHT: Pixels = px(120.);
 /// Parts of the window's height.
@@ -129,6 +132,8 @@ pub struct Reader {
     /// The open paper's formulas, rendered again when the zoom or the light/dark appearance
     /// changes.
     formula_list: Arc<Vec<paper_view::FormulaRef>>,
+    /// The zoom level of the open paper, its formulas, and the navbar.
+    zoom: f32,
     /// The bottom panel's content, for the open project.
     terminal: Option<Entity<Terminal>>,
     /// The space below the paper, set when the panel opens; `None` while it's closed. Resizing
@@ -172,6 +177,7 @@ impl Reader {
             figures: None,
             math: None,
             formula_list: Arc::default(),
+            zoom: 1.,
             terminal: None,
             reserved: None,
             panel_height: None,
@@ -179,7 +185,7 @@ impl Reader {
             // Light/dark follows the system, live.
             _appearance: cx.observe_window_appearance(window, |this, window, cx| {
                 // Formulas are pictures in the text colour, so they're drawn again.
-                this.render_math(window, cx);
+                this.render_math(Duration::ZERO, window, cx);
                 cx.notify();
             }),
             _activation: cx.observe_window_activation(window, |this, window, cx| {
@@ -356,7 +362,7 @@ impl Reader {
                     Err(e) => View::Error(e.to_string().into()),
                 };
                 this.loading = None;
-                this.render_math(window, cx);
+                this.render_math(Duration::ZERO, window, cx);
                 cx.notify();
             })
             .ok();
@@ -377,12 +383,22 @@ impl Reader {
                 cx.notify();
             }),
             // Scrolling, zooming and the panels all notify.
-            cx.observe(view, |this, _, cx| this.keep_view(cx)),
+            cx.observe_in(view, window, |this, view, window, cx| {
+                this.keep_view(cx);
+                let zoom = view.read(cx).zoom_level();
+                if this.zoom != zoom {
+                    this.zoom = zoom;
+                    // Rendered again at the new size, so formulas stay sharp.
+                    this.render_math(ZOOM_PAUSE, window, cx);
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(view, window, |this, _, event, window, cx| match event {
                 AskEvent::Save => this.save(cx),
                 AskEvent::Terminal(question) => this.open_panel(question.clone(), window, cx),
             }),
         ]);
+        self.zoom = view.read(cx).zoom_level();
         self.project = Some(project);
     }
 
@@ -822,8 +838,10 @@ fn zoom_text(zoom: f32) -> String {
 }
 
 /// Renders each formula (or loads it from the cache) after the paper is on screen, so opening
-/// stays fast; each replaces its LaTeX text as soon as it's ready.
+/// stays fast; each replaces its LaTeX text, or its old picture, as soon as it's ready.
+#[allow(clippy::too_many_arguments)]
 fn render_formulas(
+    pause: Duration,
     wanted: Arc<Vec<paper_view::FormulaRef>>,
     color: u32,
     zoom: f32,
@@ -832,7 +850,10 @@ fn render_formulas(
     window: &Window,
     cx: &mut Context<Reader>,
 ) -> Task<()> {
+    // Only the zoom keys' levels are likely to be used again.
+    let keep = viewport::STEPS.contains(&zoom);
     cx.spawn_in(window, async move |_, cx| {
+        cx.background_executor().timer(pause).await;
         let (started, total) = (Instant::now(), wanted.len());
         let mut rendered_count = 0;
         for formula in wanted.iter() {
@@ -843,9 +864,10 @@ fn render_formulas(
                 color,
             };
             let (store, source) = (store.clone(), formula.latex.clone());
-            let rendered =
-                tokio_bridge::spawn(async move { formulas::render(&store, &source, &style).await })
-                    .await;
+            let rendered = tokio_bridge::spawn(async move {
+                formulas::render(&store, &source, &style, keep).await
+            })
+            .await;
             if let Some(r) = rendered {
                 let picture = paper_view::Formula {
                     image: Arc::new(gpui::Image::from_bytes(
@@ -942,25 +964,19 @@ impl Reader {
         }
     }
 
-    /// Zooms to the scale that `to` picks, if there is one. The middle of the paper stays put.
-    fn zoom(
-        &mut self,
-        to: impl Fn(f32) -> Option<f32>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let scale = self.paper().map(|view| view.read(cx).zoom_level());
-        if let (Some(view), Some(scale)) = (self.paper(), scale.and_then(to)) {
-            view.update(cx, |view, cx| view.zoom_to(scale, None, cx));
-            // Rendered again at the new size, so formulas stay sharp.
-            self.render_math(window, cx);
-            cx.notify(); // The navbar shows the zoom.
+    /// Zooms with a key or the navbar. The middle of the paper stays put.
+    fn zoom(&self, zoom: Zoom, cx: &mut Context<Self>) {
+        if let Some(view) = self.paper() {
+            view.update(cx, |view, cx| {
+                view.zoom_to(viewport::zoom(view.zoom_level(), zoom), None, cx)
+            });
         }
     }
 
-    /// (Re)renders the open paper's formulas for the current zoom and text colour, replacing a
-    /// render already under way. Cached per size and colour, so going back is instant.
-    fn render_math(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// (Re)renders the open paper's formulas for the current zoom and text colour after a pause,
+    /// replacing a render already under way. Cached per size and colour, so going back is
+    /// instant.
+    fn render_math(&mut self, pause: Duration, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.paper().cloned() else {
             self.math = None;
             return;
@@ -970,7 +986,7 @@ impl Reader {
         let formulas = self.formula_list.clone();
         let store = self.store.clone();
         self.math = Some(render_formulas(
-            formulas, color, zoom, view, store, window, cx,
+            pause, formulas, color, zoom, view, store, window, cx,
         ));
     }
 
@@ -1112,15 +1128,9 @@ impl Render for Reader {
             )
             .on_action(cx.listener(|this, _: &Save, _, cx| this.save(cx)))
             .on_action(cx.listener(|this, _: &ToggleContents, _, cx| this.toggle_contents(cx)))
-            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
-                this.zoom(|scale| next_step(scale, true), window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ZoomOut, window, cx| {
-                this.zoom(|scale| next_step(scale, false), window, cx)
-            }))
-            .on_action(
-                cx.listener(|this, _: &ZoomReset, window, cx| this.zoom(|_| Some(1.), window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(Zoom::In, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(Zoom::Out, cx)))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom(Zoom::Reset, cx)))
             .on_action(cx.listener(|this, _: &LineDown, _, cx| this.scroll(Scroll::Line(1.), cx)))
             .on_action(cx.listener(|this, _: &LineUp, _, cx| this.scroll(Scroll::Line(-1.), cx)))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| this.scroll(Scroll::Page(1.), cx)))
@@ -1949,6 +1959,38 @@ mod tests {
         let (zoom, scrolled) = scroll(false, cx);
         assert!(zoom == 1.5 && scrolled != start);
         assert!(scroll(true, cx).0 < 1.5);
+    }
+
+    #[gpui::test]
+    fn after_several_quick_zooms_formulas_are_rendered_once(cx: &mut TestAppContext) {
+        let (reader, store, _, cx) = with_edited_project("reader-formulas", cx);
+        cx.executor().allow_parking();
+        let formula = paper_view::FormulaRef {
+            latex: "x".into(),
+            display: true,
+            size: 15.,
+        };
+        let pictures = store.cache().root().join("v1/math");
+        let count = move || std::fs::read_dir(&pictures).map_or(0, Iterator::count);
+        reader.update(cx, |reader, cx| {
+            reader.formula_list = Arc::new(vec![formula]);
+            cx.notify();
+        });
+        let view = reader.read_with(cx, |r, _| r.paper().unwrap().clone());
+        for _ in 0..3 {
+            reader.update(cx, |reader, cx| reader.zoom(Zoom::In, cx));
+            cx.run_until_parked(); // The pause starts.
+            citations::tests::wait(cx, 50);
+        }
+        assert_eq!(
+            (view.read_with(cx, |v, _| v.zoom_level()), count()),
+            (1.5, 0)
+        );
+        citations::tests::wait(cx, 50);
+        wait_until(&reader, cx, |_, _| count() > 0);
+        // One picture for each size, so the first two zooms didn't render any.
+        assert_eq!(count(), 1);
+        let _ = std::fs::remove_dir_all(store.cache().root());
     }
 
     #[gpui::test]

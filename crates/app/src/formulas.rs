@@ -4,9 +4,9 @@
 use math::{Rendered, Style};
 use store::Store;
 
-/// Cached render, or a fresh one (then cached). `None` when the formula can't be rendered; the
-/// app then shows its LaTeX as text.
-pub async fn render(store: &Store, latex: &str, style: &Style) -> Option<Rendered> {
+/// Cached render, or a fresh one (then cached, if `keep`). `None` when the formula can't be
+/// rendered; the app then shows its LaTeX as text.
+pub async fn render(store: &Store, latex: &str, style: &Style, keep: bool) -> Option<Rendered> {
     let key = cache_key(latex, style);
     if let Ok(Some(bytes)) = store.cache().get(&key).await
         && let Some(rendered) = decode(&bytes)
@@ -14,8 +14,10 @@ pub async fn render(store: &Store, latex: &str, style: &Style) -> Option<Rendere
         return Some(rendered);
     }
     let rendered = math::render(latex, style).ok()?;
-    // A formula the cache can't keep is simply rendered again next time.
-    let _ = store.cache().put(&key, &encode(&rendered)).await;
+    if keep {
+        // A formula the cache can't keep is simply rendered again next time.
+        let _ = store.cache().put(&key, &encode(&rendered)).await;
+    }
     Some(rendered)
 }
 
@@ -88,13 +90,14 @@ mod tests {
     fn rendered_formulas_come_back_from_the_cache() {
         let dir = std::env::temp_dir().join(format!("arxiv-formulas-{}", std::process::id()));
         let store = Store::at(&dir);
-        let first = block_on(render(&store, r"\frac{a}{b}", &STYLE)).unwrap();
-        assert!(block_on(
-            store.cache().has(&cache_key(r"\frac{a}{b}", &STYLE))
-        ));
-        let again = block_on(render(&store, r"\frac{a}{b}", &STYLE)).unwrap();
+        let has = || block_on(store.cache().has(&cache_key(r"\frac{a}{b}", &STYLE)));
+        let first = block_on(render(&store, r"\frac{a}{b}", &STYLE, false)).unwrap();
+        assert!(!has());
+        block_on(render(&store, r"\frac{a}{b}", &STYLE, true));
+        assert!(has());
+        let again = block_on(render(&store, r"\frac{a}{b}", &STYLE, true)).unwrap();
         assert_eq!(first, again);
-        assert!(block_on(render(&store, r"\notacommand", &STYLE)).is_none());
+        assert!(block_on(render(&store, r"\notacommand", &STYLE, true)).is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
