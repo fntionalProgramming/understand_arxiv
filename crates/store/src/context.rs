@@ -58,7 +58,7 @@ fn instructions(info: &Info) -> String {
          - Title: {}\n\
          - arXiv ID: {}\n\
          - The paper's text: {}\n\
-         - The user's notes and highlights: `notes.md`\n\
+         - The user's notes, canvas text and highlights with their passages: `notes.md`\n\
          - The user's earlier questions and the answers: `qa-history.md`\n\n\
          On start, give a 5-line summary of the paper and of the user's notes and past \
          questions.\n",
@@ -165,6 +165,7 @@ mod tests {
             for line in [
                 "- Title: `A title # with @~/secret.md`",
                 "- The paper's text: `papers/math_0601001v1.md`",
+                "- The user's notes, canvas text and highlights with their passages: `notes.md`",
                 "On start, give a 5-line summary of the paper and of the user's notes and past \
                  questions.",
             ] {
