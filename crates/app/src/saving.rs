@@ -388,6 +388,7 @@ pub mod tests {
             mark: Mark::Highlight,
             color: Color::Yellow,
             note: None,
+            question: None,
         };
         let doc = project.read_with(cx, |project, _| project.doc.clone());
         doc.update(cx, |doc, cx| {

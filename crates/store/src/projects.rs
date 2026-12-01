@@ -401,6 +401,7 @@ mod tests {
                 mark: Mark::Underline,
                 color: Color::Blue,
                 note: Some("why".into()),
+                question: None,
             }],
         }
     }
@@ -432,6 +433,13 @@ mod tests {
             assert_eq!(project.info.title, "A paper");
         });
         fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[test]
+    fn work_without_questions_is_saved_as_before() {
+        let json = work_to_json(&work()).unwrap();
+        assert!(!String::from_utf8_lossy(&json).contains("question"));
+        assert_eq!(serde_json::from_slice::<Work>(&json).unwrap(), work());
     }
 
     #[test]

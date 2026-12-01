@@ -989,6 +989,7 @@ impl PaperView {
                     mark,
                     color: self.color,
                     note: None,
+                    question: None,
                 };
                 self.selected = Some(self.edit(cx, |doc| doc.add(annotation)));
             }

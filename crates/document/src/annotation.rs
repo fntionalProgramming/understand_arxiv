@@ -17,6 +17,27 @@ pub struct Annotation {
     pub mark: Mark,
     pub color: Color,
     pub note: Option<String>,
+    /// What the user asked Claude about the marked text. Files from before this have none, and
+    /// files without one can be opened by older versions of the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<Question>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Question {
+    pub text: String,
+    pub length: Length,
+    /// Only a short answer is kept. A long one is in the terminal.
+    pub answer: Option<String>,
+}
+
+/// How long the answer should be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Length {
+    #[default]
+    Short,
+    Long,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

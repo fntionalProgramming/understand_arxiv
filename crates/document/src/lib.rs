@@ -7,7 +7,7 @@ mod links;
 mod parse;
 mod toc;
 
-pub use annotation::{Annotation, Color, Mark, Position, covered};
+pub use annotation::{Annotation, Color, Length, Mark, Position, Question, covered};
 pub use front::{Front, parse_front};
 pub use ir::{Align, Anchor, Block, BlockKind, Cell, Document, Grid, Image, Rule, Span};
 pub use links::{Link, LinkKind, Unresolved, resolve_links, source_url};
