@@ -282,6 +282,10 @@ Each phase updates its rows if the build shows something different.
   underlines). Every mark the selection touches is removed whole, with its note, and each ⌘Z brings
   one back. Splitting a mark to clear only part of it was left out to keep this simple. To undo
   this, make `marks_to_delete` return only the selected mark.
+- **Update (2026-12-01):** selecting text never removes a question, because its answer would go
+  too. Click its passage, then press ⌫ or **Delete question**. Neither way removes hidden marks. The
+  alternative was to ask first, but a click on the passage is already a clear choice. To undo this,
+  remove the `question` check and `marks_shown` from `marks_to_delete`.
 
 ### A4. Selection hit-tests the text under the pointer
 - **Chose:** each piece of selectable text hit-tests its own gpui text layout on every mouse move

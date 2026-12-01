@@ -1384,19 +1384,18 @@ impl PaperView {
         cx.notify();
     }
 
-    /// The marks that ⌫ and Unhighlight remove: those the selected text touches, or else the
-    /// selected one.
+    /// The marks that ⌫ and its button remove, if they're shown: those the selected text
+    /// touches, or else the selected one. A question and its answer go only if they're selected.
     fn marks_to_delete<'a>(&self, cx: &'a App) -> Vec<&'a Annotation> {
         let selection = self.selection.map(|(a, b)| (a.min(b), a.max(b)));
         let removed = |a: &&Annotation| match selection {
             Some((from, to)) => match (self.position(&a.from), self.position(&a.to)) {
-                (Some(start), Some(end)) => start < to && from < end,
+                (Some(start), Some(end)) => a.question.is_none() && start < to && from < end,
                 _ => false,
             },
             None => self.selected == Some(a.id),
         };
-        let annotations = self.doc.read(cx).annotations();
-        annotations.iter().filter(removed).collect()
+        self.marks_shown(cx).iter().filter(removed).collect()
     }
 
     fn delete_annotation(&mut self, _: &DeleteAnnotation, _: &mut Window, cx: &mut Context<Self>) {
@@ -1436,7 +1435,9 @@ impl PaperView {
     /// keeps the selection.
     fn toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let to_delete = self.marks_to_delete(cx);
-        let delete = if to_delete.iter().any(|a| a.mark == Mark::Highlight) {
+        let delete = if to_delete.iter().any(|a| a.question.is_some()) {
+            Some("Delete question")
+        } else if to_delete.iter().any(|a| a.mark == Mark::Highlight) {
             Some("Unhighlight")
         } else {
             (!to_delete.is_empty()).then_some("Remove underline")
@@ -3081,6 +3082,32 @@ mod tests {
                 v.selection = Some(((0, 0), (0, 4)));
                 v.delete_annotation(&DeleteAnnotation, window, cx);
                 assert_eq!(marks(v, cx).len(), 1);
+
+                // Of a highlight and a question, a selection removes only the highlight.
+                let mut question = marks(v, cx)[0].clone();
+                question.question = Some(document::Question {
+                    text: "Why?".into(),
+                    length: Length::Short,
+                    answer: Some("Because.".into()),
+                });
+                let question = v.edit(cx, |doc| doc.add(question));
+                let start = v.position(&marks(v, cx)[0].from).unwrap();
+                v.selection = Some((start, (start.0, start.1 + 1)));
+                v.delete_annotation(&DeleteAnnotation, window, cx);
+                let left: Vec<u64> = marks(v, cx).iter().map(|a| a.id).collect();
+                assert_eq!(left, [question]);
+                // A click and ⌫ delete it, unless it's hidden.
+                v.selection = None;
+                v.selected = Some(question);
+                v.show_marks = false;
+                v.delete_annotation(&DeleteAnnotation, window, cx);
+                assert_eq!(marks(v, cx).len(), 1);
+                v.show_marks = true;
+                v.delete_annotation(&DeleteAnnotation, window, cx);
+                assert!(marks(v, cx).is_empty());
+                v.undo(&Undo, window, cx);
+                v.undo(&Undo, window, cx);
+                v.selection = Some(((0, 0), (0, 4)));
 
                 // With the shortcut sheet open, Esc only closes the sheet.
                 v.shortcuts_open = true;
