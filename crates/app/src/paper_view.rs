@@ -1568,19 +1568,19 @@ impl PaperView {
             .into_any_element()
     }
 
+    /// The project's marks, unless they're hidden.
+    pub(crate) fn marks_shown<'a>(&self, cx: &'a App) -> &'a [Annotation] {
+        let marks = self.doc.read(cx).annotations();
+        if self.show_marks { marks } else { &[] }
+    }
+
     /// Every mark to draw this frame, as positions and a style; the selection last, on top.
     fn spans(&self, theme: Theme, cx: &App) -> Vec<(Position, Position, HighlightStyle)> {
-        let mut spans: Vec<_> = if self.show_marks {
-            let annotations = self.doc.read(cx).annotations().iter();
-            annotations
-                .filter_map(|a| {
-                    let style = mark_style(a, self.selected == Some(a.id));
-                    Some((self.position(&a.from)?, self.position(&a.to)?, style))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let marks = self.marks_shown(cx).iter().filter_map(|a| {
+            let style = mark_style(a, self.selected == Some(a.id));
+            Some((self.position(&a.from)?, self.position(&a.to)?, style))
+        });
+        let mut spans: Vec<_> = marks.collect();
         if let Some((from, to)) = self.selection {
             let style = HighlightStyle {
                 background_color: Some(theme.accent.opacity(0.3)),
@@ -1735,6 +1735,7 @@ impl Render for PaperView {
             self.pointer.clone(),
             self.cites.hit.clone(),
         );
+        let (cards, view) = (self.asks.cards.clone(), cx.entity());
         let step = self.jump_step(window, cx);
         let flash = self.jump_flash(window, cx);
         let paper = list(self.list.clone(), move |ix, window, cx| {
@@ -1747,7 +1748,8 @@ impl Render for PaperView {
             div()
                 .w_full()
                 .flex()
-                .justify_center()
+                .flex_col()
+                .items_center()
                 .px_8()
                 .child(
                     div()
@@ -1777,6 +1779,11 @@ impl Render for PaperView {
                                 .filter(|(item, _)| *item == ix)
                                 .map(|(_, opacity)| flash_overlay(opacity, theme)),
                         ),
+                )
+                .children(
+                    cards
+                        .under(ix, &view, zoom, paint.links, theme)
+                        .map(|cards| div().w(px(COLUMN_WIDTH)).max_w_full().child(cards)),
                 )
                 .into_any_element()
         })
@@ -1853,7 +1860,7 @@ impl Render for PaperView {
                             }))
                             .on_action(cx.listener(|v, _: &ToggleMarks, _, cx| {
                                 v.show_marks = !v.show_marks;
-                                cx.notify();
+                                v.update_cards(cx);
                             }))
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
                             .on_mouse_down(MouseButton::Middle, cx.listener(Self::press))

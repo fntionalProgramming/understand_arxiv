@@ -1,15 +1,22 @@
 //! Asking Claude about selected text: sending a question, and the card under its passage.
 
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
-use document::Question;
-#[cfg(not(target_family = "wasm"))]
-use gpui::AppContext as _;
-use gpui::{Context, EventEmitter, SharedString, Task};
+use document::{Length, Question};
+use gpui::{
+    AnyElement, App, Context, Entity, EventEmitter, Role, SharedString, Task, div, prelude::*, px,
+};
 
 #[cfg(not(target_family = "wasm"))]
 use crate::claude;
-use crate::paper_view::PaperView;
+use crate::{
+    paper_view::{PaperView, ROW_GAP},
+    system,
+    theme::Theme,
+};
 
 pub const NOT_INSTALLED: &str = "Claude Code isn't installed";
 pub const INSTALL_STEPS: &str = "https://code.claude.com/docs/en/setup";
@@ -31,7 +38,7 @@ struct Sent {
     state: State,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 enum State {
     /// It waits until this version of the project is saved.
     Saving(u64),
@@ -42,11 +49,34 @@ enum State {
     NotInstalled,
 }
 
+/// What a card says about its question.
+#[derive(Debug, Clone, PartialEq)]
+enum Reply {
+    Asking,
+    Answer(SharedString),
+    Failed(SharedString),
+    NotInstalled,
+}
+
+#[derive(Clone, PartialEq)]
+struct Card {
+    id: u64,
+    question: SharedString,
+    reply: Reply,
+    open: bool,
+}
+
+/// The cards under each list item that has any.
+#[derive(Clone, Default)]
+pub struct Cards(Rc<HashMap<usize, Vec<Card>>>);
+
 #[derive(Default)]
 pub struct Asks {
     #[cfg(not(target_family = "wasm"))]
     pub asker: Option<claude::Asker>,
     sent: HashMap<u64, Sent>,
+    closed: HashSet<u64>,
+    pub cards: Cards,
 }
 
 impl PaperView {
@@ -88,7 +118,7 @@ impl PaperView {
         for id in ready {
             self.start_asking(id, cx);
         }
-        cx.notify();
+        self.update_cards(cx);
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -128,7 +158,134 @@ impl PaperView {
         if let Some(sent) = self.asks.sent.get_mut(&id) {
             sent.state = state;
         }
+        self.update_cards(cx);
+    }
+
+    /// Makes the cards again, and has the list measure the rows where they changed. The text at
+    /// the top of the view stays where it is.
+    pub fn update_cards(&mut self, cx: &mut Context<Self>) {
+        let mut cards: HashMap<usize, Vec<Card>> = HashMap::new();
+        for mark in self.marks_shown(cx) {
+            let (Some(question), Some((block, _))) = (&mark.question, self.position(&mark.to))
+            else {
+                continue;
+            };
+            if question.length == Length::Long {
+                continue;
+            }
+            let reply = match (&question.answer, self.asks.sent.get(&mark.id)) {
+                (Some(answer), _) => Reply::Answer(answer.clone().into()),
+                (None, None) => Reply::Failed("Claude hasn't answered".into()),
+                (None, Some(sent)) => match &sent.state {
+                    State::Saving(_) | State::Asking { .. } => Reply::Asking,
+                    State::Failed(reason) => Reply::Failed(reason.clone()),
+                    State::NotInstalled => Reply::NotInstalled,
+                },
+            };
+            let card = Card {
+                id: mark.id,
+                question: question.text.clone().into(),
+                reply,
+                open: !self.asks.closed.contains(&mark.id),
+            };
+            // The title is the first item, before the blocks.
+            cards.entry(block + 1).or_default().push(card);
+        }
+        let old = std::mem::replace(&mut self.asks.cards.0, Rc::new(cards));
+        let new = &self.asks.cards.0;
+        for &row in old.keys().chain(new.keys()) {
+            if old.get(&row) != new.get(&row) && row < self.list.item_count() {
+                self.list.remeasure_items(row..row + 1);
+            }
+        }
         cx.notify();
+    }
+}
+
+impl Cards {
+    /// The cards under list item `item`. `names` is whether screen readers get them, because
+    /// that must be only once per frame.
+    pub fn under(
+        &self,
+        item: usize,
+        view: &Entity<PaperView>,
+        zoom: f32,
+        names: bool,
+        theme: Theme,
+    ) -> Option<impl IntoElement + use<>> {
+        let cards = self.0.get(&item)?.iter();
+        let cards = cards.map(|card| card.draw(view, zoom, names, theme));
+        let column = div().w_full().flex().flex_col().gap_2().pb(px(ROW_GAP));
+        Some(column.text_size(px(13. * zoom)).children(cards))
+    }
+}
+
+impl Card {
+    fn draw(&self, view: &Entity<PaperView>, zoom: f32, names: bool, theme: Theme) -> AnyElement {
+        let id = self.id;
+        let button = |label: &'static str, click: fn(&mut PaperView, u64, &mut Context<_>)| {
+            let view = view.clone();
+            div()
+                .id((label, id as usize))
+                .debug_selector(|| label.into())
+                .when(names, |button| button.role(Role::Button).aria_label(label))
+                .text_color(theme.accent)
+                .cursor_pointer()
+                .on_click(move |_, _, cx: &mut App| view.update(cx, |view, cx| click(view, id, cx)))
+                .child(label)
+        };
+        let toggle = if self.open {
+            "Hide answer"
+        } else {
+            "Show answer"
+        };
+        let title = div().flex().gap_2().child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(self.question.clone()),
+        );
+        let title = title.child(button(toggle, |view, id, cx| {
+            if !view.asks.closed.remove(&id) {
+                view.asks.closed.insert(id);
+            }
+            view.update_cards(cx);
+        }));
+        let retry = || button("Retry", |view, id, cx| view.ask(id, cx));
+        let (text, color, actions): (SharedString, _, _) = match &self.reply {
+            Reply::Asking => ("Asking Claude…".into(), theme.muted, vec![]),
+            Reply::Answer(answer) => (answer.clone(), theme.text, vec![]),
+            Reply::Failed(reason) => (reason.clone(), theme.error, vec![retry()]),
+            Reply::NotInstalled => {
+                let install = button("Open the install steps", |_, _, cx| {
+                    system::open_url(INSTALL_STEPS, cx);
+                });
+                (NOT_INSTALLED.into(), theme.error, vec![install, retry()])
+            }
+        };
+        let status = div().id(("reply", id as usize)).text_color(color);
+        let status = status.when(names, |status| {
+            status.role(Role::Status).aria_label(text.clone())
+        });
+        div()
+            .debug_selector(|| format!("card-{id}"))
+            .block_mouse_except_scroll()
+            .p(px(8. * zoom))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.divider)
+            .bg(theme.surface)
+            .text_color(theme.muted)
+            .child(title)
+            .when(self.open, |card| {
+                let actions = div().flex().gap_3().children(actions);
+                card.child(status.child(text)).child(actions)
+            })
+            .into_any_element()
     }
 }
 
@@ -136,8 +293,8 @@ impl PaperView {
 pub mod tests {
     use std::{fs, path::Path, sync::Arc};
 
-    use document::{Anchor, Annotation, Color, Length, Mark};
-    use gpui::{App, Entity, TestAppContext, VisualTestContext};
+    use document::{Anchor, Annotation, Color, Mark};
+    use gpui::{ListOffset, Modifiers, TestAppContext, VisualTestContext};
 
     use super::*;
     use crate::{
@@ -165,6 +322,9 @@ pub mod tests {
         }
         panic!("it took too long");
     }
+
+    /// The list item of the marked paragraph.
+    const ROW: usize = 3;
 
     /// A paper with a short question about a paragraph, which isn't saved yet.
     fn asking<'a>(
@@ -206,6 +366,73 @@ pub mod tests {
         view.update(cx, |view, cx| view.edit(cx, |doc| doc.saved(doc.version())));
     }
 
+    fn reply(view: &PaperView) -> Option<Reply> {
+        let card = view.asks.cards.0.values().flatten().next()?;
+        Some(card.reply.clone())
+    }
+
+    fn click(button: &'static str, cx: &mut VisualTestContext) {
+        let at = cx.debug_bounds(button).expect(button).center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_question_is_sent_once_saved_and_again_after_a_failure(cx: &mut TestAppContext) {
+        let script = "echo run >> runs; [ $(grep -c run runs) = 2 ] || { echo no >&2; exit 1; }
+            echo '{\"is_error\":false,\"result\":\"Because.\"}'";
+        let folder = fake("card", script);
+        let (view, id, cx) = asking(&folder, cx);
+        // As in a project that is opened again.
+        let failed = |reason: &str| Some(Reply::Failed(reason.to_string().into()));
+        let unanswered = failed("Claude hasn't answered");
+        assert_eq!(view.read_with(cx, |view, _| reply(view)), unanswered);
+        // The card's row is at the top, and partly above the view.
+        let place = ListOffset {
+            item_ix: ROW,
+            offset_in_item: px(5.),
+        };
+        view.update(cx, |view, _| view.list.scroll_to(place));
+        let top = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.list.logical_scroll_top(), place);
+                view.list.bounds_for_item(ROW + 1).unwrap().top()
+            })
+        };
+
+        view.update(cx, |view, cx| view.ask(id, cx));
+        let asking = top(cx);
+        assert!(!folder.join("runs").exists(), "it isn't saved yet");
+        assert_eq!(
+            view.read_with(cx, |view, _| reply(view)),
+            Some(Reply::Asking)
+        );
+        save(&view, cx);
+        wait_until(cx, |cx| reply(view.read(cx)) == failed("no"));
+        assert!(top(cx) > asking, "Retry needs a line");
+        view.read_with(cx, |view, cx| {
+            let mark = view.doc.read(cx).annotation(id).unwrap();
+            assert_eq!(mark.question.as_ref().unwrap().text, "Why?");
+        });
+
+        click("Retry", cx);
+        let answer = Some(Reply::Answer("Because.".into()));
+        wait_until(cx, |cx| reply(view.read(cx)) == answer);
+        let open = top(cx);
+        click("Hide answer", cx);
+        let closed = top(cx);
+        assert!(closed < open);
+        // A citation's jump draws the rows twice in a frame.
+        view.update(cx, |view, cx| view.jump(ROW, cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.back_to_text(cx));
+        assert_eq!(top(cx), closed);
+        view.update(cx, |view, cx| view.edit(cx, |doc| doc.undo()));
+        assert!(top(cx) < closed, "the card is gone");
+        fs::remove_dir_all(folder).unwrap();
+    }
+
     #[gpui::test]
     fn undoing_a_question_or_closing_the_project_stops_claude(cx: &mut TestAppContext) {
         let folder = fake(
@@ -229,6 +456,7 @@ pub mod tests {
         let group = start(cx);
         view.update(cx, |view, cx| view.edit(cx, |doc| doc.undo()));
         wait_until(cx, |_| !is_running(group));
+        assert!(view.read_with(cx, |view, _| reply(view)).is_none());
         fs::remove_dir_all(folder).unwrap();
     }
 }
