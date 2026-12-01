@@ -16,7 +16,6 @@ mod perf;
 mod reader;
 mod saving;
 #[cfg(not(target_family = "wasm"))]
-#[allow(dead_code)] // Until quitting stops the sessions.
 mod session;
 mod system;
 #[cfg_attr(target_family = "wasm", path = "terminal_web.rs")]
@@ -81,6 +80,8 @@ fn bind_keys(cx: &mut App) {
     paper_view::bind_keys(cx);
     #[cfg(not(target_family = "wasm"))]
     terminal::bind_keys(cx);
+    // In the terminal, these go to the program.
+    let paper = Some("Reader && !Terminal");
     cx.bind_keys([
         KeyBinding::new("cmd-[", Back, None),
         KeyBinding::new("cmd-n", NewProject, None),
@@ -92,14 +93,14 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-+", ZoomIn, None),
         KeyBinding::new("cmd--", ZoomOut, None),
         KeyBinding::new("cmd-0", ZoomReset, None),
-        KeyBinding::new("down", LineDown, None),
-        KeyBinding::new("up", LineUp, None),
-        KeyBinding::new("pagedown", PageDown, None),
-        KeyBinding::new("pageup", PageUp, None),
+        KeyBinding::new("down", LineDown, paper),
+        KeyBinding::new("up", LineUp, paper),
+        KeyBinding::new("pagedown", PageDown, paper),
+        KeyBinding::new("pageup", PageUp, paper),
         KeyBinding::new("cmd-down", Bottom, None),
         KeyBinding::new("cmd-up", Top, None),
-        KeyBinding::new("end", Bottom, None),
-        KeyBinding::new("home", Top, None),
+        KeyBinding::new("end", Bottom, paper),
+        KeyBinding::new("home", Top, paper),
     ]);
 }
 
@@ -116,6 +117,13 @@ fn run() {
     #[cfg(not(target_family = "wasm"))]
     system::hold_quits();
     gpui_platform::application().run(move |cx: &mut App| {
+        // Every way to quit ends here. This waits, because after it nothing else runs.
+        #[cfg(not(target_family = "wasm"))]
+        cx.on_app_quit(|_| {
+            session::stop_all();
+            async {}
+        })
+        .detach();
         #[cfg(target_family = "wasm")]
         load_fonts(cx);
         cx.set_reduce_motion(system::reduce_motion());

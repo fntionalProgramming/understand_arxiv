@@ -1536,4 +1536,64 @@ mod tests {
         // The project's size may still be on its way there.
         let _ = std::fs::remove_dir_all(store.cache().root());
     }
+
+    /// A reader whose panel is open and runs this script instead of Claude Code.
+    fn with_terminal<'a>(
+        script: &str,
+        name: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Reader>, Arc<Store>, &'a mut gpui::VisualTestContext) {
+        cx.executor().allow_parking();
+        cx.update(crate::bind_keys);
+        let (reader, store, id, cx) = with_edited_project(name, cx);
+        let folder = crate::session::tests::fake(name, script);
+        reader.update_in(cx, |reader, window, cx| {
+            let store = store.clone();
+            let new = |cx: &mut Context<Terminal>| {
+                crate::terminal::tests::fake_terminal(store, id, &folder, cx)
+            };
+            reader.terminal = Some(cx.new(new));
+            reader.open_panel(window, cx);
+        });
+        wait_until(&reader, cx, |r, cx| shown(r, cx).contains("ready"));
+        std::fs::remove_dir_all(folder).unwrap();
+        (reader, store, cx)
+    }
+
+    /// What the terminal shows.
+    fn shown(reader: &Reader, cx: &App) -> String {
+        let terminal = reader.terminal.as_ref().unwrap().read(cx);
+        crate::terminal::tests::shown(terminal)
+    }
+
+    #[gpui::test]
+    fn keys_reach_the_program_only_while_the_terminal_has_the_keyboard(cx: &mut TestAppContext) {
+        // It shows every byte it gets.
+        let script = "stty raw -echo; printf 'ready:'; exec cat -vtu";
+        let (reader, store, cx) = with_terminal(script, "reader-keys", cx);
+        let paper = reader.read_with(cx, |r, _| r.paper().unwrap().clone());
+        cx.update(|window, cx| window.focus(&paper.focus_handle(cx), cx));
+        cx.simulate_keystrokes("x up");
+        cx.update(|window, cx| reader.update(cx, |reader, cx| reader.open_panel(window, cx)));
+        cx.simulate_keystrokes("y escape tab up space home ctrl-c");
+        wait_until(&reader, cx, |r, cx| shown(r, cx).contains("^C"));
+        let shown = reader.read_with(cx, shown);
+        assert_eq!(shown.trim_end(), "ready:y^[^I^[[A ^[[H^C");
+        let _ = std::fs::remove_dir_all(store.cache().root());
+    }
+
+    #[gpui::test]
+    fn closing_the_project_stops_the_program(cx: &mut TestAppContext) {
+        let script = "printf \"$$ ready\"; exec sleep 100";
+        let (reader, store, cx) = with_terminal(script, "reader-stop", cx);
+        let shown = reader.read_with(cx, shown);
+        let group = shown.split(' ').next().unwrap().parse().unwrap();
+        assert!(crate::session::tests::is_running(group));
+        click("Home", cx);
+        wait_until(&reader, cx, |_, _| {
+            !crate::session::tests::is_running(group)
+        });
+        assert!(reader.read_with(cx, |r, _| r.terminal.is_none()));
+        let _ = std::fs::remove_dir_all(store.cache().root());
+    }
 }

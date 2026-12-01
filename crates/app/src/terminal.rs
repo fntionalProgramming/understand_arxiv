@@ -477,7 +477,20 @@ pub mod tests {
     use super::*;
     use crate::session::tests::{fake, text};
 
-    /// A terminal that runs this script instead of Claude Code.
+    /// A terminal that runs the `claude` in this folder.
+    pub fn fake_terminal(
+        store: Arc<Store>,
+        project: String,
+        folder: &std::path::Path,
+        cx: &mut Context<Terminal>,
+    ) -> Terminal {
+        Terminal {
+            folders: vec![folder.into(), "/bin".into(), "/usr/bin".into()],
+            ..Terminal::new(store, project, true, cx)
+        }
+    }
+
+    /// An open terminal that runs this script instead of Claude Code.
     fn running<'a>(
         script: &str,
         name: &str,
@@ -486,10 +499,8 @@ pub mod tests {
         cx.executor().allow_parking();
         let (store, project) = crate::saving::tests::new_project(name);
         let folder = fake(name, script);
-        let (terminal, cx) = cx.add_window_view(|_, cx| Terminal {
-            folders: vec![folder.clone(), "/bin".into(), "/usr/bin".into()],
-            ..Terminal::new(store, project.id, true, cx)
-        });
+        let (terminal, cx) =
+            cx.add_window_view(|_, cx| fake_terminal(store, project.id, &folder, cx));
         terminal.update_in(cx, |terminal, window, cx| terminal.open(None, window, cx));
         (terminal, folder, cx)
     }

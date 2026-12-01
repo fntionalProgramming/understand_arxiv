@@ -334,6 +334,10 @@ pub mod tests {
         cells.map(|cell| cell.c).collect()
     }
 
+    pub fn is_running(group: i32) -> bool {
+        killpg(group, 0) == 0
+    }
+
     fn start(folder: &Path) -> (Session, Events) {
         let mut command = CommandBuilder::new(folder.join("claude"));
         command.cwd(folder);
@@ -399,12 +403,12 @@ pub mod tests {
         let shown = text(&session.term);
         let group = shown.split_whitespace().nth(1).unwrap().parse().unwrap();
         session.write(vec![b'x'; 100_000]);
-        assert_eq!(killpg(group, 0), 0);
+        assert!(is_running(group));
 
         drop(session);
         while block_on(events.changed.recv()).is_ok() {}
         assert!(block_on(events.exited.recv()).is_ok(), "it was collected");
-        assert_eq!(killpg(group, 0), -1);
+        assert!(!is_running(group));
         fs::remove_dir_all(dir).unwrap();
     }
 }
