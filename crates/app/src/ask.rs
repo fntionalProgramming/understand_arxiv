@@ -13,6 +13,7 @@ use gpui::{
 #[cfg(not(target_family = "wasm"))]
 use crate::claude;
 use crate::{
+    composer::Composer,
     paper_view::{PaperView, ROW_GAP},
     system,
     theme::Theme,
@@ -25,7 +26,6 @@ pub const INSTALL_STEPS: &str = "https://code.claude.com/docs/en/setup";
 pub enum AskEvent {
     /// A question is sent once it's saved, so save it now.
     Save,
-    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     /// Show the terminal.
     Terminal,
 }
@@ -77,6 +77,7 @@ pub struct Asks {
     sent: HashMap<u64, Sent>,
     closed: HashSet<u64>,
     pub cards: Cards,
+    pub composer: Option<Composer>,
 }
 
 impl PaperView {

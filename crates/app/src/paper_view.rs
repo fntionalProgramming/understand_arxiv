@@ -19,6 +19,7 @@ use store::Paper;
 use crate::{
     ask::Asks,
     citations::{Citation, Citations, Cites, Hit, Marker, Seen, Spot, link_node},
+    composer::{Composer, TextEnd, text_end},
     contents::{self, Section},
     jump::{Jumps, Step, flash_overlay},
     text_field::{FieldEvent, TextField},
@@ -669,6 +670,7 @@ actions!(
         Redo,
         ToggleMarks,
         AddNote,
+        AskClaude,
         ToggleNotes,
         ToggleShortcuts
     ]
@@ -687,6 +689,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("⌥1 / ⌥2", "Highlighter / underliner on or off"),
     ("⌃⌘1 … ⌃⌘5", "Yellow, green, blue, pink, purple"),
     ("⌃⌘N, N or A", "Write a note on the selection or mark"),
+    ("C", "Ask Claude about the selection"),
     ("Return or ⌘↩ / Esc", "Finish the note / undo its changes"),
     ("⌫", "Unhighlight the selected text or mark"),
     ("⌘Z / ⇧⌘Z", "Undo / redo"),
@@ -725,6 +728,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-cmd-n", AddNote, paper),
         KeyBinding::new("n", AddNote, paper),
         KeyBinding::new("a", AddNote, paper),
+        KeyBinding::new("c", AskClaude, paper),
         KeyBinding::new("shift-cmd-n", ToggleNotes, paper),
         KeyBinding::new("cmd-/", ToggleShortcuts, paper),
     ]);
@@ -799,7 +803,7 @@ pub struct PaperView {
     /// Where the current drag started, while a mouse button is held over the paper.
     drag_from: Option<Position>,
     /// The selected text, as two positions in either order.
-    selection: Option<(Position, Position)>,
+    pub(crate) selection: Option<(Position, Position)>,
     /// Which mouse button started the current drag (a middle-button drag highlights).
     drag_button: Option<MouseButton>,
     /// Block ids in reading order, to anchor annotations; and back.
@@ -811,11 +815,11 @@ pub struct PaperView {
     /// The annotation clicked last (recoloured by ⌃⌘1–5, deleted by ⌫).
     selected: Option<u64>,
     /// The colour for the next mark; the last one used is kept.
-    color: Color,
+    pub(crate) color: Color,
     /// While a tool is on, every selection is marked straight away (⌥1, ⌥2).
     tool: Option<Mark>,
     /// ⌃⇧H hides every mark to read the plain paper.
-    show_marks: bool,
+    pub(crate) show_marks: bool,
     /// The Notes panel (⇧⌘N): every mark in reading order, with its note.
     notes_open: bool,
     /// The mark whose note is being written, in the panel's note field.
@@ -975,7 +979,7 @@ impl PaperView {
         Some((*self.index.get(&anchor.block)?, anchor.offset))
     }
 
-    fn anchor(&self, (block, offset): Position) -> Option<Anchor> {
+    pub(crate) fn anchor(&self, (block, offset): Position) -> Option<Anchor> {
         Some(Anchor {
             block: self.ids.get(block)?.clone(),
             offset,
@@ -1067,11 +1071,11 @@ impl PaperView {
         field
     }
 
-    /// Whether the note field has the keyboard (so Space types instead of paging).
+    /// Whether the note field or the composer has the keyboard (so Space doesn't page).
     pub fn is_typing(&self, window: &Window, cx: &App) -> bool {
-        self.note_field
-            .as_ref()
-            .is_some_and(|(field, _)| field.focus_handle(cx).is_focused(window))
+        let field = self.note_field.as_ref();
+        field.is_some_and(|(field, _)| field.focus_handle(cx).is_focused(window))
+            || self.is_composing(window, cx)
     }
 
     /// Selects a mark and scrolls its text into view.
@@ -1084,7 +1088,7 @@ impl PaperView {
         cx.notify();
     }
 
-    fn covered_text(&self, from: Position, to: Position) -> Vec<String> {
+    pub(crate) fn covered_text(&self, from: Position, to: Position) -> Vec<String> {
         document::covered_text(from, to, |block| Some(self.texts.get(block)?.as_str()))
     }
 
@@ -1354,8 +1358,8 @@ impl PaperView {
         }
     }
 
-    /// Esc closes the shortcut sheet or turns a tool off first, then clears the selection and
-    /// the selected mark.
+    /// Esc closes the shortcut sheet or turns a tool off first, then clears the
+    /// selection and the selected mark.
     fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
         if !std::mem::take(&mut self.shortcuts_open) && self.tool.take().is_none() {
             self.selection = None;
@@ -1615,6 +1619,7 @@ impl PaperView {
             pointer: pointer.clone(),
             hit: hit.clone(),
             links: true,
+            end: None,
         }
     }
 
@@ -1736,6 +1741,7 @@ impl Render for PaperView {
             self.cites.hit.clone(),
         );
         let (cards, view) = (self.asks.cards.clone(), cx.entity());
+        let end = self.asks.composer.as_ref().map(Composer::end);
         let step = self.jump_step(window, cx);
         let flash = self.jump_flash(window, cx);
         let paper = list(self.list.clone(), move |ix, window, cx| {
@@ -1745,6 +1751,7 @@ impl Render for PaperView {
             // A step lays the rows out twice, and gpui accepts each accessibility node only once
             // per frame (a debug build panics), so the next frame draws them.
             paint.links = step.is_none();
+            paint.end = end.clone();
             div()
                 .w_full()
                 .flex()
@@ -1850,6 +1857,7 @@ impl Render for PaperView {
                                 cx.listener(|v, _: &Color5, _, cx| v.set_color(Color::ALL[4], cx)),
                             )
                             .on_action(cx.listener(Self::add_note))
+                            .on_action(cx.listener(Self::open_composer))
                             .on_action(cx.listener(|v, _: &ToggleShortcuts, _, cx| {
                                 v.shortcuts_open = !v.shortcuts_open;
                                 cx.notify();
@@ -1864,7 +1872,8 @@ impl Render for PaperView {
                             }))
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
                             .on_mouse_down(MouseButton::Middle, cx.listener(Self::press))
-                            // A right press only ends a preview and a pending open.
+                            // A right press ends a preview and a pending open, and opens the
+                            // menu for selected text.
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(|view, event: &MouseDownEvent, _, cx| {
@@ -1896,6 +1905,7 @@ impl Render for PaperView {
             .when(self.notes_open, |row| {
                 row.child(self.notes_panel(theme, cx))
             })
+            .children(self.composer(window, cx))
     }
 }
 
@@ -1966,6 +1976,8 @@ pub struct Paint {
     hit: Hit,
     /// Whether citations get their link nodes (see [`link_node`]).
     links: bool,
+    /// Where the composer's text ends.
+    end: Option<(Position, TextEnd)>,
 }
 
 /// A text, with the block's marks drawn over it. Selectable text reports the char under the
@@ -2000,6 +2012,13 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
         .with_highlights(overlay(&rich.styles, &local))
         .with_font_family_overrides(rich.mono.iter().map(|r| (r.clone(), MONO_FONT.into())));
     let layout = styled.layout().clone();
+    // The last text that starts before the composer's text ends is the one it ends in, or the
+    // one before the formula it ends with.
+    let end = selectable.zip(paint.end.as_ref());
+    let end = end.and_then(|((start, block), ((in_block, at), end))| {
+        let found = block == *in_block && start <= *at;
+        found.then(|| text_end(layout.clone(), byte(at - start), end.clone()))
+    });
     let mut wrapper = div();
     // The text under the pointer reports which char it's over on every move and press; the
     // paper reads it in its own handlers, which run after these (children first).
@@ -2065,6 +2084,7 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
     wrapper
         .relative()
         .child(styled)
+        .children(end)
         .children(
             rich.cites
                 .iter()

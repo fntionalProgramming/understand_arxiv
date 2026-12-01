@@ -1608,6 +1608,108 @@ mod tests {
         let _ = std::fs::remove_dir_all(store.cache().root());
     }
 
+    /// A reader with a saved project open, whose paper has text, and the project's id.
+    fn with_paper<'a>(
+        name: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<Reader>,
+        Arc<Store>,
+        String,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(crate::bind_keys);
+        let dir = std::env::temp_dir().join(format!("arxiv-reader-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(Store::at(dir));
+        let paper = crate::contents::tests::paper(2);
+        let id = tokio_bridge::block_on(async {
+            store.write(&paper).await.unwrap();
+            store.create_project(&paper.meta, "", "", 1).await.unwrap()
+        });
+        let client = Arc::new(Client::new().unwrap());
+        let (reader, cx) =
+            cx.add_window_view(|window, cx| Reader::new(client, store.clone(), window, cx));
+        open(&reader, &id, cx);
+        (reader, store, id, cx)
+    }
+
+    fn open(reader: &Entity<Reader>, id: &str, cx: &mut gpui::VisualTestContext) {
+        reader.update_in(cx, |reader, window, cx| {
+            reader.leave(Next::Open(Target::Project(id.into())), window, cx);
+        });
+        wait_until(reader, cx, |r, _| r.paper().is_some());
+    }
+
+    /// Selects a paragraph's first word.
+    fn select(reader: &Entity<Reader>, cx: &mut gpui::VisualTestContext) -> Entity<PaperView> {
+        let paper = reader.read_with(cx, |r, _| r.paper().unwrap().clone());
+        paper.update(cx, |paper, cx| {
+            paper.selection = Some(((1, 0), (1, 4)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        paper
+    }
+
+    #[gpui::test]
+    fn a_short_answer_is_under_its_passage_and_still_there_later(cx: &mut TestAppContext) {
+        let script = "echo run >> runs; echo '{\"is_error\":false,\"result\":\"Because.\"}'";
+        let folder = crate::session::tests::fake("reader-short", script);
+        let (reader, store, id, cx) = with_paper("short", cx);
+        cx.simulate_keystrokes("c");
+        assert!(cx.debug_bounds("composer").is_none(), "nothing is selected");
+        let paper = select(&reader, cx);
+        paper.update(cx, |paper, _| {
+            paper.asks.asker = Some(crate::ask::tests::fake_asker(&folder));
+        });
+        cx.simulate_keystrokes("cmd-c");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("Some"));
+        assert!(cx.debug_bounds("composer").is_none());
+
+        cx.simulate_keystrokes("c");
+        let text = cx.debug_bounds("text-1-0").unwrap();
+        let composer = cx.debug_bounds("composer").unwrap();
+        let below = composer.top() - text.bottom();
+        assert!(px(3.) <= below && below <= px(5.), "{below}");
+        // An empty question isn't sent, and the paper gets none of these keys.
+        let top = paper.read_with(cx, |paper, _| paper.list.logical_scroll_top());
+        cx.simulate_keystrokes("enter down pagedown");
+        cx.simulate_input("c h?");
+        let now = paper.read_with(cx, |paper, _| paper.list.logical_scroll_top());
+        assert_eq!(now, top);
+        let question = |cx: &App| {
+            let marks = paper.read(cx).doc.read(cx).annotations();
+            assert!(marks.len() < 2);
+            marks.first()?.question.clone()
+        };
+        assert_eq!(cx.update(|_, cx| question(cx)), None);
+        cx.simulate_keystrokes("enter");
+        wait_until(&reader, cx, |_, cx| {
+            question(cx).is_some_and(|question| question.answer.is_some())
+        });
+        let sent = cx.update(|_, cx| question(cx)).unwrap();
+        assert_eq!(
+            (sent.text.as_str(), sent.answer),
+            ("c h?", Some("Because.".into()))
+        );
+        let card = cx.debug_bounds("card-1").unwrap();
+        let text = cx.debug_bounds("text-1-0").unwrap();
+        let below = card.top() - text.bottom() - px(paper_view::ROW_GAP);
+        assert!(below.abs() <= px(1.), "{below}");
+
+        click("Home", cx);
+        wait_until(&reader, cx, |r, _| matches!(r.view, View::Home));
+        open(&reader, &id, cx);
+        assert_eq!(cx.debug_bounds("card-1"), Some(card));
+        let runs = std::fs::read_to_string(folder.join("runs")).unwrap();
+        assert_eq!(runs, "run\n", "opening the project doesn't ask again");
+        std::fs::remove_dir_all(folder).unwrap();
+        let _ = std::fs::remove_dir_all(store.cache().root());
+    }
+
     /// A reader whose panel is open and runs this script instead of Claude Code.
     fn with_terminal<'a>(
         script: &str,

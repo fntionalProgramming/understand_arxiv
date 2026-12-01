@@ -1,11 +1,11 @@
 #![cfg_attr(target_family = "wasm", no_main)]
 
-#[allow(dead_code)] // Until there are cards and a composer.
 mod ask;
 mod card;
 mod citations;
 #[cfg(not(target_family = "wasm"))]
 mod claude;
+mod composer;
 mod contents;
 mod formulas;
 mod home;
@@ -82,8 +82,8 @@ fn bind_keys(cx: &mut App) {
     paper_view::bind_keys(cx);
     #[cfg(not(target_family = "wasm"))]
     terminal::bind_keys(cx);
-    // In the terminal, these go to the program.
-    let paper = Some("Reader && !Terminal");
+    // In the terminal, these go to the program. The composer's must not reach the paper.
+    let paper = Some("Reader && !Terminal && !Composer");
     cx.bind_keys([
         KeyBinding::new("cmd-[", Back, None),
         KeyBinding::new("cmd-n", NewProject, None),
