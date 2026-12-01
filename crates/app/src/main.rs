@@ -13,6 +13,9 @@ mod paper_view;
 mod perf;
 mod reader;
 mod saving;
+#[cfg(not(target_family = "wasm"))]
+#[allow(dead_code)] // Until the panel uses it.
+mod session;
 mod system;
 mod text_field;
 mod theme;
