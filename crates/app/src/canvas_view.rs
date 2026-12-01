@@ -13,7 +13,7 @@ use gpui::{
     Hitbox, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Role, ScrollEvent,
     Task, Window, canvas, div, prelude::*, px, size,
 };
-use project::{Camera, Index, Item, Mode, Object, Point, Rect, Rows, Size};
+use project::{Arrow, Camera, End, Index, Item, Mode, Object, Point, Rect, Rows, Size, Target};
 use web_time::Instant;
 
 use crate::{
@@ -102,6 +102,17 @@ pub enum Gesture {
         bounds: Rect,
         grabbed: Point,
     },
+    Arrow(Drag),
+}
+
+/// An arrow that's drawn, or whose end is moved. It's saved when the button is released.
+pub struct Drag {
+    pub new: bool,
+    pub arrow: Arrow,
+    /// Whether it's the end with the arrowhead.
+    pub head: bool,
+    /// Where the pointer is on the canvas.
+    pub at: Point,
 }
 
 /// A place to put in the middle of the view.
@@ -240,6 +251,34 @@ impl Board {
         }
     }
 
+    /// The arrow that's drawn or changed by dragging, and where the pointer is.
+    pub fn dragged_arrow(&self) -> Option<(&Arrow, Point)> {
+        match &self.gesture {
+            Some(Gesture::Arrow(drag)) => Some((&drag.arrow, drag.at)),
+            _ => None,
+        }
+    }
+
+    /// What the dragged end of an arrow is bound to, if it's let go here.
+    pub fn snapped_to(&self) -> Option<&Target> {
+        let Some(Gesture::Arrow(Drag { arrow, head, .. })) = &self.gesture else {
+            return None;
+        };
+        match if *head { &arrow.to } else { &arrow.from } {
+            End::Bound(target) => Some(target),
+            End::Free(_) => None,
+        }
+    }
+
+    /// The newest item that's in this box, at least partly.
+    pub fn item_in(&self, rect: Rect) -> Option<u64> {
+        let found = self.index.as_ref()?.query(rect);
+        found.into_iter().rev().find_map(|object| match object {
+            Object::Item(id) => Some(id),
+            _ => None,
+        })
+    }
+
     /// Where a point in the window is on the canvas.
     pub fn to_doc(&self, point: gpui::Point<Pixels>) -> Point {
         self.camera.to_doc(self.in_view(point))
@@ -263,6 +302,14 @@ impl Board {
         match self.paper() {
             Some(paper) => rect.kept_in(project::limits(paper)),
             None => rect,
+        }
+    }
+
+    /// The same point, or the nearest one inside the canvas's limits.
+    pub fn kept_point(&self, point: Point) -> Point {
+        match self.paper() {
+            Some(paper) => point.kept_in(project::limits(paper)),
+            None => point,
         }
     }
 
@@ -541,7 +588,7 @@ impl PaperView {
             let items = items.map(|item| (Object::Item(item.id), self.board.bounds(item)));
             let arrows = self.doc.read(cx).arrows().iter();
             let arrows = arrows.filter_map(|arrow| {
-                let path = self.arrow_path(arrow, cx)?;
+                let path = self.arrow_path(arrow, None, cx)?;
                 Some((arrow.id, self.arrow_rect(arrow, &path)?, path))
             });
             let arrows: Vec<_> = arrows.collect();
@@ -639,7 +686,11 @@ impl PaperView {
             place.child(painter.draw_bars(row, z(height), window, cx))
         });
         let rows: Vec<_> = rows.collect();
-        let objects = objects.into_iter().filter_map(|object| match object {
+        let dragged = self.board.dragged_arrow();
+        let dragged = dragged.map(|(arrow, at)| (arrow.clone(), at));
+        let dragged_id = dragged.as_ref().map(|(arrow, _)| Object::Arrow(arrow.id));
+        let objects = objects.into_iter().filter(|o| Some(*o) != dragged_id);
+        let objects = objects.filter_map(|object| match object {
             Object::Annotation(id) => {
                 let rect = *self.board.notes.get(&id)?;
                 self.draw_note(id, place(rect), rect.height, window, cx)
@@ -650,7 +701,12 @@ impl PaperView {
                 self.draw_arrow(&arrow, self.board.paths.get(&id)?, window, cx)
             }
         });
-        let objects: Vec<_> = objects.collect();
+        let mut objects: Vec<_> = objects.collect();
+        if let Some((arrow, at)) = dragged
+            && let Some(path) = self.arrow_path(&arrow, Some(at), cx)
+        {
+            objects.extend(self.draw_arrow(&arrow, &path, window, cx));
+        }
         board
             .child(frame)
             .children(rows)
@@ -663,16 +719,22 @@ impl PaperView {
 
 /// Panning, placing and dragging items. Like zooming, this listens before everything else on the canvas.
 pub fn gestures(view: &Entity<PaperView>, area: Hitbox, window: &mut Window) {
-    let this = view.clone();
+    let (this, paper) = (view.clone(), area.clone());
     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-        if phase == DispatchPhase::Capture && area.should_handle_scroll(window) {
-            this.update(cx, |this, cx| this.press_canvas(event, window, cx));
+        if phase == DispatchPhase::Capture && paper.should_handle_scroll(window) {
+            let covered = !paper.is_hovered(window);
+            this.update(cx, |this, cx| {
+                this.press_canvas(event, covered, window, cx);
+            });
         }
     });
     let this = view.clone();
     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
         if phase == DispatchPhase::Capture {
-            this.update(cx, |this, cx| this.drag_on_canvas(event, window, cx));
+            let covered = !area.is_hovered(window);
+            this.update(cx, |this, cx| {
+                this.drag_on_canvas(event, covered, window, cx);
+            });
         }
     });
     let this = view.clone();
@@ -684,11 +746,13 @@ pub fn gestures(view: &Entity<PaperView>, area: Hitbox, window: &mut Window) {
 }
 
 impl PaperView {
-    /// Starts panning with the middle button, or while Space is held, or else places what the
-    /// tool makes.
+    /// Starts panning with the middle button, or while Space is held, or else uses the tool.
+    /// `covered` is whether something is over the paper and the canvas here. If nothing is, an
+    /// arrow starts in `press`, because only then does the text say what's under the pointer.
     fn press_canvas(
         &mut self,
         event: &MouseDownEvent,
+        covered: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -710,7 +774,13 @@ impl PaperView {
             && self.board.is_ready()
             && let Some(tool) = self.board.tool
         {
-            self.place_item(tool, self.board.to_doc(event.position), window, cx);
+            match tool {
+                Tool::Arrow if !covered => return,
+                Tool::Arrow => self.start_arrow(event.position, None, window, cx),
+                Tool::Text | Tool::Sticky => {
+                    self.place_item(tool, self.board.to_doc(event.position), window, cx);
+                }
+            }
             cx.stop_propagation();
         }
     }
@@ -723,7 +793,13 @@ impl PaperView {
         }
     }
 
-    fn drag_on_canvas(&mut self, event: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+    fn drag_on_canvas(
+        &mut self,
+        event: &MouseMoveEvent,
+        covered: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.board.gesture.is_none() {
             return;
         }
@@ -766,6 +842,9 @@ impl PaperView {
                 });
                 self.board.moved = true;
             }
+            // `drag` moves it, because only then does the text say what's under the pointer.
+            Some(Gesture::Arrow(_)) if !covered => return,
+            Some(Gesture::Arrow(_)) => _ = self.drag_arrow(event.position, None, cx),
             None => {}
         }
         cx.stop_propagation();
@@ -779,6 +858,7 @@ impl PaperView {
                 self.board.moved = true;
                 self.set_bounds(id, bounds, cx);
             }
+            Some(Gesture::Arrow(drag)) => self.save_arrow(drag, cx),
             None => return,
         }
         cx.stop_propagation();

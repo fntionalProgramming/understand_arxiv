@@ -6,7 +6,7 @@ use gpui::{
     AnyElement, App, Context, Div, Entity, Focusable, MouseButton, MouseDownEvent, Role,
     SharedString, Subscription, TextStyle, Window, div, prelude::*, px, relative,
 };
-use project::{Content, Item, Object, Point, ProjectDoc, Rect, Shape};
+use project::{Content, Item, Object, Point, ProjectDoc, Rect, Shape, Target};
 
 use crate::{
     canvas_view::{BARS_BELOW, Gesture},
@@ -23,11 +23,12 @@ const LEAST_SIZE: f32 = 40.;
 /// How big the corner is that resizes an item, in px.
 const HANDLE: f32 = 12.;
 
-/// What the next click on the canvas places.
+/// What the next click on the canvas places, or the next drag for an arrow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
     Text,
     Sticky,
+    Arrow,
 }
 
 /// The text being written in an item or an arrow's label. Every key changes it, so autosave
@@ -85,6 +86,7 @@ impl PaperView {
         let (content, width, height) = match tool {
             Tool::Text => (Content::Text(String::new()), 240., 0.),
             Tool::Sticky => (Content::Sticky(String::new()), 180., 140.),
+            Tool::Arrow => return,
         };
         let height = least_height(&content, width, window).max(height);
         let Point { x, y } = at;
@@ -288,6 +290,10 @@ impl PaperView {
         let (theme, zoom) = (Theme::for_window(window), self.board.scale());
         let z = |length: f32| px(length * zoom);
         let bounds = self.board.bounds(item);
+        let snapped = match self.board.snapped_to() {
+            Some(Target::Side { item, .. }) => *item == id,
+            _ => false,
+        };
         let selected = self.board.selected == Some(Object::Item(id));
         let (name, role) = match text_of(&item.content) {
             Some(text) if text.is_empty() => ("Empty text".into(), Role::Note),
@@ -330,7 +336,7 @@ impl PaperView {
         let item = framed(
             &item.content,
             self.board.place(bounds),
-            selected,
+            selected || snapped,
             zoom,
             theme,
         )
@@ -369,7 +375,11 @@ impl PaperView {
                 .hover(|button| button.bg(theme.divider))
                 .child(label)
         };
-        let tools = [("Text", Tool::Text), ("Sticky note", Tool::Sticky)];
+        let tools = [
+            ("Text", Tool::Text),
+            ("Sticky note", Tool::Sticky),
+            ("Arrow", Tool::Arrow),
+        ];
         let tools = tools.map(|(label, tool)| {
             let on = self.board.tool == Some(tool);
             button(label, on).on_click(cx.listener(move |this, _, window, cx| {

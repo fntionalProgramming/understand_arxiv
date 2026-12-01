@@ -1,15 +1,19 @@
 //! The arrows on the canvas.
 
-use document::Anchor;
+use document::{Anchor, Position};
 use gpui::{
     AnyElement, App, Context, DispatchPhase, Div, Entity, Focusable, HitboxBehavior, MouseButton,
     MouseDownEvent, Pixels, Role, SharedString, TextStyle, Window, canvas, div, prelude::*, px,
     relative,
 };
-use project::{Arrow, End, Object, Point, Rect, Size, Target, hits, midpoint};
+use project::{Arrow, End, Object, Point, Rect, Shape, Side, Size, Target, hits, midpoint};
 
 use crate::{
-    canvas_view::BARS_BELOW, paper_view::PaperView, scaled_text::ScaledText, theme::Theme,
+    canvas_items::Tool,
+    canvas_view::{BARS_BELOW, Drag, Gesture},
+    paper_view::PaperView,
+    scaled_text::ScaledText,
+    theme::Theme,
 };
 
 /// Lengths at 100 %.
@@ -24,18 +28,22 @@ const LABEL: Size = Size {
     width: LABEL_WIDTH,
     height: 26.,
 };
+/// How near to an item an arrow's end snaps to it, in px.
+const SNAP: f32 = 8.;
+/// How big the dots at a selected arrow's ends are.
+const HANDLE: Pixels = px(12.);
 /// How far an arrow to a passage ends above the bottom of the line. That's just under the
 /// letters, but still in the line.
 const UNDER: f32 = 2.;
 
-/// The passages that an arrow is bound to.
-pub fn passages(arrow: &Arrow) -> impl Iterator<Item = (&Anchor, &Anchor)> {
-    [&arrow.from, &arrow.to]
-        .into_iter()
-        .filter_map(|end| match end {
-            End::Bound(Target::Text { from, to }) => Some((from, to)),
-            _ => None,
-        })
+impl Drag {
+    /// The end that's dragged.
+    fn end(&mut self) -> &mut End {
+        match self.head {
+            true => &mut self.arrow.to,
+            false => &mut self.arrow.from,
+        }
+    }
 }
 
 /// Goes over the rows and all objects, so a press on an arrow doesn't reach what's under it.
@@ -57,9 +65,27 @@ pub fn arrow_presses(view: Entity<PaperView>) -> impl IntoElement {
 }
 
 impl PaperView {
-    /// Selects the arrow under the pointer. The second press of a double-click edits its label.
+    /// Starts dragging the selected arrow's end under the pointer, or else selects the arrow
+    /// there. The second press of a double-click edits its label.
     fn press_arrow(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.board.tool == Some(Tool::Arrow) {
+            return; // This press starts a new one.
+        }
         let at = self.board.to_doc(event.position);
+        if let Some((arrow, head)) = self.end_under(at, cx) {
+            cx.stop_propagation();
+            window.focus(&self.focus_handle(cx), cx);
+            let new = false;
+            return self.start_drag(
+                Drag {
+                    new,
+                    arrow,
+                    head,
+                    at,
+                },
+                cx,
+            );
+        }
         let Some(id) = self.arrow_at(at, cx) else {
             return;
         };
@@ -69,6 +95,130 @@ impl PaperView {
         if event.click_count == 2 {
             self.edit_text(Object::Arrow(id), window, cx);
         }
+    }
+
+    /// The selected arrow, if one of its ends is here, and whether that's its head.
+    fn end_under(&self, at: Point, cx: &App) -> Option<(Arrow, bool)> {
+        let Some(Object::Arrow(id)) = self.board.selected else {
+            return None;
+        };
+        let path = self.board.paths.get(&id)?;
+        let is_here = |end: &Point| hits(&[*end, *end], at, self.board.scale());
+        let head = path.last().is_some_and(is_here);
+        let here = head || path.first().is_some_and(is_here);
+        let arrow = self.doc.read(cx).arrow(id).filter(|_| here);
+        arrow.map(|arrow| (arrow.clone(), head))
+    }
+
+    /// Starts a new arrow at a point in the window. `text` is what's there in the paper's text.
+    pub fn start_arrow(
+        &mut self,
+        at: gpui::Point<Pixels>,
+        text: Option<Position>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle(cx), cx);
+        self.selection = None;
+        self.selected = None;
+        self.board.selected = None;
+        let from = self.end_for(at, text, cx);
+        let arrow = Arrow {
+            id: 0, // `add_arrow` sets it.
+            to: from.clone(),
+            from,
+            shape: Shape::default(),
+            label: None,
+        };
+        let (new, head, at) = (true, true, self.board.to_doc(at));
+        self.start_drag(
+            Drag {
+                new,
+                arrow,
+                head,
+                at,
+            },
+            cx,
+        );
+    }
+
+    fn start_drag(&mut self, drag: Drag, cx: &mut Context<Self>) {
+        self.cites.text_moved(cx);
+        self.cites.discard_hit();
+        self.board.gesture = Some(Gesture::Arrow(drag));
+        cx.notify();
+    }
+
+    /// Moves the dragged end of an arrow, if there is one, to a point in the window.
+    pub fn drag_arrow(
+        &mut self,
+        at: gpui::Point<Pixels>,
+        text: Option<Position>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.board.dragged_arrow().is_none() {
+            return false;
+        }
+        let end = self.end_for(at, text, cx);
+        let at = self.board.to_doc(at);
+        if let Some(Gesture::Arrow(drag)) = &mut self.board.gesture {
+            drag.at = at;
+            *drag.end() = end;
+        }
+        self.cites.discard_hit();
+        cx.notify();
+        true
+    }
+
+    /// What an end at a point in the window is bound to: the nearest side of an item, or else
+    /// the sentence there.
+    fn end_for(&self, at: gpui::Point<Pixels>, text: Option<Position>, cx: &App) -> End {
+        let at = self.board.to_doc(at);
+        let near = SNAP / self.board.scale();
+        let (width, height) = (near, near);
+        let near = Rect::around(&[at]).map(|point| point.grown(Size { width, height }));
+        let item = near.and_then(|near| self.board.item_in(near));
+        let item = item.and_then(|id| self.doc.read(cx).item(id));
+        let target = match item {
+            Some(item) => Some(Target::Side {
+                item: item.id,
+                side: Side::nearest(item.bounds, at),
+            }),
+            None => {
+                let sentence = text.and_then(|text| self.sentence_at(text));
+                sentence.map(|(from, to)| Target::Text { from, to })
+            }
+        };
+        target.map_or_else(|| End::Free(self.board.kept_point(at)), End::Bound)
+    }
+
+    /// The end of a drag: one command. An arrow can't start and end in the same place, so then
+    /// there's no new one, or the old one stays as it was.
+    pub fn save_arrow(&mut self, drag: Drag, cx: &mut Context<Self>) {
+        let Drag {
+            new,
+            arrow,
+            head,
+            at,
+        } = drag;
+        let path = self.arrow_path(&arrow, Some(at), cx).unwrap_or_default();
+        let is_long = path.first().zip(path.last()).is_some_and(|(from, to)| {
+            arrow.from != arrow.to && !hits(&[*from, *from], *to, self.board.scale())
+        });
+        if !is_long {
+            return;
+        }
+        if new {
+            self.board.tool = None;
+            let id = self.edit(cx, |doc| doc.add_arrow(arrow));
+            return self.select_object(Object::Arrow(id), cx);
+        }
+        self.edit(cx, |doc| {
+            doc.edit_arrow(arrow.id, |old| match head {
+                true => old.to = arrow.to,
+                false => old.from = arrow.from,
+            });
+        });
     }
 
     /// The newest arrow whose line or label is here.
@@ -91,22 +241,42 @@ impl PaperView {
         Some(drawn.unwrap_or(LABEL))
     }
 
-    /// The arrow's points, unless one of its ends is nowhere.
-    pub fn arrow_path(&self, arrow: &Arrow, cx: &App) -> Option<Vec<Point>> {
+    /// The arrow's points, unless one of its ends is nowhere. Until the passage it's bound to was
+    /// drawn, it ends at the top of its row, or at the pointer (`at`) while it's dragged there.
+    pub fn arrow_path(&self, arrow: &Arrow, at: Option<Point>, cx: &App) -> Option<Vec<Point>> {
         let doc = self.doc.read(cx);
         let item = |id| doc.item(id).map(|item| self.board.bounds(item));
-        arrow.path(item, |from, to| self.passage_point(from, to))
+        arrow.path(item, |from, to| {
+            let point = self.passage_point(from, to).or(at);
+            point.or_else(|| self.spot(self.position(to)?))
+        })
     }
 
-    /// Under the middle of a passage on one line, or else under its end. The start of a line is
-    /// noted as the end of the one before it, so where a passage starts can be on another line.
+    /// The first and last char of each passage that the arrow is bound to.
+    pub fn passage_ends(&self, arrow: &Arrow) -> impl Iterator<Item = Position> {
+        let ends = [&arrow.from, &arrow.to].into_iter();
+        let ends = ends.filter_map(|end| match end {
+            End::Bound(Target::Text { from, to }) => self.first_and_last(from, to),
+            _ => None,
+        });
+        ends.flatten()
+    }
+
+    fn first_and_last(&self, from: &Anchor, to: &Anchor) -> Option<[Position; 2]> {
+        let (block, end) = self.position(to)?;
+        Some([self.position(from)?, (block, end.saturating_sub(1))])
+    }
+
+    /// Under the middle of a passage on one line, or else under its last char. The first char of
+    /// a line is noted as the end of the line before it, so where a passage starts can be on
+    /// another line, but not where it ends.
     fn passage_point(&self, from: &Anchor, to: &Anchor) -> Option<Point> {
-        let from = self.spot(self.position(from)?)?;
-        let to = self.spot(self.position(to)?)?;
-        let one_line = (from.y - to.y).abs() < UNDER;
+        let [first, last] = self.first_and_last(from, to)?.map(|at| self.noted(at));
+        let (first, Point { x, y }) = (first?, last?);
+        let one_line = (first.y - y).abs() < UNDER;
         Some(Point {
-            x: if one_line { (from.x + to.x) / 2. } else { to.x },
-            y: to.y - UNDER,
+            x: if one_line { (first.x + x) / 2. } else { x },
+            y: y - UNDER,
         })
     }
 
@@ -130,10 +300,32 @@ impl PaperView {
         let (id, zoom) = (arrow.id, self.board.scale());
         let theme = Theme::for_window(window);
         let rect = Rect::around(path)?;
-        let color = match self.board.selected == Some(Object::Arrow(id)) {
-            true => theme.accent,
-            false => theme.text,
-        };
+        let dragged = self.board.dragged_arrow();
+        let selected = self.board.selected == Some(Object::Arrow(id))
+            || dragged.is_some_and(|(dragged, _)| dragged.id == id);
+        let color = if selected { theme.accent } else { theme.text };
+        let ends = path.first().zip(path.last()).filter(|_| selected);
+        let ends = ends.map(|(from, to)| [("arrow-start", *from), ("arrow-end", *to)]);
+        let ends = ends.into_iter().flatten().map(|(name, Point { x, y })| {
+            let (width, height) = (0., 0.);
+            let handle = div()
+                .debug_selector(|| name.into())
+                .absolute()
+                .left(-HANDLE / 2.)
+                .top(-HANDLE / 2.)
+                .size(HANDLE)
+                .rounded_full()
+                .border_2()
+                .border_color(theme.accent)
+                .bg(theme.background);
+            let place = self.board.place(Rect {
+                x,
+                y,
+                width,
+                height,
+            });
+            place.child(handle)
+        });
         let name = arrow.label.clone().unwrap_or_else(|| "Arrow".into());
         let points = path.iter().map(|point| {
             let (x, y) = (point.x - rect.x, point.y - rect.y);
@@ -157,7 +349,8 @@ impl PaperView {
             .aria_label(name)
             .child(line.absolute().inset_0());
         let label = self.draw_label(arrow, path, theme, window, cx);
-        let arrow = div().absolute().inset_0().child(line).children(label);
+        let arrow = div().absolute().inset_0().child(line).children(ends);
+        let arrow = arrow.children(label);
         Some(arrow.into_any_element())
     }
 
@@ -280,10 +473,12 @@ fn paint(points: &[gpui::Point<Pixels>], zoom: f32, color: gpui::Hsla, window: &
 #[cfg(test)]
 mod tests {
     use gpui::{Bounds, Modifiers, TestAppContext, VisualTestContext, point};
-    use project::{Content, Shape, Side};
+    use project::Content;
 
     use super::*;
     use crate::canvas_view::tests::{frame, open_canvas};
+
+    type Place = gpui::Point<Pixels>;
 
     fn drawn(name: String, cx: &mut VisualTestContext) -> Option<Bounds<Pixels>> {
         cx.debug_bounds(name.leak())
@@ -425,5 +620,197 @@ mod tests {
         assert_eq!(arrow(cx), Some(edited));
         cx.simulate_keystrokes("cmd-z cmd-z");
         assert_eq!(arrow(cx), Some(straight));
+    }
+    /// Drags without letting go.
+    fn drag(from: Place, to: Place, cx: &mut VisualTestContext) {
+        let (left, none) = (MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(from, left, none);
+        for part in [0.5, 1.] {
+            cx.simulate_mouse_move(from + (to - from) * part, left, none);
+            frame(cx);
+        }
+        frame(cx);
+    }
+
+    fn release(at: Place, cx: &mut VisualTestContext) {
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        frame(cx);
+    }
+
+    #[gpui::test]
+    fn an_arrow_stays_on_its_sentence_and_follows_its_note(cx: &mut TestAppContext) {
+        let (view, cx) = open_canvas(cx);
+        let none = Modifiers::none();
+        // Room for a note, right of the paper.
+        let area = view.read_with(cx, |v, _| v.board.view.get());
+        let delta = gpui::ScrollDelta::Pixels(point(px(-300.), px(0.)));
+        let position = area.center();
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta,
+            ..Default::default()
+        });
+        frame(cx);
+        let text = cx.debug_bounds("text-29-818").unwrap().center();
+        let add = cx.debug_bounds("Sticky note").unwrap().center();
+        cx.simulate_click(add, none);
+        cx.simulate_click(point(px(500.), text.y - px(100.)), none);
+        cx.simulate_keystrokes("escape a");
+        frame(cx);
+        let work =
+            |cx: &mut VisualTestContext| view.read_with(cx, |v, cx| v.doc.read(cx).work().clone());
+        let note = work(cx).items[0].clone();
+        let note_now = |cx: &mut VisualTestContext| drawn(format!("item-{}", note.id), cx).unwrap();
+
+        // From the note to a sentence, which is highlighted until the button is released.
+        drag(note_now(cx).center() - point(px(60.), px(0.)), text, cx);
+        let snapped = view.read_with(cx, |v, _| v.board.snapped_to().cloned());
+        let snapped = snapped.expect("it's a target");
+        release(text, cx);
+        let before = work(cx);
+        let (side, id) = (Side::Left, before.arrows[0].id);
+        let from = End::Bound(Target::Side {
+            item: note.id,
+            side,
+        });
+        assert_eq!(before.arrows[0].from, from);
+        assert_eq!(before.arrows[0].to, End::Bound(snapped.clone()));
+        let Target::Text { from, to } = snapped else {
+            panic!("{snapped:?} isn't text")
+        };
+        let sentence = view.read_with(cx, |v, _| v.sentence_at((29, 818)));
+        assert_eq!(sentence, Some((from.clone(), to.clone())));
+        assert!(from.offset <= 818 && 818 < to.offset);
+
+        // The path goes from the note's side to the sentence's text.
+        let end = cx
+            .debug_bounds("arrow-end")
+            .expect("it's selected")
+            .center();
+        let mut pieces =
+            (from.offset..to.offset).filter_map(|at| drawn(format!("text-29-{at}"), cx));
+        assert!(pieces.any(|text| text.contains(&end)), "{end:?}");
+        let check = |cx: &mut VisualTestContext| {
+            let (note, line) = (note_now(cx), drawn(format!("arrow-{id}"), cx).unwrap());
+            let start = point(note.left(), note.center().y);
+            for corner in [start, end] {
+                let top = (corner - point(corner.x, line.top())).magnitude();
+                let bottom = (corner - point(corner.x, line.bottom())).magnitude();
+                assert!(
+                    top.min(bottom) < 1.5,
+                    "{corner:?} isn't at an end of {line:?}"
+                );
+            }
+            assert!((line.right() - start.x).abs() < px(1.5));
+            assert!((line.left() - end.x).abs() < px(1.5));
+        };
+        check(cx);
+
+        // While the note is dragged, after that, and at another zoom level.
+        let (from, by) = (note_now(cx).center(), point(px(40.), px(150.)));
+        drag(from, from + by, cx);
+        check(cx);
+        release(from + by, cx);
+        check(cx);
+        let moved = work(cx);
+        assert_eq!(
+            (&moved.arrows, moved.items == before.items),
+            (&before.arrows, false)
+        );
+        view.update(cx, |v, cx| v.zoom_canvas(0.5, Some(end), cx));
+        frame(cx);
+        check(cx);
+
+        // Deleting the note frees that end where it is, and one undo restores both.
+        cx.simulate_keystrokes("backspace");
+        frame(cx);
+        let line = drawn(format!("arrow-{id}"), cx).unwrap();
+        assert!((line.left() - end.x).abs() < px(1.5) && line.size.width > px(20.));
+        let freed = work(cx);
+        let bounds = moved.items[0].bounds;
+        let free = Arrow {
+            from: End::Free(side.middle(bounds)),
+            ..before.arrows[0].clone()
+        };
+        assert_eq!((freed.items.len(), freed.arrows), (0, vec![free]));
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(work(cx), moved);
+    }
+
+    #[gpui::test]
+    fn ends_are_dragged_to_other_targets_and_kept_in_the_limits(cx: &mut TestAppContext) {
+        let (view, cx) = open_canvas(cx);
+        let (item, _) = add(&view, 730., (29, 818), cx);
+        let item_now = drawn(format!("item-{item}"), cx).unwrap();
+        let area = view.read_with(cx, |v, _| v.board.view.get());
+        let state = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, cx| {
+                let doc = v.doc.read(cx);
+                (doc.version(), doc.arrows().last().cloned().unwrap())
+            })
+        };
+        let before = state(cx).0;
+        let (from, to) = (
+            area.origin + point(px(20.), px(100.)),
+            point(px(30.), px(200.)),
+        );
+        // A click doesn't make an arrow. The tool is still on after it.
+        cx.simulate_keystrokes("a");
+        frame(cx);
+        cx.simulate_click(from, Modifiers::none());
+        drag(from, from + to, cx);
+        assert_eq!(state(cx).0, before);
+        release(from + to, cx);
+        let (version, arrow) = state(cx);
+        assert_eq!(version, before + 1);
+        assert!(matches!(
+            (&arrow.from, &arrow.to),
+            (End::Free(_), End::Free(_))
+        ));
+
+        // Near the item, its end snaps to the nearest side.
+        let near = point(item_now.left() - px(5.), item_now.center().y);
+        let end = cx.debug_bounds("arrow-end").unwrap().center();
+        drag(end, near, cx);
+        release(near, cx);
+        let (version, rebound) = state(cx);
+        let (side, to) = (Side::Left, rebound.to.clone());
+        assert_eq!(
+            (version, to),
+            (before + 2, End::Bound(Target::Side { item, side }))
+        );
+        assert_eq!(rebound.from, arrow.from);
+
+        // Its other end can't go to the same place, or outside the limits.
+        let start = cx.debug_bounds("arrow-start").unwrap().center();
+        drag(start, near, cx);
+        release(near, cx);
+        assert_eq!(state(cx), (before + 2, rebound));
+        let far = start - point(px(90_000.), px(0.));
+        drag(start, far, cx);
+        release(far, cx);
+        let End::Free(point) = state(cx).1.from else {
+            panic!("it isn't on anything")
+        };
+        let kept = view.read_with(cx, |v, _| v.board.kept_point(Point { x: -1e6, ..point }));
+        assert_eq!(point, kept);
+    }
+
+    #[gpui::test]
+    fn a_adds_a_note_or_starts_the_arrow_tool(cx: &mut TestAppContext) {
+        let (view, cx) = open_canvas(cx);
+        let state = |view: &gpui::Entity<PaperView>, cx: &mut VisualTestContext| {
+            let select = |v: &mut PaperView, cx: &mut Context<PaperView>| {
+                v.selection = Some(((29, 0), (29, 4)));
+                cx.notify();
+            };
+            view.update(cx, select);
+            cx.simulate_keystrokes("a");
+            let marks = |v: &PaperView, cx: &App| v.doc.read(cx).annotations().len();
+            view.read_with(cx, |v, cx| (v.board.tool, marks(v, cx)))
+        };
+        assert_eq!(state(&view, cx), (Some(Tool::Arrow), 0));
+        cx.simulate_keystrokes("tab");
+        assert_eq!(state(&view, cx), (None, 1));
     }
 }

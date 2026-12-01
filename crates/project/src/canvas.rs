@@ -76,6 +76,19 @@ pub enum Object {
 }
 
 impl Side {
+    /// The side whose middle is the nearest to a point.
+    pub fn nearest(of: Rect, to: Point) -> Self {
+        let others = [Self::Right, Self::Bottom, Self::Left];
+        others.into_iter().fold(Self::Top, |best, side| {
+            let distance = |side: Self| side.middle(of).distance(to);
+            if distance(side) < distance(best) {
+                side
+            } else {
+                best
+            }
+        })
+    }
+
     /// The middle of this side.
     pub fn middle(self, of: Rect) -> Point {
         let Point { x, y } = of.center();

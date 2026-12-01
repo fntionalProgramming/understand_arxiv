@@ -79,6 +79,11 @@ place. On the canvas, the paper is one frame, with your notes and questions next
 Use the bar at its top to put text, sticky notes and images around the paper. After **Text** or
 **Sticky note**, click where it goes. Drag an item to move it, or its corner to resize it.
 
+After **Arrow**, drag from where the arrow starts to what it points at. Over an item, it snaps to
+the middle of a side. Over the paper's text, it snaps to a sentence. Both are highlighted, and the
+arrow stays with them. Anywhere else, its end is free. Click an arrow to drag its ends, and use the
+bar to choose **Straight** or **Elbow**, edit its label or delete it.
+
 You can also drop images on the canvas. They're copied into the project. They can be PNG, JPEG,
 GIF or WebP files up to 20 MB, up to 8,192 pixels on each side and 50 million pixels in total.
 
@@ -88,8 +93,9 @@ GIF or WebP files up to 20 MB, up to 8,192 pixels on each side and 50 million pi
 | Scroll, Space-drag or middle-button drag | Move around |
 | Pinch, Ctrl + scroll, ⌘= / ⌘- / ⌘0 | Zoom, up to 400% and out until everything fits |
 | ⇧1 / ⇧2 | Show everything / what's selected (not on every keyboard layout) |
-| Double-click an item's text, then Esc, ⌘↩ or a click somewhere else | Edit it, then stop |
-| ⌫, or **Delete item** | Delete the selected item (⌘Z brings it back) |
+| A | Draw an arrow |
+| Double-click an item's text or an arrow, then Esc, ⌘↩ or a click somewhere else | Edit its text or label, then stop |
+| ⌫, **Delete item** or **Delete arrow** | Delete what's selected (⌘Z brings it back) |
 
 ### Annotating
 

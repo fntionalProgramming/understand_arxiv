@@ -148,6 +148,14 @@ mod tests {
     }
 
     #[test]
+    fn the_nearest_side_is_the_one_with_the_nearest_middle() {
+        let points = [at(790., 110.), at(950., 140.), at(800., 200.), at(0., 0.)];
+        let sides = points.map(|point| Side::nearest(NOTE, point));
+        assert_eq!(sides, [Side::Top, Side::Right, Side::Bottom, Side::Left]);
+        assert!(NOTE.contains(points[0]) && !NOTE.contains(points[1]));
+    }
+
+    #[test]
     fn elbow_arrows_are_square_and_labels_go_in_the_middle() {
         // To the passage, the way is farther down or farther across.
         let elbow = |side, note| path(&arrow(side, Shape::Elbow), note).unwrap();

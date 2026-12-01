@@ -11,7 +11,6 @@ use gpui::{
 use project::{Camera, Point, Rect, Size};
 
 use crate::{
-    canvas_arrows::passages,
     canvas_view::{BARS_BELOW, MARGIN},
     composer::TextEnd,
     paper_view::{COLUMN_WIDTH, PaperView},
@@ -44,10 +43,13 @@ fn is_note(annotation: &Annotation) -> bool {
 }
 
 impl PaperView {
-    /// The bottom of the line at a place in the text. Until it was drawn, that's the top of its
-    /// row.
+    /// The bottom of the line at a place in the text, once it was drawn.
+    pub fn noted(&self, at: Position) -> Option<Point> {
+        self.board.drawn.spots.borrow().get(&at).copied()
+    }
+
+    /// The same, but until it was drawn, the top of its row.
     pub fn spot(&self, at: Position) -> Option<Point> {
-        let spot = self.board.drawn.spots.borrow().get(&at).copied();
         // The title is the first row, before the blocks.
         let top = || {
             Some(Point {
@@ -55,7 +57,7 @@ impl PaperView {
                 y: self.board.row_top(at.0 + 1)?,
             })
         };
-        spot.or_else(top)
+        self.noted(at).or_else(top)
     }
 
     /// Where the notes and questions are: next to their passage, or else below the one above.
@@ -89,10 +91,10 @@ impl PaperView {
     pub fn spots_to_note(&self, rows: &std::ops::Range<usize>, cx: &App) -> Vec<Position> {
         let known = self.board.drawn.spots.borrow();
         let notes = self.marks_shown(cx).iter().filter(|a| is_note(a));
-        let passages = self.doc.read(cx).arrows().iter().flat_map(passages);
-        let ends = passages.flat_map(|(from, to)| [from, to]);
-        let spots = notes.map(|a| &a.from).chain(ends);
-        let spots = spots.filter_map(|anchor| self.position(anchor));
+        let dragged = self.board.dragged_arrow().map(|(arrow, _)| arrow);
+        let arrows = self.doc.read(cx).arrows().iter().chain(dragged);
+        let ends = arrows.flat_map(|arrow| self.passage_ends(arrow));
+        let spots = notes.filter_map(|a| self.position(&a.from)).chain(ends);
         let new = |at: &Position| rows.contains(&(at.0 + 1)) && !known.contains_key(at);
         spots.filter(new).collect()
     }

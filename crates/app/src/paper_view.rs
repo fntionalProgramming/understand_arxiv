@@ -21,13 +21,15 @@ use gpui::{
     UnderlineStyle, Window, actions, canvas, div, img, list, prelude::*, px, relative,
 };
 use project::{
-    Mode, Object, ProjectDoc, ViewState, Work,
+    Mode, Object, ProjectDoc, Target, ViewState, Work,
     viewport::{self, Axis, Zoom, clamp_scale},
 };
 use store::Paper;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     ask::{self, Asks},
+    canvas_items::Tool,
     canvas_view::{self, Board},
     citations::{Citation, Citations, Cites, Hit, Marker, Seen, Spot, link_node},
     composer::{Composer, TextEnd, text_end},
@@ -677,6 +679,7 @@ actions!(
         Redo,
         ToggleMarks,
         AddNote,
+        ArrowTool,
         AskClaude,
         ToggleNotes,
         ToggleShortcuts,
@@ -714,6 +717,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
         "Double-click, then Esc",
         "Edit a text on the canvas, then stop",
     ),
+    ("A on the canvas", "Draw an arrow"),
     ("⇧1 / ⇧2", "Show all of the canvas / what's selected on it"),
     ("Esc", "Stop the tool, then clear the selection"),
 ];
@@ -756,6 +760,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", ToggleMode, paper),
         // The Mac and the browser send ⇧1 and ⇧2 as what they type, which depends on the layout.
         KeyBinding::new("!", FitAll, canvas),
+        // Later bindings win, so here it doesn't add a note.
+        KeyBinding::new("a", ArrowTool, canvas),
         KeyBinding::new("shift-1", FitAll, canvas),
         KeyBinding::new("@", FitSelection, canvas),
         KeyBinding::new("\"", FitSelection, canvas),
@@ -819,6 +825,23 @@ fn word_bounds(text: &str, at: usize) -> Option<(usize, usize)> {
         .unwrap_or(at);
     let end = (at..chars.len()).take_while(|&i| is_word(i)).last()? + 1;
     Some((start, end))
+}
+
+/// The sentence around a char offset, or the last one if it's at the end, without the space
+/// around it. Some abbreviations before a capital letter (as in "et al. Deep") end one too early.
+fn sentence_bounds(text: &str, at: usize) -> Option<(usize, usize)> {
+    let mut end = 0;
+    let sentences = text.split_sentence_bounds().map(|sentence| {
+        let start = end;
+        end += sentence.chars().count();
+        (start, end, sentence)
+    });
+    let (start, end, sentence) = sentences.take_while(|s| s.0 <= at).last()?;
+    let spaces =
+        |chars: &mut dyn Iterator<Item = char>| chars.take_while(|c| c.is_whitespace()).count();
+    let start = start + spaces(&mut sentence.chars());
+    let end = end - spaces(&mut sentence.chars().rev());
+    (start < end).then_some((start, end))
 }
 
 const NOTES_WIDTH: f32 = 280.;
@@ -1323,6 +1346,10 @@ impl PaperView {
 
     /// The text position under a mouse press, if the press is on selectable text.
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.board.is_ready() && self.board.tool == Some(Tool::Arrow) {
+            let at = self.pointer.take();
+            return self.start_arrow(event.position, at, window, cx);
+        }
         window.focus(&self.focus, cx);
         self.board.selected = None;
         let jump = self
@@ -1351,6 +1378,9 @@ impl PaperView {
 
     fn drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let over = self.pointer.take();
+        if self.drag_arrow(event.position, over, cx) {
+            return;
+        }
         // A button held that went down elsewhere (a toolbar, a panel) is a drag too.
         let dragging = self.drag_button.is_some() || event.pressed_button.is_some();
         self.cites.moved(event.position, dragging, window, cx);
@@ -1412,6 +1442,12 @@ impl PaperView {
     fn word_at(&self, (block, at): Position) -> Option<(Position, Position)> {
         let (start, end) = word_bounds(self.texts.get(block)?, at)?;
         Some(((block, start), (block, end)))
+    }
+
+    /// The sentence around a position, as two anchors.
+    pub(crate) fn sentence_at(&self, (block, at): Position) -> Option<(Anchor, Anchor)> {
+        let (start, end) = sentence_bounds(self.texts.get(block)?, at)?;
+        Some((self.anchor((block, start))?, self.anchor((block, end))?))
     }
 
     /// The selected text, blocks separated by blank lines.
@@ -1482,8 +1518,10 @@ impl PaperView {
 
     /// What the toolbar says to do next, for where the reader is.
     fn hint(&self) -> &'static str {
-        if self.board.is_open() && self.board.tool.is_some() {
-            return "Click where it goes · Esc to stop";
+        match self.board.tool.filter(|_| self.board.is_open()) {
+            Some(Tool::Arrow) => return "Drag from the start to what it points at · Esc to stop",
+            Some(_) => return "Click where it goes · Esc to stop",
+            None => {}
         }
         match self.board.selected.filter(|_| self.board.is_open()) {
             Some(Object::Arrow(_)) => return "Drag an end to move it · Double-click for a label",
@@ -1665,19 +1703,25 @@ impl PaperView {
         if self.show_marks { marks } else { &[] }
     }
 
-    /// Every mark to draw this frame, as positions and a style; the selection last, on top.
+    /// Every mark to draw this frame, as positions and a style. The selection and the passage
+    /// that an arrow is dragged to are last, on top.
     fn spans(&self, theme: Theme, cx: &App) -> Vec<(Position, Position, HighlightStyle)> {
         let marks = self.marks_shown(cx).iter().filter_map(|a| {
             let style = mark_style(a, self.selected == Some(a.id));
             Some((self.position(&a.from)?, self.position(&a.to)?, style))
         });
         let mut spans: Vec<_> = marks.collect();
+        let chosen = HighlightStyle {
+            background_color: Some(theme.accent.opacity(0.3)),
+            ..Default::default()
+        };
         if let Some((from, to)) = self.selection {
-            let style = HighlightStyle {
-                background_color: Some(theme.accent.opacity(0.3)),
-                ..Default::default()
-            };
-            spans.push((from, to, style));
+            spans.push((from, to, chosen));
+        }
+        if let Some(Target::Text { from, to }) = self.board.snapped_to()
+            && let Some((from, to)) = self.position(from).zip(self.position(to))
+        {
+            spans.push((from, to, chosen));
         }
         spans
     }
@@ -1981,6 +2025,11 @@ impl Render for PaperView {
             }))
             .on_action(cx.listener(Self::fit_all))
             .on_action(cx.listener(Self::fit_selection))
+            .on_action(cx.listener(|view, _: &ArrowTool, _, cx| {
+                if view.board.is_ready() {
+                    view.toggle_canvas_tool(Tool::Arrow, cx);
+                }
+            }))
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::copy_selection))
             .on_action(cx.listener(Self::clear_selection))
@@ -3115,6 +3164,25 @@ pub mod tests {
         assert_eq!(out[1].1.background_color, Some(gpui::red()));
         assert_eq!(out[2].1.font_style, None);
         assert_eq!(overlay(&[(2..6, italic)], &[]), [(2..6, italic)]);
+    }
+
+    #[test]
+    fn a_sentence_has_no_space_around_it() {
+        let text = " Ünlike it, 0.5 (Fig. 3) is shown. Two?  Three";
+        let found = |at| {
+            let (start, end) = sentence_bounds(text, at).unwrap();
+            text.chars()
+                .skip(start)
+                .take(end - start)
+                .collect::<String>()
+        };
+        assert_eq!(found(20), "Ünlike it, 0.5 (Fig. 3) is shown.");
+        assert_eq!(
+            [found(36), found(42), found(99)],
+            ["Two?", "Three", "Three"]
+        );
+        assert_eq!(sentence_bounds("", 0), None);
+        assert_eq!(sentence_bounds("  ", 1), None);
     }
 
     #[test]
