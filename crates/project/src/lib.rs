@@ -5,11 +5,13 @@
 //! The files refuse fields they don't know, so data from a newer app version counts as unreadable
 //! instead of losing what this version doesn't understand.
 
+mod arrows;
 mod canvas;
 mod doc;
 mod geometry;
 pub mod viewport;
 
+pub use arrows::{hits, midpoint};
 pub use canvas::{Arrow, Content, End, Item, Object, Shape, Side, Target};
 pub use doc::ProjectDoc;
 pub use geometry::{Point, Rect, Size};
