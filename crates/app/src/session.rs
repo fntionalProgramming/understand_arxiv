@@ -326,8 +326,9 @@ impl Drop for Running {
     }
 }
 
-/// Starts a program that gets this input and no terminal. A program that writes more than
-/// [`LIMIT`] is stopped. Each pipe has its own thread, so none can hold up another.
+/// Starts a program that gets this input and no terminal. Each pipe has its own thread, so none
+/// can hold up another. At [`LIMIT`], the pipe is closed, so writing more to it fails instead of
+/// waiting. If it's the normal output, the program is also stopped.
 pub fn run(mut command: Command, input: String) -> io::Result<Running> {
     let (stdin, stdout, stderr) = (Stdio::piped(), Stdio::piped(), Stdio::piped());
     command.stdin(stdin).stdout(stdout).stderr(stderr);
@@ -495,6 +496,11 @@ pub mod tests {
         let output = block_on(program.output.recv()).unwrap();
         assert_eq!(output.text.len() as u64, LIMIT);
         assert_ne!(output.code, 0);
+        // The normal output stays open meanwhile.
+        let dir = fake("run", "yes >&2; exit 4");
+        let program = run(&dir, String::new());
+        let output = block_on(program.output.recv()).unwrap();
+        assert_eq!((output.code, output.errors.len() as u64), (4, LIMIT));
         fs::remove_dir_all(dir).unwrap();
     }
 
