@@ -109,6 +109,12 @@ impl Terminal {
         }
     }
 
+    /// Stops Claude Code without waiting for it, because the project closes.
+    pub fn stop(&mut self) {
+        self.running = None;
+        self.session = None;
+    }
+
     fn start(&mut self, prompt: Option<String>, window: &Window, cx: &mut Context<Self>) {
         let palette = palette(Theme::for_window(window));
         self.status = Status::Starting;

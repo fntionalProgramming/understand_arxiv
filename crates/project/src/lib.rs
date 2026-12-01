@@ -47,8 +47,10 @@ pub struct ViewState {
     pub offset: f32,
     pub contents_open: bool,
     pub notes_open: bool,
+    /// Not used when the project opens again, because opening the panel starts Claude Code.
     pub panel_open: bool,
-    pub panel_height: f32,
+    /// `None` until the user changes it.
+    pub panel_height: Option<f32>,
 }
 
 impl Default for ViewState {
@@ -60,7 +62,7 @@ impl Default for ViewState {
             contents_open: true,
             notes_open: false,
             panel_open: false,
-            panel_height: 200.,
+            panel_height: None,
         }
     }
 }

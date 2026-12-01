@@ -16,11 +16,10 @@ mod perf;
 mod reader;
 mod saving;
 #[cfg(not(target_family = "wasm"))]
-#[allow(dead_code)] // Until the panel uses it.
+#[allow(dead_code)] // Until quitting stops the sessions.
 mod session;
 mod system;
-#[cfg(not(target_family = "wasm"))]
-#[allow(dead_code)] // Until the panel uses it.
+#[cfg_attr(target_family = "wasm", path = "terminal_web.rs")]
 mod terminal;
 #[cfg(not(target_family = "wasm"))]
 mod terminal_grid;
@@ -80,12 +79,14 @@ fn bind_keys(cx: &mut App) {
     text_field::bind_keys(cx);
     home_view::bind_keys(cx);
     paper_view::bind_keys(cx);
+    #[cfg(not(target_family = "wasm"))]
+    terminal::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("cmd-[", Back, None),
         KeyBinding::new("cmd-n", NewProject, None),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-s", Save, None),
-        KeyBinding::new("cmd-j", TogglePanel, None),
+        KeyBinding::new("ctrl-`", TogglePanel, None),
         KeyBinding::new("cmd-\\", ToggleContents, None),
         KeyBinding::new("cmd-=", ZoomIn, None),
         KeyBinding::new("cmd-+", ZoomIn, None),

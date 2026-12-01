@@ -6,8 +6,8 @@ use web_time::Instant;
 
 use arxiv::{ArxivId, Client};
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseMoveEvent,
-    Pixels, Role, SharedString, Subscription, Task, Window, actions, div, prelude::*, px,
+    App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, Role,
+    SharedString, Subscription, Task, Window, actions, div, prelude::*, px, relative,
 };
 use project::ViewState;
 use store::Store;
@@ -20,6 +20,7 @@ use crate::{
     perf,
     saving::{Closing, OpenProject, Status},
     system,
+    terminal::Terminal,
     theme::Theme,
     tokio_bridge,
 };
@@ -44,7 +45,10 @@ actions!(
     ]
 );
 
-const PANEL_MIN_HEIGHT: f32 = 80.;
+const PANEL_MIN_HEIGHT: Pixels = px(120.);
+/// Parts of the window's height.
+const PANEL_MAX_HEIGHT: f32 = 0.85;
+const PANEL_DEFAULT_HEIGHT: f32 = 0.3;
 
 /// What the window shows. Canvas (the whiteboard) is designed for but not built in Phase 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,12 +119,15 @@ pub struct Reader {
     /// The open paper's formulas, rendered again when the zoom or the light/dark appearance
     /// changes.
     formula_list: Arc<Vec<paper_view::FormulaRef>>,
-    /// The bottom panel, reserved for the prompt terminal (an empty placeholder in Phase 1).
-    panel_open: bool,
+    /// The bottom panel's content, for the open project.
+    terminal: Option<Entity<Terminal>>,
+    /// The space below the paper, set when the panel opens; `None` while it's closed. Resizing
+    /// the panel doesn't change it, so the paper stays as it is.
+    reserved: Option<Pixels>,
+    /// The height the user chose for the panel.
+    panel_height: Option<Pixels>,
     /// The contents panel.
     contents_open: bool,
-    panel_height: Pixels,
-    resizing_panel: bool,
     _appearance: Subscription,
     _activation: Subscription,
     /// The page's requests (browser build).
@@ -155,10 +162,10 @@ impl Reader {
             figures: None,
             math: None,
             formula_list: Arc::default(),
-            panel_open: false,
+            terminal: None,
+            reserved: None,
+            panel_height: None,
             contents_open: true,
-            panel_height: px(200.),
-            resizing_panel: false,
             // Light/dark follows the system, live.
             _appearance: cx.observe_window_appearance(window, |this, window, cx| {
                 // Formulas are pictures in the text colour, so they're drawn again.
@@ -283,9 +290,11 @@ impl Reader {
                         let items_for_math = items.clone();
                         let left = project.view.clone();
                         this.contents_open = left.contents_open;
-                        this.panel_open = left.panel_open;
-                        this.set_panel_height(px(left.panel_height), window);
+                        this.panel_height = left.panel_height.map(px);
                         let project_id = project.id.clone();
+                        let (store_too, id) = (this.store.clone(), project.id.clone());
+                        let resume = project.info.claude_started;
+                        this.terminal = Some(cx.new(|cx| Terminal::new(store_too, id, resume, cx)));
                         let project =
                             cx.new(|cx| OpenProject::new(project, this.store.clone(), cx));
                         let doc = project.read(cx).doc().clone();
@@ -354,8 +363,8 @@ impl Reader {
     fn keep_view(&self, cx: &mut Context<Self>) {
         if let (Some(project), Some(view)) = (&self.project, self.paper()) {
             let state = ViewState {
-                panel_open: self.panel_open,
-                panel_height: self.panel_height.into(),
+                panel_open: self.reserved.is_some(),
+                panel_height: self.panel_height.map(f32::from),
                 ..view.read(cx).view_state()
             };
             project.update(cx, |project, cx| project.set_view(state, cx));
@@ -383,6 +392,7 @@ impl Reader {
         self.keep_view(cx);
         let project = self.project.as_ref();
         if project.is_none_or(|p| p.read(cx).closing(cx) == Closing::Ready) {
+            self.stop_terminal(cx);
             return true;
         }
         self.leave(Next::CloseWindow, window, cx);
@@ -423,6 +433,7 @@ impl Reader {
         };
         self.project = None;
         self._project_changed = None;
+        self.stop_terminal(cx);
         self.hold_quits(cx);
         match next {
             Next::Home => self.show_home(window, cx),
@@ -907,51 +918,71 @@ impl Reader {
         ));
     }
 
-    fn bottom_panel(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Opens the panel, if a project is open, and starts Claude Code. Otherwise nothing does.
+    pub fn open_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(terminal) = self.terminal.clone() else {
+            return;
+        };
+        let height = self.panel_height(window);
+        self.reserved.get_or_insert(height);
+        terminal.update(cx, |terminal, cx| terminal.open(None, window, cx));
+        window.focus(&terminal.focus_handle(cx), cx);
+        self.keep_view(cx);
+        cx.notify();
+    }
+
+    /// The panel's button, or ⌃`. Claude Code keeps running while the panel is closed.
+    fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reserved.is_none() {
+            return self.open_panel(window, cx);
+        }
+        self.reserved = None;
+        if let Some(paper) = self.paper() {
+            window.focus(&paper.focus_handle(cx), cx);
+        }
+        self.keep_view(cx);
+        cx.notify();
+    }
+
+    /// Closes the panel and stops Claude Code, because the project closes.
+    fn stop_terminal(&mut self, cx: &mut Context<Self>) {
+        self.reserved = None;
+        if let Some(terminal) = self.terminal.take() {
+            terminal.update(cx, |terminal, _| terminal.stop());
+        }
+    }
+
+    fn panel_height(&self, window: &Window) -> Pixels {
+        let full = window.viewport_size().height;
+        let height = self.panel_height.unwrap_or(full * PANEL_DEFAULT_HEIGHT);
+        height.min(full * PANEL_MAX_HEIGHT).max(PANEL_MIN_HEIGHT)
+    }
+
+    /// Over the paper, not next to it.
+    fn bottom_panel(
+        &self,
+        terminal: Entity<Terminal>,
+        theme: Theme,
+        window: &Window,
+    ) -> impl IntoElement + use<> {
         div()
-            .h(self.panel_height)
-            .flex_none()
+            .id("panel")
+            .debug_selector(|| "panel".into())
+            .role(Role::Region)
+            .aria_label("Claude Code")
+            .occlude()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .h(self.panel_height(window))
             .flex()
             .flex_col()
             .bg(theme.surface)
             .border_t_1()
             .border_color(theme.divider)
-            .child(
-                // Drag handle: a thin strip along the top edge.
-                div().h(px(5.)).w_full().cursor_row_resize().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, _| this.resizing_panel = true),
-                ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(theme.muted)
-                    .child("Prompt terminal: coming in a later phase"),
-            )
-    }
-
-    fn resize_panel(
-        &mut self,
-        event: &MouseMoveEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.resizing_panel {
-            return;
-        }
-        let height = window.viewport_size().height - event.position.y;
-        self.set_panel_height(height, window);
-        cx.notify();
-    }
-
-    fn set_panel_height(&mut self, height: Pixels, window: &Window) {
-        let max = (window.viewport_size().height * 0.8).max(px(PANEL_MIN_HEIGHT));
-        self.panel_height = height.clamp(px(PANEL_MIN_HEIGHT), max);
+            .shadow_lg()
+            .child(div().flex_1().min_h_0().pt_2().child(terminal))
     }
 }
 
@@ -970,11 +1001,9 @@ impl Render for Reader {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::back))
             .on_action(cx.listener(Self::new_project))
-            .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
-                this.panel_open = !this.panel_open;
-                this.keep_view(cx);
-                cx.notify();
-            }))
+            .on_action(
+                cx.listener(|this, _: &TogglePanel, window, cx| this.toggle_panel(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &Save, _, cx| this.save(cx)))
             .on_action(cx.listener(|this, _: &ToggleContents, _, cx| this.toggle_contents(cx)))
             .on_action(cx.listener(|this, _: &ZoomIn, window, cx| this.zoom(Some(0.1), window, cx)))
@@ -988,17 +1017,9 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &PageUp, _, cx| this.scroll(Scroll::Page(-1.), cx)))
             .on_action(cx.listener(|this, _: &Top, _, cx| this.scroll(Scroll::Top, cx)))
             .on_action(cx.listener(|this, _: &Bottom, _, cx| this.scroll(Scroll::Bottom, cx)))
-            .on_mouse_move(cx.listener(Self::resize_panel))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if std::mem::take(&mut this.resizing_panel) {
-                        this.keep_view(cx);
-                    }
-                }),
-            )
             .on_key_down(cx.listener(Self::key_down))
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(theme.background)
@@ -1011,9 +1032,14 @@ impl Render for Reader {
                 // Canvas mode will zoom out to the whiteboard; until then it shows the paper.
                 Mode::Focus | Mode::Canvas => self.body(theme),
             })
-            .when(self.panel_open, |root| {
-                root.child(self.bottom_panel(theme, cx))
-            })
+            .children(self.reserved.map(|height| {
+                let most = relative(PANEL_MAX_HEIGHT);
+                div().flex_none().h(height).max_h(most)
+            }))
+            .children(
+                (self.reserved.and(self.terminal.clone()))
+                    .map(|terminal| self.bottom_panel(terminal, theme, window)),
+            )
     }
 }
 
@@ -1454,5 +1480,39 @@ mod tests {
         cx.run_until_parked();
         assert!(shown(cx));
         assert!(reader.read_with(cx, |reader, _| reader.contents_open));
+    }
+
+    #[gpui::test]
+    fn the_panel_opens_only_for_the_user_at_its_last_height(cx: &mut TestAppContext) {
+        let store = crate::home::tests::store_with(1, "reader-panel");
+        let view = ViewState {
+            panel_open: true,
+            panel_height: Some(333.),
+            ..ViewState::default()
+        };
+        let id = "2402.99999v1-1";
+        crate::tokio_bridge::block_on(store.write_view(id, &view)).unwrap();
+        let (reader, cx) = at_home(store.clone(), cx);
+        cx.update(|_, cx| crate::bind_keys(cx));
+        let height = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            Some(cx.debug_bounds("panel")?.size.height)
+        };
+        cx.simulate_keystrokes("ctrl-`");
+        assert_eq!(height(cx), None, "there's none on Home");
+        cx.simulate_keystrokes("enter");
+        wait_until(&reader, cx, |r, _| r.paper().is_some());
+        assert_eq!(height(cx), None);
+        cx.simulate_keystrokes("ctrl-`");
+        assert_eq!(height(cx), Some(px(333.)));
+        cx.simulate_keystrokes("ctrl-`");
+        assert_eq!(height(cx), None);
+        cx.simulate_keystrokes("ctrl-`");
+        assert_eq!(height(cx), Some(px(333.)));
+        click("Home", cx);
+        wait_until(&reader, cx, |r, cx| r.home.read(cx).cards().len() == 1);
+        assert_eq!(height(cx), None);
+        // The project's size may still be on its way there.
+        let _ = std::fs::remove_dir_all(store.cache().root());
     }
 }
