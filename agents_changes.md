@@ -423,3 +423,11 @@ Agents and branches (all start from `try/math`):
 - Leaving the canvas only changes the mode, and `restore` puts the reading view back. `Held::above` is a plain part again. `formula_zoom` is the zoom that formulas are rendered for, or `None` on the canvas below 30 %.
 - Choices: K14 (changed) and K26 to K32 in `decisions.md`. No crates or features were added.
 - Not verified: the app on screen with a real mouse, and anything in a browser. Two offscreen screenshots with the Mac's fonts look right. The benchmark's numbers and limits are in K32.
+
+## coder · try/phase-3 · fixes after the Phase 3 review (round 1)
+- Tab is bound once, for `Reader` and `PaperView`, but not in text fields, the composer or the terminal. `PaperView` handles it first, if it has the keyboard, and `Reader` handles it anywhere else. A press anywhere in `PaperView` gives it the keyboard, unless something that was pressed took it or covers it.
+- Use `select_mark` to select a mark. It also clears the canvas's selection.
+- `OpenProject` emits `Reloaded` after it reads the work from disk again, and `PaperView::reloaded` ends what was being written or dragged.
+- `check_image` looks at every valid size header in a JPEG, not just the first one. `free_images` runs when a project closes.
+- Choices: P15, K22 and K23 (changed) and K33 in `decisions.md`. No crates or features were added.
+- Not verified: the app on screen, and anything in a browser. Offscreen screenshots show the shortcut sheet in both views.
