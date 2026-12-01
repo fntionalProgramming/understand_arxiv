@@ -53,6 +53,19 @@ pub fn excludes(project: &Path, home: &Path) -> Vec<String> {
         .collect()
 }
 
+/// What Claude Code is asked when it starts: first for a summary, if it's the project's first
+/// start, because it doesn't speak first. Then the user's question, if there's one.
+pub fn first_prompt(first: bool, question: Option<String>) -> Option<String> {
+    let summary = "Give a 5-line summary of the paper, with its title, and of my notes and past \
+                   questions.";
+    let prompts: Vec<_> = first
+        .then(|| summary.to_string())
+        .into_iter()
+        .chain(question)
+        .collect();
+    (!prompts.is_empty()).then(|| prompts.join("\n\n"))
+}
+
 /// How to start a session in a project. `resume` goes on with its last conversation, and `prompt`
 /// is what Claude Code is asked first. The program also gets the folders it was looked for in,
 /// because it may need other programs from them.

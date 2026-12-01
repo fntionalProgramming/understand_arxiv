@@ -20,6 +20,7 @@ use store::Store;
 
 use crate::{
     claude,
+    saving::Texts,
     session::{Palette, Session, Size},
     system, terminal_grid, terminal_keys,
     theme::Theme,
@@ -52,6 +53,7 @@ pub struct Terminal {
     store: Arc<Store>,
     /// The project's id.
     project: String,
+    texts: Texts,
     /// Where `claude` is looked for.
     folders: Vec<PathBuf>,
     /// Whether the next start goes on with the last conversation.
@@ -89,6 +91,7 @@ impl Terminal {
             focus: cx.focus_handle(),
             store,
             project,
+            texts: Texts::default(),
             folders: claude::search_path(),
             resume,
             status: Status::Idle,
@@ -99,6 +102,11 @@ impl Terminal {
             selecting: false,
             scrolled: 0.,
         }
+    }
+
+    pub fn with_texts(mut self, texts: Texts) -> Self {
+        self.texts = texts;
+        self
     }
 
     /// Starts Claude Code, unless it has been started before. `prompt` is what it's asked first.
@@ -121,10 +129,20 @@ impl Terminal {
         self.session = None;
         let resume = self.resume;
         let (store, project) = (self.store.clone(), self.project.clone());
-        let folders = self.folders.clone();
+        let (folders, texts) = (self.folders.clone(), self.texts.clone());
         let start = cx.background_spawn(async move {
+            // Without these files, it only knows less.
+            if let Err(e) = store.write_instructions(&project).await {
+                eprintln!("the instructions for Claude Code weren't written: {e}");
+            }
+            if let Err(e) = store.write_notes(&project, &texts).await {
+                eprintln!("the notes for Claude Code weren't updated: {e}");
+            }
             let program = claude::find(&folders)?;
             let folder = store.project_folder(&project);
+            let opened = store.read_project(&project).await;
+            let first = opened.is_ok_and(|project| !project.info.claude_started);
+            let prompt = claude::first_prompt(first, prompt);
             let prompt = prompt.as_deref();
             let command = claude::command(&program, &folders, &folder, resume, prompt);
             // Drawing it gives it its real size.
@@ -528,7 +546,7 @@ pub mod tests {
 
     #[gpui::test]
     fn the_exit_code_comes_with_a_restart_without_the_old_conversation(cx: &mut TestAppContext) {
-        let script = "case \"$*\" in *--continue) exit 7;; esac; printf hello; exit 3";
+        let script = "case \"$*\" in *--continue*) exit 7;; esac; printf hello; exit 3";
         let (terminal, folder, cx) = running(script, "terminal-exit", cx);
         let exited = |terminal: &Terminal, code| {
             let expected = format!("Claude Code exited with code {code}");
@@ -544,6 +562,27 @@ pub mod tests {
             assert!(project.info.claude_started);
             std::fs::remove_dir_all(terminal.store.cache().root()).unwrap();
         });
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[gpui::test]
+    fn only_the_first_start_asks_for_a_summary(cx: &mut TestAppContext) {
+        // It needs the files as soon as it starts.
+        let script = "cat CLAUDE.md notes.md qa-history.md >&2 || exit 9; echo; echo \"[$5]\"";
+        let (terminal, folder, cx) = running(script, "terminal-first", cx);
+        let ended = |terminal: &Terminal| matches!(&terminal.status, Status::Exited(_));
+        wait_until(&terminal, cx, ended);
+        let first = terminal.read_with(cx, |terminal, _| shown(terminal));
+        assert!(first.contains("- Title: `Saved`"), "{first}");
+        assert!(first.contains("- The paper's text: `papers/2402.99999v1.md`"));
+        assert!(first.contains("# Notes and highlights") && first.contains("# Questions"));
+        assert!(first.contains("[Give a 5-line summary of the paper, with its title,"));
+        click("Restart", cx);
+        wait_until(&terminal, cx, |terminal| {
+            ended(terminal) && shown(terminal).contains("[]")
+        });
+        let cache = terminal.read_with(cx, |terminal, _| terminal.store.cache().root().to_owned());
+        std::fs::remove_dir_all(cache).unwrap();
         std::fs::remove_dir_all(folder).unwrap();
     }
 

@@ -5,6 +5,8 @@ use std::sync::Arc;
 use gpui::{App, Context, FocusHandle, Focusable, Role, Window, div, prelude::*};
 use store::Store;
 
+use crate::saving::Texts;
+
 const MESSAGE: &str = "Claude Code needs the Mac app";
 
 pub struct Terminal {
@@ -15,6 +17,10 @@ impl Terminal {
     pub fn new(_: Arc<Store>, _: String, _: bool, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         Self { focus }
+    }
+
+    pub fn with_texts(self, _: Texts) -> Self {
+        self
     }
 
     pub fn open(&mut self, _: Option<String>, _: &Window, _: &mut Context<Self>) {}

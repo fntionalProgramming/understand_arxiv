@@ -303,7 +303,9 @@ impl Reader {
                         let (store_too, id) = (this.store.clone(), project.id.clone());
                         let resume = project.info.claude_started;
                         let texts = Arc::new(paper_view::block_texts(&paper));
-                        this.terminal = Some(cx.new(|cx| Terminal::new(store_too, id, resume, cx)));
+                        this.terminal = Some(cx.new(|cx| {
+                            Terminal::new(store_too, id, resume, cx).with_texts(texts.clone())
+                        }));
                         let project = cx.new(|cx| {
                             OpenProject::new(project, this.store.clone(), cx)
                                 .with_texts(texts.clone())
