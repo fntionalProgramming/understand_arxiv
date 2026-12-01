@@ -299,11 +299,14 @@ impl OpenProject {
             let result = job.await;
             this.update(cx, |this, cx| {
                 this.running = None;
-                this.saving = false;
+                let saved = std::mem::take(&mut this.saving);
                 match result {
                     Ok(value) => {
-                        this.failures = 0;
                         done(this, value, cx);
+                        // A check that worked doesn't mean that saving works again.
+                        if saved || !this.doc.read(cx).is_dirty() {
+                            this.failures = 0;
+                        }
                         this.next(cx);
                     }
                     Err(e) => {
@@ -540,6 +543,20 @@ pub mod tests {
         cx.run_until_parked();
         assert_eq!(status(&project, cx), Status::Saved);
         assert_eq!(counts(&project, cx), (1, 1));
+        fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_failed_save_is_still_shown_after_a_check(cx: &mut TestAppContext) {
+        let (store, project) = new_project("failed-check");
+        block_saves(&store, &project.id);
+        let project = cx.new(|cx| OpenProject::new(project, store.clone(), cx));
+        edit(&project, cx);
+        wait(cx, 1);
+        assert_eq!(status(&project, cx), Status::Failed);
+        project.update(cx, OpenProject::check_disk);
+        cx.run_until_parked();
+        assert_eq!(status(&project, cx), Status::Failed);
         fs::remove_dir_all(store.cache().root()).unwrap();
     }
 }
