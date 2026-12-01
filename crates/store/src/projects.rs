@@ -8,6 +8,7 @@
 //! projects/<id>/CLAUDE.md          what Claude Code reads (see `context.rs`), and:
 //! projects/<id>/notes.md           the marks and notes
 //! projects/<id>/qa-history.md      the questions and answers
+//! projects/<id>/assets/<number>    the images on the canvas (see `images.rs`)
 //! projects/<id>/papers/…           its own copy of the paper, laid out like papers/
 //! ```
 //!

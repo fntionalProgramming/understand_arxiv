@@ -11,6 +11,7 @@
 
 mod cache;
 mod context;
+mod images;
 mod markdown;
 mod projects;
 mod read;
@@ -22,6 +23,7 @@ use document::Document;
 
 pub use cache::Cache;
 pub use context::quoted;
+pub use images::{ImageError, ImageKind, MOST_BYTES, check_image};
 pub use markdown::{FORMAT_VERSION, to_markdown};
 pub use projects::{Project, Trashed, WorkStamp, work_to_json};
 pub use read::{FormatError, from_markdown};
