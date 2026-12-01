@@ -154,7 +154,12 @@ impl Home {
                 kind: Kind::Rename(renaming),
                 name,
                 ..
-            }) if *renaming == id => text_field::boxed(name, false, window, cx).into_any_element(),
+            }) if *renaming == id => div()
+                .debug_selector(|| "rename".into())
+                // A click in the name isn't a click on the card.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(text_field::boxed(name, false, window, cx))
+                .into_any_element(),
             _ => div()
                 .truncate()
                 .font_weight(FontWeight::MEDIUM)

@@ -1329,6 +1329,22 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_click_in_the_name_being_edited_keeps_editing(cx: &mut TestAppContext) {
+        let store = crate::home::tests::store_with(1, "reader-rename");
+        let (reader, cx) = at_home(store.clone(), cx);
+        cx.simulate_keystrokes("shift-f10");
+        click("Rename", cx);
+        cx.simulate_input(" again");
+        click("rename", cx);
+        reader.read_with(cx, |r, cx| {
+            assert!(matches!(r.view, View::Home));
+            let form = r.home.read(cx).form().expect("the name is still edited");
+            assert_eq!(form.name.read(cx).text(), "Saved again");
+        });
+        std::fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[gpui::test]
     fn after_a_save_the_card_has_the_new_size(cx: &mut TestAppContext) {
         let (reader, store, id, cx) = with_edited_project("reader-size", cx);
         let size = || crate::tokio_bridge::block_on(store.read_project(&id)).map(|p| p.info.size);
