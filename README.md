@@ -44,6 +44,9 @@ Any of these forms work: `https://arxiv.org/abs/2402.08954`, `…/abs/2402.08954
 Only papers with an arXiv HTML version can be shown (most papers since December 2023, and many
 older ones). For the rest, the app shows an error.
 
+Zooming never moves the line breaks. Each project opens at the zoom level it was closed at. In the
+browser, the zoom keys zoom the page on Home and in dialogs, and the paper otherwise.
+
 A contents panel left of the paper lists its sections, marks the one you are reading, and jumps to
 a section when you click it. Figures are drawn on a white card, so dark line art stays readable in
 dark mode.
@@ -60,7 +63,9 @@ dark mode.
 | Space, Shift-Space, PageDown, PageUp | Scroll by a page |
 | ↓ / ↑ | Scroll by a line |
 | ⌘↓ / ⌘↑, End / Home | Jump to the end / top |
-| ⌘= / ⌘- / ⌘0 | Bigger / smaller / default text |
+| ⌘= / ⌘- / ⌘0 | Zoom in / zoom out / back to 100% (so does a click on the zoom % in the bar) |
+| Pinch, or Ctrl + scroll, over the paper | Zoom around the pointer, from 25 to 400% |
+| Scroll sideways | Move across the paper when it's wider than the window |
 | ⌘\\, or Hide / Show contents | Hide or show the table of contents (click an entry to go there) |
 | ⌃` (control-backtick), or the panel button | Open or close the Claude Code panel |
 | ⌘S | Save now |
