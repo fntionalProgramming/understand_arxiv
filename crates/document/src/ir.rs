@@ -140,7 +140,8 @@ pub enum Span {
 }
 
 /// A text position: `offset` counts chars into the block's [`Block::plain_text`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Anchor {
     pub block: String,
     pub offset: usize,

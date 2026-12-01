@@ -6,4 +6,5 @@ publish.workspace = true
 
 [dependencies]
 scraper.workspace = true
+serde.workspace = true
 thiserror.workspace = true
