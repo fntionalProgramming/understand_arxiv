@@ -21,7 +21,7 @@ use alacritty_terminal::{
     event::{Event, EventListener},
     grid::Dimensions,
     sync::FairMutex,
-    term::{Config, Osc52},
+    term::{Config, Osc52, TermMode},
     vte::ansi::Processor,
 };
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -168,12 +168,29 @@ impl Session {
         self.input.send(bytes.into()).ok(); // It fails once the program has ended.
     }
 
+    /// Pastes text. The program gets it as one paste if it has asked for that, and nothing in the
+    /// text can end the paste early.
+    pub fn paste(&self, text: &str) {
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        self.write(paste(text, bracketed));
+    }
+
     pub fn resize(&mut self, size: Size) {
         if size != self.size {
             self.size = size;
             self.term.lock().resize(size);
             self.master.resize(size.into()).ok(); // It fails once the program has ended.
         }
+    }
+}
+
+fn paste(text: &str, bracketed: bool) -> String {
+    let allowed = |c: &char| !c.is_control() || matches!(c, '\n' | '\t');
+    let text: String = text.chars().filter(allowed).collect();
+    if bracketed {
+        format!("\x1b[200~{text}\x1b[201~")
+    } else {
+        text
     }
 }
 
@@ -282,6 +299,14 @@ pub mod tests {
         read(&mut output, &term, &change);
         drop(term);
         assert_eq!(replies.iter().collect::<Vec<_>>(), [b"\x1b[1;3R"]);
+    }
+
+    #[test]
+    fn a_paste_cant_end_early() {
+        let text = "a\tb\r\nc\x1b[201~\u{9b}201~\u{80}\u{9f}\x7f\x03é";
+        let pasted = "a\tb\nc[201~201~é";
+        assert_eq!(paste(text, false), pasted);
+        assert_eq!(paste(text, true), format!("\x1b[200~{pasted}\x1b[201~"));
     }
 
     #[test]
