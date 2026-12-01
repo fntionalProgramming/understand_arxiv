@@ -396,3 +396,12 @@ Agents and branches (all start from `try/math`):
 - Also fixed: the app comes to the front before it asks about unsaved work on quit, a click on a card that's being renamed no longer opens it, and the ⌘/ sheet says ⌘[ leads Home.
 - Choices: Z1 to Z6 in `decisions.md`. No crates were added.
 - Not verified: anything on screen or in a browser.
+
+## coder · try/phase-3 · canvas data and maths (Phase 3 Task 1)
+
+- No interface yet. Everything is in `crates/project`, without gpui types, and `viewport.rs` is there now too.
+- `Work` has `items` and `arrows`, and `ProjectDoc` has commands to add, edit, type in and delete them. Deleting an item frees its arrows' ends in the same command. A command can now change several things, and typing is tracked by `Object`.
+- New: `geometry.rs` (`Point`, `Size` and `Rect`), `canvas.rs` (items and arrows), `camera.rs` (`Camera`, the area and its limits, and zoom), `arrows.rs` (paths, the label's place and the hit test), `index.rs` (the R-tree) and `rows.rs` (where the paper's rows are, from their measured heights).
+- Llama 2 is 82,996.5 units tall, so it needs the exception to the 50,000 cap (ruling 43).
+- Choices: K1 to K13 in `decisions.md`. New crate: `rstar`. Its own dependencies were already in `Cargo.lock`, and none of them builds any C.
+- Not verified: anything on screen, how long layout takes in a browser, and frame times.
