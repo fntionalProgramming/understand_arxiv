@@ -5,7 +5,7 @@
 
 use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 
-use document::{Anchor, Annotation, BlockKind, Color, Mark, Position, Span};
+use document::{Anchor, Annotation, BlockKind, Color, Length, Mark, Position, Span};
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontStyle,
     FontWeight, HighlightStyle, Image, ImageFormat, ImageSource, KeyBinding, ListAlignment,
@@ -17,7 +17,7 @@ use project::{ProjectDoc, ViewState, Work};
 use store::Paper;
 
 use crate::{
-    ask::Asks,
+    ask::{self, Asks},
     citations::{Citation, Citations, Cites, Hit, Marker, Seen, Spot, link_node},
     composer::{Composer, TextEnd, text_end},
     contents::{self, Section},
@@ -1118,6 +1118,8 @@ impl PaperView {
                 Mark::Highlight => "Highlight",
                 Mark::Underline => "Underline",
             };
+            let question = a.question.as_ref();
+            let long = question.is_some_and(|question| question.length == Length::Long);
             let note: AnyElement = match (&self.note_field, self.editing == Some(id)) {
                 (Some((field, _)), true) => div()
                     .px_2()
@@ -1175,6 +1177,7 @@ impl PaperView {
                         .child(kind),
                 )
                 .child(div().italic().text_color(theme.muted).child(quote))
+                .children(question.map(|question| question.text.clone()))
                 .child(note)
                 .child(
                     div()
@@ -1186,6 +1189,15 @@ impl PaperView {
                                 this.edit_note(id, window, cx);
                             },
                         )))
+                        .children(long.then(|| {
+                            // Claude Code may have ignored the paste.
+                            button("Send again", "send-again").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.ask(id, cx);
+                                },
+                            ))
+                        }))
                         .child(button("Delete mark", "delete-mark").on_click(cx.listener(
                             move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -1622,7 +1634,7 @@ impl PaperView {
             pointer: pointer.clone(),
             hit: hit.clone(),
             links: true,
-            end: None,
+            ends: Vec::new(),
         }
     }
 
@@ -1745,6 +1757,13 @@ impl Render for PaperView {
         );
         let (cards, view) = (self.asks.cards.clone(), cx.entity());
         let end = self.asks.composer.as_ref().map(Composer::end);
+        let asked = self.marks_shown(cx).iter().filter(|a| {
+            let question = a.question.as_ref();
+            question.is_some_and(|question| question.length == Length::Long)
+        });
+        let asked: Vec<_> = asked
+            .filter_map(|a| Some((a.id, self.position(&a.to)?)))
+            .collect();
         let step = self.jump_step(window, cx);
         let flash = self.jump_flash(window, cx);
         let paper = list(self.list.clone(), move |ix, window, cx| {
@@ -1754,7 +1773,14 @@ impl Render for PaperView {
             // A step lays the rows out twice, and gpui accepts each accessibility node only once
             // per frame (a debug build panics), so the next frame draws them.
             paint.links = step.is_none();
-            paint.end = end.clone();
+            paint.ends.extend(end.clone());
+            let here = asked.iter().filter(|(_, to)| Some(to.0) == paint.block);
+            let mut markers = Vec::new();
+            for &(id, to) in here {
+                let end = TextEnd::default();
+                paint.ends.push((to, end.clone()));
+                markers.push(ask::marker(id, end, &view, paint.links, theme));
+            }
             div()
                 .w_full()
                 .flex()
@@ -1783,6 +1809,7 @@ impl Render for PaperView {
                         .child(render_item(
                             &items[ix], &images, &formulas, theme, metrics, &paint, window, cx,
                         ))
+                        .children(markers)
                         .children(step.filter(|step| step.item == ix).map(Step::place_row))
                         .children(
                             flash
@@ -1985,8 +2012,8 @@ pub struct Paint {
     hit: Hit,
     /// Whether citations get their link nodes (see [`link_node`]).
     links: bool,
-    /// Where the composer's text ends.
-    end: Option<(Position, TextEnd)>,
+    /// Where the passages that need something at their end do end.
+    ends: Vec<(Position, TextEnd)>,
 }
 
 /// A text, with the block's marks drawn over it. Selectable text reports the char under the
@@ -2021,13 +2048,14 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
         .with_highlights(overlay(&rich.styles, &local))
         .with_font_family_overrides(rich.mono.iter().map(|r| (r.clone(), MONO_FONT.into())));
     let layout = styled.layout().clone();
-    // The last text that starts before the composer's text ends is the one it ends in, or the
-    // one before the formula it ends with.
-    let end = selectable.zip(paint.end.as_ref());
-    let end = end.and_then(|((start, block), ((in_block, at), end))| {
+    // The last text that starts before a passage ends is the one it ends in, or the one before
+    // the formula it ends with.
+    let ends = paint.ends.iter().filter_map(|((in_block, at), end)| {
+        let (start, block) = selectable?;
         let found = block == *in_block && start <= *at;
         found.then(|| text_end(layout.clone(), byte(at - start), end.clone()))
     });
+    let ends: Vec<_> = ends.collect();
     let mut wrapper = div();
     // The text under the pointer reports which char it's over on every move and press; the
     // paper reads it in its own handlers, which run after these (children first).
@@ -2093,7 +2121,7 @@ fn styled(rich: &Rich, paint: &Paint) -> AnyElement {
     wrapper
         .relative()
         .child(styled)
-        .children(end)
+        .children(ends)
         .children(
             rich.cites
                 .iter()

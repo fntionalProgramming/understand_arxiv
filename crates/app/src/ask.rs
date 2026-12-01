@@ -7,14 +7,14 @@ use std::{
 
 use document::{Length, Question};
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, Pixels, Point, Role, SharedString, Task, div,
-    prelude::*, px,
+    AnyElement, App, AvailableSpace, Context, Entity, EventEmitter, Pixels, Point, Role,
+    SharedString, Task, Window, canvas, div, point, prelude::*, px,
 };
 
 #[cfg(not(target_family = "wasm"))]
 use crate::claude;
 use crate::{
-    composer::Composer,
+    composer::{Composer, TextEnd},
     paper_view::{PaperView, ROW_GAP},
     system,
     theme::Theme,
@@ -27,8 +27,8 @@ pub const INSTALL_STEPS: &str = "https://code.claude.com/docs/en/setup";
 pub enum AskEvent {
     /// A question is sent once it's saved, so save it now.
     Save,
-    /// Show the terminal.
-    Terminal,
+    /// Show the terminal, and ask this question there.
+    Terminal(Option<String>),
 }
 
 impl EventEmitter<AskEvent> for PaperView {}
@@ -127,14 +127,19 @@ impl PaperView {
 
     #[cfg(not(target_family = "wasm"))]
     fn start_asking(&mut self, id: u64, cx: &mut Context<Self>) {
-        let (Some(asker), Some(mark)) = (&self.asks.asker, self.doc.read(cx).annotation(id)) else {
-            return;
-        };
-        let Some(sent) = self.asks.sent.get(&id) else {
+        let mark = self.doc.read(cx).annotation(id);
+        let Some((mark, sent)) = mark.zip(self.asks.sent.get(&id)) else {
             return;
         };
         let passage = self.quote(mark).unwrap_or_default();
         let question = claude::question(&passage, &sent.question.text);
+        if sent.question.length == Length::Long {
+            self.asks.sent.remove(&id);
+            return cx.emit(AskEvent::Terminal(Some(question)));
+        }
+        let Some(asker) = &self.asks.asker else {
+            return;
+        };
         let reply = cx.background_spawn(asker.clone().ask(question));
         let _task = cx.spawn(async move |this, cx| {
             let reply = reply.await;
@@ -149,7 +154,7 @@ impl PaperView {
     #[cfg(target_family = "wasm")]
     fn start_asking(&mut self, id: u64, cx: &mut Context<Self>) {
         self.asks.sent.remove(&id);
-        cx.emit(AskEvent::Terminal);
+        cx.emit(AskEvent::Terminal(None));
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -291,6 +296,45 @@ impl Card {
             })
             .into_any_element()
     }
+}
+
+/// The small marker where a passage with a long question ends. A click shows the terminal.
+pub fn marker(
+    id: u64,
+    end: TextEnd,
+    view: &Entity<PaperView>,
+    names: bool,
+    theme: Theme,
+) -> impl IntoElement + use<> {
+    let label = "Open Claude Code";
+    let view = view.clone();
+    let marker = div()
+        .id(("marker", id as usize))
+        .debug_selector(|| format!("marker-{id}"))
+        .when(names, |marker| marker.role(Role::Button).aria_label(label))
+        .block_mouse_except_scroll()
+        .px_1()
+        .rounded_sm()
+        .bg(theme.accent)
+        .text_color(theme.background)
+        .text_size(px(9.))
+        .line_height(px(12.))
+        .cursor_pointer()
+        .on_click(move |_, _, cx| view.update(cx, |_, cx| cx.emit(AskEvent::Terminal(None))))
+        .child(">_");
+    let place = move |_, window: &mut Window, cx: &mut App| {
+        // The text, which comes first, has noted where it ends. The marker hangs below it.
+        let at = end.get()? - point(px(0.), px(4.));
+        let mut marker = marker.into_any_element();
+        marker.prepaint_as_root(at, AvailableSpace::min_size(), window, cx);
+        Some(marker)
+    };
+    let paint = |_, marker: Option<AnyElement>, window: &mut Window, cx: &mut App| {
+        if let Some(mut marker) = marker {
+            marker.paint(window, cx);
+        }
+    };
+    canvas(place, paint).absolute().size_0()
 }
 
 #[cfg(test)]

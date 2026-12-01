@@ -16,8 +16,8 @@ use crate::{
     theme::Theme,
 };
 
-/// Where the text the composer is about ends in the window, set by [`text_end`] in each frame.
-pub type TextEnd = Rc<Cell<Point<Pixels>>>;
+/// Where a passage ends in the window, set by [`text_end`] in each frame that draws it.
+pub type TextEnd = Rc<Cell<Option<Point<Pixels>>>>;
 
 pub struct Composer {
     from: Position,
@@ -36,7 +36,7 @@ pub struct Composer {
 pub fn text_end(layout: TextLayout, at: usize, end: TextEnd) -> impl IntoElement {
     let note = move |_, _: &mut Window, _: &mut App| {
         if let Some(place) = layout.position_for_index(at) {
-            end.set(place + point(px(0.), layout.line_height()));
+            end.set(Some(place + point(px(0.), layout.line_height())));
         }
     };
     canvas(note, |_, _, _, _| {}).absolute().size_full()
@@ -58,7 +58,7 @@ impl PaperView {
             return;
         };
         if cfg!(target_family = "wasm") {
-            return cx.emit(AskEvent::Terminal); // It says that this needs the Mac app.
+            return cx.emit(AskEvent::Terminal(None)); // It says that this needs the Mac app.
         }
         let field = cx.new(|cx| TextField::new("Your question", cx));
         let _events = cx.subscribe_in(&field, window, |this, _, event, window, cx| match event {
@@ -155,9 +155,11 @@ impl PaperView {
         };
         let length = |label, length| {
             let on = composer.length == length;
-            let choose = cx.listener(move |this, _, _, cx| {
+            let choose = cx.listener(move |this, _, window, cx| {
                 if let Some(composer) = &mut this.asks.composer {
                     composer.length = length;
+                    // Return sends.
+                    window.focus(&composer.field.focus_handle(cx), cx);
                     cx.notify();
                 }
             });
@@ -172,9 +174,10 @@ impl PaperView {
             false => "Show all",
         };
         let expand = button(more, false).child(more);
-        let expand = expand.on_click(cx.listener(|this, _, _, cx| {
+        let expand = expand.on_click(cx.listener(|this, _, window, cx| {
             if let Some(composer) = &mut this.asks.composer {
                 composer.expanded = !composer.expanded;
+                window.focus(&composer.field.focus_handle(cx), cx);
                 cx.notify();
             }
         }));
@@ -221,7 +224,7 @@ impl PaperView {
         let place = move |_, window: &mut Window, cx: &mut App| {
             // The text of this frame has already noted where it ends.
             let mut card = anchored()
-                .position(end.get())
+                .position(end.get().unwrap_or_default())
                 .offset(point(px(0.), px(4.)))
                 .snap_to_window_with_margin(px(8.))
                 .child(card)

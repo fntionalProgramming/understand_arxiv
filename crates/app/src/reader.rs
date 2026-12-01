@@ -379,7 +379,7 @@ impl Reader {
             cx.observe(view, |this, _, cx| this.keep_view(cx)),
             cx.subscribe_in(view, window, |this, _, event, window, cx| match event {
                 AskEvent::Save => this.save(cx),
-                AskEvent::Terminal => this.open_panel(window, cx),
+                AskEvent::Terminal(question) => this.open_panel(question.clone(), window, cx),
             }),
         ]);
         self.project = Some(project);
@@ -966,14 +966,20 @@ impl Reader {
         ));
     }
 
-    /// Opens the panel, if a project is open, and starts Claude Code. Otherwise nothing does.
-    pub fn open_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the panel, if a project is open, starts Claude Code, and asks it this question.
+    /// Nothing else opens the panel.
+    pub fn open_panel(
+        &mut self,
+        question: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(terminal) = self.terminal.clone() else {
             return;
         };
         let height = self.panel_height(window);
         self.reserved.get_or_insert(height);
-        terminal.update(cx, |terminal, cx| terminal.open(None, window, cx));
+        terminal.update(cx, |terminal, cx| terminal.open(question, window, cx));
         window.focus(&terminal.focus_handle(cx), cx);
         self.keep_view(cx);
         cx.notify();
@@ -982,7 +988,7 @@ impl Reader {
     /// The panel's button, or ⌃`. Claude Code keeps running while the panel is closed.
     fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.reserved.is_none() {
-            return self.open_panel(window, cx);
+            return self.open_panel(None, window, cx);
         }
         self.reserved = None;
         if let Some(paper) = self.paper() {
@@ -1711,6 +1717,56 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_long_question_is_in_the_terminal_and_can_be_sent_again(cx: &mut TestAppContext) {
+        // It shows its first prompt, and then every byte it gets.
+        let script = "stty raw -echo; printf '%s' \"$5\" | tr '\\n' ' '
+            printf '\\033[?2004h'; exec cat -vtu";
+        let folder = crate::session::tests::fake("reader-long", script);
+        let (reader, store, id, cx) = with_paper("long", cx);
+        let paper = select(&reader, cx);
+        let terminal = cx.new(|cx| {
+            crate::terminal::tests::fake_terminal(store.clone(), id.clone(), &folder, cx)
+        });
+        reader.update(cx, |reader, _| reader.terminal = Some(terminal));
+        cx.simulate_keystrokes("c");
+        // From the field to "Short", and then to "Long", which gives the field the keyboard back.
+        cx.simulate_keystrokes("tab tab space");
+        let keystroke = gpui::Keystroke::parse("space").unwrap();
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        cx.simulate_input("Why?");
+        cx.simulate_keystrokes("enter");
+        let asked = "> Some  My question: Why?";
+        wait_until(&reader, cx, |r, cx| shown(r, cx).contains(asked));
+        let first = reader.read_with(cx, shown);
+        assert!(first.starts_with("Give a 5-line summary"), "{first}");
+        assert!(cx.debug_bounds("panel").is_some());
+        let saved = tokio_bridge::block_on(store.read_work(&id)).unwrap().0;
+        let question = saved.annotations[0].question.as_ref().unwrap();
+        assert_eq!((question.text.as_str(), &question.answer), ("Why?", &None));
+        assert!(cx.debug_bounds("card-1").is_none());
+
+        // The marker is at the end of the passage. It only opens the panel.
+        cx.simulate_keystrokes("ctrl-`");
+        assert!(cx.debug_bounds("panel").is_none());
+        let (text, marker) = ("text-1-0", "marker-1");
+        let (text, at) = (
+            cx.debug_bounds(text).unwrap(),
+            cx.debug_bounds(marker).unwrap(),
+        );
+        assert!(text.left() < at.left() && at.right() < text.right());
+        assert!((at.top() - text.bottom()).abs() < px(6.));
+        click(marker, cx);
+        assert!(cx.debug_bounds("panel").is_some());
+        assert_eq!(reader.read_with(cx, shown), first);
+
+        paper.update(cx, |paper, cx| paper.ask(1, cx));
+        wait_until(&reader, cx, |r, cx| shown(r, cx).contains("^[[201~"));
+        assert!(!reader.read_with(cx, shown).contains("^M"));
+        std::fs::remove_dir_all(folder).unwrap();
+        let _ = std::fs::remove_dir_all(store.cache().root());
+    }
+
+    #[gpui::test]
     fn the_paper_menu_asks_too_and_esc_closes_the_composer(cx: &mut TestAppContext) {
         let (reader, store, _, cx) = with_paper("menu", cx);
         let right_click = |cx: &mut gpui::VisualTestContext| {
@@ -1752,7 +1808,7 @@ mod tests {
                 crate::terminal::tests::fake_terminal(store, id, &folder, cx)
             };
             reader.terminal = Some(cx.new(new));
-            reader.open_panel(window, cx);
+            reader.open_panel(None, window, cx);
         });
         wait_until(&reader, cx, |r, cx| shown(r, cx).contains("ready"));
         std::fs::remove_dir_all(folder).unwrap();
@@ -1773,7 +1829,7 @@ mod tests {
         let paper = reader.read_with(cx, |r, _| r.paper().unwrap().clone());
         cx.update(|window, cx| window.focus(&paper.focus_handle(cx), cx));
         cx.simulate_keystrokes("x up");
-        cx.update(|window, cx| reader.update(cx, |reader, cx| reader.open_panel(window, cx)));
+        cx.update(|window, cx| reader.update(cx, |reader, cx| reader.open_panel(None, window, cx)));
         cx.simulate_keystrokes("y escape tab up space home ctrl-c");
         wait_until(&reader, cx, |r, cx| shown(r, cx).contains("^C"));
         let shown = reader.read_with(cx, shown);
