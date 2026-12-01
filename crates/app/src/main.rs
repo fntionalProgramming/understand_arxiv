@@ -8,6 +8,8 @@ mod formulas;
 mod history;
 #[allow(dead_code)] // Until the window shows it.
 mod home;
+#[allow(dead_code)] // As above.
+mod home_view;
 #[allow(dead_code)] // Until the create dialog uses it.
 mod import_field;
 mod jump;

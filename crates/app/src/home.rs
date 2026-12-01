@@ -105,6 +105,8 @@ pub enum Command {
 
 /// The "New project" tile.
 pub const NEW: &str = "";
+/// What Home says when there are no projects.
+pub const HELP: &str = "Import an arXiv paper to start your first project";
 
 /// Each project's id, and its details or why it can't be read.
 type Projects = Vec<(String, Result<Info, StoreError>)>;
@@ -170,6 +172,8 @@ pub struct Home {
     /// Takes the Undo button away.
     undo_ends: Option<Task<()>>,
     pub undo_focus: FocusHandle,
+    /// The "…" button of the current card.
+    pub more: FocusHandle,
     /// `action.failed`, or `dialog.error` while a project's details are open.
     failed: Option<SharedString>,
 }
@@ -196,6 +200,7 @@ impl Home {
             trashed: None,
             undo_ends: None,
             undo_focus: cx.focus_handle().tab_stop(true),
+            more: cx.focus_handle().tab_stop(true),
             failed: None,
         };
         home.show(window, cx);
@@ -222,6 +227,11 @@ impl Home {
 
     pub fn form(&self) -> Option<&Form> {
         self.form.as_ref()
+    }
+
+    pub fn has_dialog(&self) -> bool {
+        let form = self.form.as_ref();
+        form.is_some_and(|form| !matches!(form.kind, Kind::Rename(_)))
     }
 
     pub fn menu(&self) -> Option<&Menu> {

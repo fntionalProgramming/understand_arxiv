@@ -754,20 +754,20 @@ impl Render for TextField {
     }
 }
 
-/// A field in a box with its name above it: `field.focus`, or `field.invalid` with its message.
-pub fn labelled(
+/// A field in a box: `field.focus` or `field.invalid`.
+pub fn boxed(
     field: &Entity<TextField>,
-    error: Option<&'static str>,
+    invalid: bool,
     window: &Window,
     cx: &App,
 ) -> impl IntoElement {
     let theme = Theme::for_window(window);
     let border = match field.focus_handle(cx).is_focused(window) {
-        _ if error.is_some() => theme.error,
+        _ if invalid => theme.error,
         true => theme.accent,
         false => theme.divider,
     };
-    let input = div()
+    div()
         .px_2()
         .py_1()
         .overflow_hidden()
@@ -775,21 +775,25 @@ pub fn labelled(
         .border_1()
         .border_color(border)
         .bg(theme.background)
-        .child(field.clone());
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .text_sm()
+        .text_color(theme.text)
+        .child(field.clone())
+}
+
+/// A field in a box, with its name above it and its error below.
+pub fn labelled(
+    field: &Entity<TextField>,
+    error: Option<&'static str>,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    let error_color = Theme::for_window(window).error;
+    let column = div().flex().flex_col().gap_1().text_sm();
+    column
         .child(field.read(cx).name.clone())
-        .child(input)
+        .child(boxed(field, error.is_some(), window, cx))
         .children(error.map(|error| {
-            div()
-                .id("invalid")
-                .role(Role::Alert)
-                .aria_label(error)
-                .text_color(theme.error)
-                .child(error)
+            let message = div().id("invalid").role(Role::Alert).aria_label(error);
+            message.text_color(error_color).child(error)
         }))
 }
 
