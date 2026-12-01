@@ -11,6 +11,7 @@ mod canvas;
 mod doc;
 mod geometry;
 mod index;
+mod rows;
 pub mod viewport;
 
 pub use arrows::{hits, midpoint};
@@ -19,6 +20,7 @@ pub use canvas::{Arrow, Content, End, Item, Object, Shape, Side, Target};
 pub use doc::ProjectDoc;
 pub use geometry::{Point, Rect, Size};
 pub use index::Index;
+pub use rows::Rows;
 
 use document::Annotation;
 use serde::{Deserialize, Serialize};
