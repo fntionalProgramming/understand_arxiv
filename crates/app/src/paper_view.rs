@@ -1150,6 +1150,24 @@ impl PaperView {
         field
     }
 
+    /// Another program changed the project, so what's being written or dragged is out of date,
+    /// and so is what's selected on the canvas. Saving it would overwrite that change.
+    pub fn reloaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let field = self.note_field.as_ref();
+        if field.is_some_and(|(field, _)| field.focus_handle(cx).is_focused(window))
+            || self.is_editing_text(window, cx)
+        {
+            window.focus(&self.focus, cx);
+        }
+        self.editing = None;
+        self.board.editor = None;
+        self.board.selected = None;
+        if !self.board.is_panning() {
+            self.board.gesture = None;
+        }
+        cx.notify();
+    }
+
     /// Whether the note field or the composer has the keyboard (so Space doesn't page).
     pub fn is_typing(&self, window: &Window, cx: &App) -> bool {
         let field = self.note_field.as_ref();

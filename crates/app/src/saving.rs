@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use gpui::{App, Context, Entity, Subscription, Task, prelude::*};
+use gpui::{App, Context, Entity, EventEmitter, Subscription, Task, prelude::*};
 use project::{ProjectDoc, ViewState};
 use store::{Project, Store, StoreError, WorkStamp};
 
@@ -71,6 +71,11 @@ pub struct OpenProject {
     just_saved: Option<Task<()>>,
     _edits: Subscription,
 }
+
+/// The work was read again from disk, because another program changed it.
+pub struct Reloaded;
+
+impl EventEmitter<Reloaded> for OpenProject {}
 
 impl OpenProject {
     pub fn new(project: Project, store: Arc<Store>, cx: &mut Context<Self>) -> Self {
@@ -279,6 +284,7 @@ impl OpenProject {
             *doc = loaded;
             cx.notify();
         });
+        cx.emit(Reloaded);
     }
 
     /// Ends a conflict by saving the project as it is here.

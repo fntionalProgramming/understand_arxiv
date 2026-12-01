@@ -23,7 +23,7 @@ use crate::{
     load,
     paper_view::{self, PaperView, Scroll, ToggleMode},
     perf,
-    saving::{Closing, OpenProject, Status},
+    saving::{Closing, OpenProject, Reloaded, Status},
     system,
     terminal::Terminal,
     theme::Theme,
@@ -109,7 +109,7 @@ pub struct Reader {
     view: View,
     /// The project behind the paper on screen.
     project: Option<Entity<OpenProject>>,
-    _project_changed: Option<[Subscription; 3]>,
+    _project_changed: Option<[Subscription; 4]>,
     /// Set while the project is closing.
     next: Option<Next>,
     /// The dialog about a project that can't be saved is open.
@@ -383,6 +383,11 @@ impl Reader {
                 this.close_if_saved(window, cx);
                 this.hold_quits(cx);
                 cx.notify();
+            }),
+            cx.subscribe_in(&project, window, |this, _, _: &Reloaded, window, cx| {
+                if let Some(view) = this.paper() {
+                    view.update(cx, |view, cx| view.reloaded(window, cx));
+                }
             }),
             // Scrolling, zooming and the panels all notify.
             cx.observe_in(view, window, |this, view, window, cx| {
@@ -1834,6 +1839,76 @@ mod tests {
         assert_eq!(press("a tab", cx), Mode::Canvas);
         let notes = view.read_with(cx, |v, cx| v.doc.read(cx).annotations().to_vec());
         assert_eq!(notes[0].note.as_deref(), Some("whya"));
+        let _ = std::fs::remove_dir_all(store.cache().root());
+    }
+
+    #[gpui::test]
+    fn a_reload_isnt_overwritten_by_what_was_being_edited_or_dragged(cx: &mut TestAppContext) {
+        use project::{Arrow, Content, End, Object, Point, Rect, Shape};
+        let (reader, store, id, cx) = with_paper("reader-reload", cx);
+        let view = select(&reader, cx);
+        crate::canvas_view::tests::measure(&view, cx);
+        cx.simulate_keystrokes("n o l d enter tab");
+        cx.run_until_parked();
+        let (note, item, arrow) = view.update(cx, |v, cx| {
+            let Point { x, y } = v.board.center();
+            let (width, height) = (80., 60.);
+            let bounds = Rect {
+                x,
+                y,
+                width,
+                height,
+            };
+            let item = v.add_item(Content::Text("old".into()), bounds, cx);
+            let arrow = Arrow {
+                id: 0,
+                from: End::Free(Point { x: 0., y }),
+                to: End::Free(Point { x: 90., y }),
+                shape: Shape::Straight,
+                label: Some("old".into()),
+            };
+            let arrow = v.edit(cx, |doc| doc.add_arrow(arrow));
+            (v.doc.read(cx).annotations()[0].id, item, arrow)
+        });
+        let project = reader.read_with(cx, |r, _| r.project.clone().unwrap());
+        let saved = |r: &Reader, cx: &App| {
+            let project = r.project.as_ref().unwrap().read(cx);
+            !project.doc().read(cx).is_dirty()
+        };
+        for step in ["note", "item", "arrow", "drag"] {
+            project.update(cx, OpenProject::save_now);
+            wait_until(&reader, cx, saved);
+            let center = cx.debug_bounds(format!("item-{item}").leak());
+            let (at, none) = (center.unwrap().center(), gpui::Modifiers::none());
+            view.update_in(cx, |v, window, cx| match step {
+                "note" => v.edit_note(note, window, cx),
+                "item" => v.edit_text(Object::Item(item), window, cx),
+                "arrow" => v.edit_text(Object::Arrow(arrow), window, cx),
+                _ => {}
+            });
+            if step == "drag" {
+                let to = at + gpui::point(px(30.), px(30.));
+                cx.simulate_mouse_down(at, MouseButton::Left, none);
+                cx.simulate_mouse_move(to, MouseButton::Left, none);
+            }
+            // Another program changes the file.
+            let (mut work, _) = tokio_bridge::block_on(store.read_work(&id)).unwrap();
+            work.annotations[0].note = Some(format!("new {step}"));
+            work.items[0].content = Content::Text(format!("new {step}"));
+            work.items[0].bounds.x += 5.;
+            work.arrows[0].label = Some(format!("new {step}"));
+            tokio_bridge::block_on(store.write_work(&id, &work)).unwrap();
+            project.update(cx, OpenProject::check_disk);
+            let now = |cx: &App| project.read(cx).doc().read(cx).work().clone();
+            wait_until(&reader, cx, |_, cx| now(cx) == work);
+            match step {
+                "drag" => cx.simulate_mouse_up(at, MouseButton::Left, none),
+                _ => cx.simulate_input("x"),
+            }
+            cx.run_until_parked();
+            assert_eq!(cx.update(|_, cx| now(cx)), work, "{step}");
+            assert_eq!(view.read_with(cx, |v, _| v.board.selected), None);
+        }
         let _ = std::fs::remove_dir_all(store.cache().root());
     }
 
