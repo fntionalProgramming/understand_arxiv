@@ -25,7 +25,6 @@ mod terminal;
 #[cfg(not(target_family = "wasm"))]
 mod terminal_grid;
 #[cfg(not(target_family = "wasm"))]
-#[allow(dead_code)] // Until the terminal uses it.
 mod terminal_keys;
 mod text_field;
 mod theme;

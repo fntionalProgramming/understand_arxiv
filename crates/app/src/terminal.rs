@@ -4,21 +4,27 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use alacritty_terminal::vte::ansi::Rgb;
+use alacritty_terminal::{grid::Scroll, term::TermMode, vte::ansi::Rgb};
 use gpui::{
-    App, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, Pixels, Role, SharedString, Task,
-    Window, canvas, div, prelude::*,
+    App, Bounds, Context, FocusHandle, Focusable, KeyBinding, KeyDownEvent, Pixels, Role,
+    SharedString, Task, Window, actions, canvas, div, prelude::*,
 };
 use store::Store;
 
 use crate::{
     claude,
     session::{Palette, Session, Size},
-    system, terminal_grid,
+    system, terminal_grid, terminal_keys,
     theme::Theme,
 };
 
 const INSTALL_STEPS: &str = "https://code.claude.com/docs/en/setup";
+
+actions!(terminal, [Paste]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("cmd-v", Paste, Some("Terminal"))]);
+}
 
 enum Status {
     /// The panel hasn't been opened yet.
@@ -160,11 +166,46 @@ impl Terminal {
         }
     }
 
+    /// Sends the keys to the program, except for ⌘ shortcuts.
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // Without a program to send it to, Tab goes to the button.
-        if event.keystroke.key == "tab" {
-            window.focus_next(cx);
-            cx.stop_propagation();
+        let key = &event.keystroke;
+        if key.modifiers.platform {
+            return;
+        }
+        // None of them go to the paper.
+        cx.stop_propagation();
+        if let (Status::Starting | Status::Ready, Some(session)) = (&self.status, &self.session) {
+            let application = session.term.lock().mode().contains(TermMode::APP_CURSOR);
+            if let Some(text) = terminal_keys::text(key, application) {
+                self.type_text(&text, cx);
+            }
+        } else if key.key == "tab" {
+            window.focus_next(cx); // To the button.
+        }
+    }
+
+    /// Goes back to the newest output, like any terminal when the user types.
+    fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session {
+            session.term.lock().scroll_display(Scroll::Bottom);
+            session.write(text);
+            cx.notify();
+        }
+    }
+
+    /// Pastes into the running session, if there is one.
+    pub fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session {
+            session.term.lock().scroll_display(Scroll::Bottom);
+            session.paste(text);
+            cx.notify();
+        }
+    }
+
+    /// ⌘V
+    fn paste_clipboard(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.paste(&text, cx);
         }
     }
 
@@ -248,6 +289,7 @@ impl Render for Terminal {
             .key_context("Terminal")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .on_action(cx.listener(Self::paste_clipboard))
             .size_full()
             .flex()
             .flex_col()
