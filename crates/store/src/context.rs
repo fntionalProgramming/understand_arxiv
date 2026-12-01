@@ -5,7 +5,7 @@
 use std::{fs, io, io::Write as _, path::Path};
 
 use document::{Anchor, Annotation, Length, Mark, Position, covered_text};
-use project::{Info, Work};
+use project::{Content, Info, Work};
 
 use crate::{Store, StoreError, projects::key};
 
@@ -85,7 +85,16 @@ fn notes(work: &Work, texts: &[(String, String)]) -> String {
         let note = a.note.as_deref().map(|note| ("Note", note));
         (kind, passage(a, texts), note.into_iter().collect())
     });
-    sections("Notes and highlights", marks)
+    let items = work.items.iter().filter_map(|item| match &item.content {
+        Content::Text(text) => Some(("Text on the canvas", text)),
+        Content::Sticky(text) => Some(("Sticky note on the canvas", text)),
+        Content::Image(_) => None,
+    });
+    let labels = work.arrows.iter().filter_map(|arrow| arrow.label.as_ref());
+    let labels = labels.map(|label| ("Arrow label on the canvas", label));
+    let canvas = items.chain(labels).filter(|(_, text)| !text.is_empty());
+    let canvas = canvas.map(|(heading, text)| (heading, text.clone(), Vec::new()));
+    sections("Notes and highlights", marks.chain(canvas))
 }
 
 fn history(work: &Work, texts: &[(String, String)]) -> String {
@@ -102,7 +111,8 @@ fn history(work: &Work, texts: &[(String, String)]) -> String {
     sections("Questions and answers", asked)
 }
 
-/// A section for each passage, with its heading, the passage, and more texts with their names.
+/// A section for each passage or text, with its heading, the passage, and more texts with their
+/// names.
 fn sections<'a>(
     title: &str,
     all: impl Iterator<Item = (&'a str, String, Vec<(&'a str, &'a str)>)>,
@@ -141,6 +151,7 @@ mod tests {
     use crate::projects::tests::{with_paper, work};
     use document::Question;
     use pollster::block_on;
+    use project::{Arrow, End, Item, Rect, Shape};
 
     #[test]
     fn the_instructions_are_written_once_and_a_title_cant_load_a_file() {
@@ -203,6 +214,33 @@ mod tests {
             mark.question = Some(asked);
             work.annotations.push(mark);
         }
+        let place = Rect {
+            x: 0.,
+            y: 0.,
+            width: 9.,
+            height: 9.,
+        };
+        let contents = [
+            Content::Text("One\r## Two\u{2028}- Three".into()),
+            Content::Sticky("# Four".into()),
+            Content::Text(String::new()),
+            Content::Image(1),
+        ];
+        work.items = contents
+            .into_iter()
+            .map(|content| Item {
+                id: 5,
+                bounds: place,
+                content,
+            })
+            .collect();
+        work.arrows = vec![Arrow {
+            id: 6,
+            from: End::Free(place.center()),
+            to: End::Free(place.center()),
+            shape: Shape::Elbow,
+            label: Some("so\n# Five".into()),
+        }];
         let texts = [("S1.p1".to_string(), "Attention".to_string())];
         block_on(async {
             let id = store.create_project(&meta, "", "", 5).await.unwrap();
@@ -219,6 +257,10 @@ mod tests {
             let notes = fs::read_to_string(folder.join("notes.md")).unwrap();
             let first = "## Underline\n\n> Atte\n\nNote:\n\n> why\n> # not a heading\n";
             assert!(notes.contains(first), "{notes}");
+            let canvas = "\n## Text on the canvas\n\n> One\n> ## Two\n> - Three\n\
+                \n## Sticky note on the canvas\n\n> # Four\n\
+                \n## Arrow label on the canvas\n\n> so\n> # Five\n";
+            assert!(notes.ends_with(canvas), "{notes}");
             let history = fs::read_to_string(folder.join("qa-history.md")).unwrap();
             let asked = "> Atte\n\nQuestion:\n\n> What\n> ## is it?\n\nAnswer:\n\n> ";
             for answer in ["A thing.", "The answer is in the terminal."] {

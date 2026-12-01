@@ -701,7 +701,10 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Middle-button drag", "Highlight straight away"),
     ("⌥1 / ⌥2", "Highlighter / underliner on or off"),
     ("⌃⌘1 … ⌃⌘5", "Yellow, green, blue, pink, purple"),
-    ("⌃⌘N, N or A", "Write a note on the selection or mark"),
+    (
+        "⌃⌘N, N, or A (but not on the canvas)",
+        "Write a note on the selection or mark",
+    ),
     ("C", "Ask Claude about the selection or highlight"),
     ("Return or ⌘↩ / Esc", "Finish the note / undo its changes"),
     ("⌫", "Unhighlight the selected text or mark"),

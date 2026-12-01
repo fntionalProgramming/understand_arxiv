@@ -112,7 +112,7 @@ notes are saved in the paper's project a second after each change. ⌘/ shows th
 | Middle-button drag | Highlight straight away |
 | ⌥1 / ⌥2 | Highlighter / underliner tool: every selection is marked as soon as you let go |
 | ⌃⌘1 … ⌃⌘5 | Yellow, green, blue, pink, purple (the selected mark and the next one) |
-| ⌃⌘N, N or A | Write a note on the selection (highlighted first) or the selected mark |
+| ⌃⌘N, N, or A (but not on the canvas) | Write a note on the selection (highlighted first) or the selected mark |
 | C, or right-click and **Ask Claude** | Ask Claude about the selected text, or else the selected highlight (see below) |
 | Return or ⌘↩ / Esc | Save / cancel the note |
 | Select highlighted text or click a mark, then ⌫ or **Unhighlight** | Remove the highlight or underline (⌘Z brings it back). With selected text, questions stay. Hidden marks always stay |
@@ -146,7 +146,7 @@ starts it again. A project always opens with the panel closed.
 Before it starts, the app writes three files in the project's folder:
 - `CLAUDE.md` tells Claude Code where the paper and the other files are, and to start with a
   summary. The app writes it only if there isn't one, so you can change it.
-- `notes.md` has your marks and notes, and `qa-history.md` has your questions and the short
+- `notes.md` has your marks, notes and texts on the canvas, with its arrows' labels, and `qa-history.md` has your questions and the short
   answers. The app also writes both again with each save, so don't edit them.
 
 The first start in a project asks for that summary.
