@@ -118,7 +118,7 @@ P1 to P21 below still apply. These are the choices they left open.
 Phase 1, tasks 2 and 3. Citation markers that lead to a reference in the paper are links on
 screen: a hand, a text preview, a click that opens the reference's link and a double-click that
 jumps to it. Task 5 added the smooth jump, the flash and the way back (L9 to L11). Keyboard use
-comes in a later task.
+of citations was dropped, because the spec doesn't ask for it.
 
 ### L1. A hit counts only over the glyphs, and each event reports its own hit
 - **Chose:** each text with citations hit-tests its own layout on every mouse move, press and
@@ -165,7 +165,8 @@ comes in a later task.
 - **Undo:** remove the `link_node` children in `styled`.
 
 ### L6. Gaps
-- Citations can't be reached by keyboard until task 4. gpui_web has no accessibility adapter (P1),
+- Citations can't be reached by keyboard, because the spec doesn't ask for it (a planned task was
+  dropped). gpui_web has no accessibility adapter (P1),
   so on the web nothing reads the link nodes. Unresolved markers draw as plain text and are logged
   once per open. Nothing here has been seen in a browser.
 
@@ -216,9 +217,9 @@ comes in a later task.
 ### L10. Flash, pill and Back
 - **Chose:** the flash starts with the jump (the reference is in sight from the first frame), so it
   ends 1.5 s after the double-click. The "Back to text" pill is shown for 10 s after a jump, while
-  there is somewhere to return to. Going back is instant and ends the flash. ⌘[, ‹ Back and the
-  browser page's Back button try the paper's saved places before the previous paper (P14). Places
-  are list offsets kept in `PaperView`, so opening another paper clears them.
+  there is somewhere to return to. Going back is instant and ends the flash. ⌘[ goes to
+  the paper's saved places first, and then Home (P14). Each place is a list offset and how far
+  across the paper the view was. They're kept in `PaperView`, so opening another paper clears them.
 - **Alternatives:** starting the flash when the scroll ends (gone 1.75 s after the double-click);
   scrolling smoothly on the way back (the spec asks only for a return).
 - **Undo:** remove the `back_to_text` call in `Reader::back`, or `jump_flash` and `back_pill` from
