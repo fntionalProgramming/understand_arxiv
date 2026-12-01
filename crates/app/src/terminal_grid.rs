@@ -1,11 +1,23 @@
 //! Draws a terminal's grid.
 
-use crate::session::{Palette, Replies};
 use alacritty_terminal::{
     Term,
     term::cell::Flags,
-    vte::ansi::{Color, Rgb},
+    vte::ansi::{Color, CursorShape, Rgb},
 };
+use gpui::{
+    App, BorderStyle, Bounds, FontStyle, FontWeight, Hsla, Pixels, Point, SharedString,
+    StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, fill, outline, point, px, size,
+};
+
+use crate::{
+    paper_view::MONO_FONT,
+    session::{Palette, Replies},
+    theme::Theme,
+};
+
+const FONT_SIZE: Pixels = px(13.);
+const LINE_HEIGHT: Pixels = px(18.);
 
 /// Cells next to each other that look the same.
 #[derive(Debug, PartialEq)]
@@ -75,6 +87,126 @@ fn runs(term: &Term<Replies>, palette: Palette) -> Vec<Run> {
         }
     }
     runs
+}
+
+/// How big one cell is.
+pub fn cell(window: &Window) -> gpui::Size<Pixels> {
+    let font = window.text_system().resolve_font(&gpui::font(MONO_FONT));
+    let width = window.text_system().ch_advance(font, FONT_SIZE);
+    // Only fails for a font without digits.
+    size(width.unwrap_or(FONT_SIZE * 0.6), LINE_HEIGHT)
+}
+
+/// Where the cursor is. That's below the grid if the user has scrolled back far enough.
+pub fn cursor(term: &Term<Replies>, origin: Point<Pixels>, window: &Window) -> Bounds<Pixels> {
+    let (content, cell) = (term.renderable_content(), cell(window));
+    let at = content.cursor.point;
+    let line = at.line.0 as f32 + content.display_offset as f32;
+    let at = point(cell.width * at.column.0 as f32, cell.height * line);
+    Bounds::new(origin + at, cell)
+}
+
+/// `composing` is what an input method hasn't finished yet.
+pub fn paint(
+    term: &Term<Replies>,
+    palette: Palette,
+    composing: &str,
+    focused: bool,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (theme, cell) = (Theme::for_window(window), cell(window));
+    for run in runs(term, palette) {
+        let at = point(
+            cell.width * run.column as f32,
+            cell.height * run.line as f32,
+        );
+        let at = bounds.origin + at;
+        let area = Bounds::new(at, size(cell.width * run.cells as f32, cell.height));
+        if run.style.background != palette.background {
+            window.paint_quad(fill(area, hsla(run.style.background)));
+        }
+        if run.style.selected {
+            window.paint_quad(fill(area, theme.accent.opacity(0.25)));
+        }
+        let wide = run.style.flags.contains(Flags::WIDE_CHAR);
+        let width = (!wide).then_some(cell.width);
+        paint_text(run.text, run.style, at, width, window, cx);
+    }
+    let cursor_area = cursor(term, bounds.origin, window);
+    let shape = term.renderable_content().cursor.shape;
+    if !composing.is_empty() {
+        let style = Style {
+            color: palette.text,
+            background: palette.background,
+            flags: Flags::UNDERLINE,
+            selected: false,
+        };
+        window.paint_quad(fill(cursor_area, theme.surface));
+        paint_text(
+            composing.into(),
+            style,
+            cursor_area.origin,
+            None,
+            window,
+            cx,
+        );
+    } else if shape != CursorShape::Hidden && bounds.intersects(&cursor_area) {
+        window.paint_quad(if focused {
+            fill(cursor_area, theme.text.opacity(0.4))
+        } else {
+            outline(cursor_area, theme.muted, BorderStyle::Solid)
+        });
+    }
+}
+
+/// `width` is how wide each character has to be.
+fn paint_text(
+    text: String,
+    style: Style,
+    at: Point<Pixels>,
+    width: Option<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let flags = style.flags;
+    let lines = Flags::ALL_UNDERLINES | Flags::STRIKEOUT;
+    if text.trim().is_empty() && !flags.intersects(lines) {
+        return;
+    }
+    let mut font = gpui::font(MONO_FONT);
+    if flags.contains(Flags::BOLD) {
+        font.weight = FontWeight::BOLD;
+    }
+    if flags.contains(Flags::ITALIC) {
+        font.style = FontStyle::Italic;
+    }
+    let dim = if flags.contains(Flags::DIM) { 0.6 } else { 1. };
+    let thickness = px(1.);
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color: hsla(style.color).opacity(dim),
+        background_color: None,
+        underline: (flags.intersects(Flags::ALL_UNDERLINES)).then(|| UnderlineStyle {
+            thickness,
+            ..Default::default()
+        }),
+        strikethrough: (flags.contains(Flags::STRIKEOUT)).then(|| StrikethroughStyle {
+            thickness,
+            ..Default::default()
+        }),
+    };
+    let text = SharedString::from(text);
+    let line = (window.text_system()).shape_line(text, FONT_SIZE, &[run], width);
+    // What can't be drawn is left out, like anywhere else in the app.
+    line.paint(at, LINE_HEIGHT, TextAlign::Left, None, window, cx)
+        .ok();
+}
+
+fn hsla(Rgb { r, g, b }: Rgb) -> Hsla {
+    gpui::rgb(u32::from_be_bytes([0, r, g, b])).into()
 }
 
 #[cfg(test)]

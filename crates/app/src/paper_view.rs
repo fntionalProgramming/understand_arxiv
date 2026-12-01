@@ -28,7 +28,7 @@ const COLUMN_WIDTH: f32 = 680.;
 /// The space under each block.
 pub const ROW_GAP: f32 = 14.;
 #[cfg(not(target_family = "wasm"))]
-const MONO_FONT: &str = "Menlo";
+pub const MONO_FONT: &str = "Menlo";
 /// The browser has no system fonts; the web build bundles Lilex (see `main.rs`).
 #[cfg(target_family = "wasm")]
 const MONO_FONT: &str = "Lilex";

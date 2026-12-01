@@ -6,15 +6,15 @@ use std::{path::PathBuf, sync::Arc};
 
 use alacritty_terminal::vte::ansi::Rgb;
 use gpui::{
-    App, Context, FocusHandle, Focusable, KeyDownEvent, Role, SharedString, Task, Window, div,
-    prelude::*,
+    App, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, Pixels, Role, SharedString, Task,
+    Window, canvas, div, prelude::*,
 };
 use store::Store;
 
 use crate::{
     claude,
     session::{Palette, Session, Size},
-    system,
+    system, terminal_grid,
     theme::Theme,
 };
 
@@ -44,6 +44,8 @@ pub struct Terminal {
     session: Option<Session>,
     /// Starts the session, and then follows it until it ends.
     running: Option<Task<()>>,
+    /// Where the grid was last drawn.
+    bounds: Bounds<Pixels>,
 }
 
 fn palette(theme: Theme) -> Palette {
@@ -69,6 +71,7 @@ impl Terminal {
             status: Status::Idle,
             session: None,
             running: None,
+            bounds: Bounds::default(),
         }
     }
 
@@ -165,6 +168,34 @@ impl Terminal {
         }
     }
 
+    /// Makes the grid as big as the place it's drawn in.
+    fn fit(&mut self, bounds: Bounds<Pixels>, window: &Window) {
+        self.bounds = bounds;
+        let cell = terminal_grid::cell(window);
+        let size = Size {
+            columns: ((bounds.size.width / cell.width) as usize).clamp(2, 1000),
+            lines: ((bounds.size.height / cell.height) as usize).clamp(1, 1000),
+        };
+        if let Some(session) = &mut self.session {
+            session.resize(size);
+        }
+    }
+
+    fn grid(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (fitted, drawn) = (cx.entity(), cx.entity());
+        canvas(
+            move |bounds, window, cx| fitted.update(cx, |this, _| this.fit(bounds, window)),
+            move |bounds, (), window, cx| {
+                let this = drawn.read(cx);
+                let Some(session) = &this.session else { return };
+                let (term, focused) = (session.term.clone(), this.focus.is_focused(window));
+                let palette = palette(Theme::for_window(window));
+                terminal_grid::paint(&term.lock(), palette, "", focused, bounds, window, cx);
+            },
+        )
+        .size_full()
+    }
+
     /// `terminal.starting`, `terminal.notInstalled` or `terminal.exited`.
     fn message(&self, theme: Theme, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let (text, button): (SharedString, _) = match &self.status {
@@ -221,6 +252,14 @@ impl Render for Terminal {
             .flex()
             .flex_col()
             .children(self.message(Theme::for_window(window), cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .px_2()
+                    .overflow_hidden()
+                    .child(self.grid(cx)),
+            )
     }
 }
 
