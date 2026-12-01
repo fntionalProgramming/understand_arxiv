@@ -1,5 +1,7 @@
 #![cfg_attr(target_family = "wasm", no_main)]
 
+#[allow(dead_code)] // Until Home uses it.
+mod card;
 mod citations;
 mod contents;
 mod formulas;
