@@ -2,11 +2,8 @@
 
 A local, native macOS reader for arXiv papers, written in Rust with [gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui).
 Import an arXiv paper, and it opens as a project in a clean reading column. It is fetched once, saved
-as a Markdown file, and opens instantly from disk after that. No server, no account: the only network
-traffic goes to arXiv.
-
-Phase 1: fetch, store and render. Highlights, notes, the AI prompt terminal and the whiteboard
-come later.
+as a Markdown file, and opens instantly from disk after that. No server, no account: the app itself
+only contacts arXiv. Claude Code, which contacts Anthropic, starts only when you open its panel.
 
 ## Build
 
@@ -64,7 +61,7 @@ dark mode.
 | ⌘↓ / ⌘↑, End / Home | Jump to the end / top |
 | ⌘= / ⌘- / ⌘0 | Bigger / smaller / default text |
 | ⌘\\, or Hide / Show contents | Hide or show the table of contents (click an entry to go there) |
-| ⌘J | Toggle the bottom panel (placeholder for the prompt terminal) |
+| ⌃` (control-backtick), or the panel button | Open or close the Claude Code panel |
 | ⌘S | Save now |
 | ⌘Z / ⇧⌘Z | Undo / redo a mark or note (while the paper has the keyboard) |
 | ⌘Q | Quit |
@@ -91,6 +88,29 @@ notes are saved in the paper's project a second after each change. ⌘/ shows th
 | ⌃⇧H | Show or hide all marks |
 | Esc | Close the sheet, stop the tool, then clear the selection |
 
+### Claude Code
+
+The panel button at the right of the navbar (or ⌃`) opens a terminal at the bottom of a project. The
+first time, it starts [Claude Code](https://code.claude.com/docs/en/setup) in the project's folder.
+In a project where the app has started it before, it goes on with the last conversation. It keeps
+running while the panel is closed, and stops when you close the project. If it exits, "Restart"
+starts it again. A project always opens with the panel closed.
+
+Claude Code doesn't read instruction files (such as `CLAUDE.md`) from the folders between your home
+folder and the project. Skills in those folders still load.
+
+Opening the panel makes room for it once. Resizing it then changes only the panel, which covers the
+paper, from 120 px to 85% of the window. All keys go to Claude Code while the terminal has the
+keyboard, except for ⌃`, the keys below and the app's ⌘ shortcuts.
+
+| Keys | Action |
+|---|---|
+| Drag the top edge, or ⌃↑ / ⌃↓ | Resize the panel (macOS may use these keys for Mission Control) |
+| Double-click the top edge | Go back to the default height, 30% of the window |
+| Drag, double-click or triple-click | Select characters, words or lines |
+| ⌘C / ⌘V | Copy the selection / paste |
+| Scroll | See earlier output |
+
 ## Run in the browser
 
 The same app builds for the web (WebAssembly; gpui draws with WebGPU, so use a current Chrome, Edge or Safari):
@@ -105,6 +125,7 @@ The navbar, Home and its dialogs are plain HTML on the web (normal text fields: 
 editing all work as in any page), and gpui draws the paper. Differences on the web:
 - Some browsers keep ⌘N for a new window. There's no "Show in Finder", and "Move to Trash" uses a
   `trash/` area in the browser's storage.
+- The panel says "Claude Code needs the Mac app".
 - arXiv's metadata API doesn't allow browser requests (no CORS header), so the title, authors,
   abstract and version are read from the paper's HTML page. Categories and dates aren't shown.
 - The cache is the browser's IndexedDB (database `cache`): papers, raw HTML and figure bytes.
@@ -128,9 +149,10 @@ cache/v1/
   papers/2402.08954v1.md              metadata (front matter), the paper body, and ## Notes
   papers/2402.08954v1/source.html     the HTML exactly as fetched from arXiv
   papers/2402.08954v1/figures/*.png   figures, downloaded once
-  projects/<id>/project.json          name, description, when it was last opened, size
+  projects/<id>/project.json          name, description, when it was last opened, size,
+                                      and whether Claude Code was started
   projects/<id>/document.json         your marks and notes
-  projects/<id>/view.json             zoom, place in the paper, open panels
+  projects/<id>/view.json             zoom, place in the paper, open panels, panel height
   projects/<id>/papers/               the project's own copy of the paper's files
 ```
 

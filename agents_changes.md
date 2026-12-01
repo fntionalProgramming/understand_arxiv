@@ -368,3 +368,12 @@ Agents and branches (all start from `try/math`):
 - `TextField` is now a tab stop, and screen readers get its name. `Reader::tell_page` replaces `announce` and `announce_save`.
 - Choices: H1 to H12 in `decisions.md`. No crates were added.
 - Not verified: anything on screen or in a browser, VoiceOver, the real Trash, Show in Finder and a real menu key.
+
+## coder · try/phase-4 · Claude Code's terminal (Phase 4 Task 1)
+
+- The panel button or ⌃` opens a terminal that runs Claude Code in the project's folder. It covers the paper when it's made taller. It replaces the placeholder and ⌘J, and is never shown on Home. In the browser, it says "Claude Code needs the Mac app".
+- New on the Mac, without gpui types: `session.rs` (the process, the emulator and pasting) and `claude.rs` (finding and starting `claude`, and the instruction files it must not read). `terminal.rs` (states and input), `terminal_grid.rs` (drawing) and `terminal_keys.rs` use gpui. `terminal_web.rs` takes the place of `terminal.rs` in the browser.
+- `Reader::open_panel` opens the panel. `Reader::stop_terminal` runs whenever a project or window closes, and `session::stop_all` when the app quits. `Info` has `claude_started`, and `ViewState::panel_height` is optional. `main::bind_keys` has all the key bindings, and tests can use it.
+- Tests never run the real `claude`: under `cfg(test)`, `claude::search_path` is empty. `terminal::tests::fake_terminal` uses a script in a temporary folder.
+- Choices: C1 to C11 in `decisions.md`, and P17 is replaced. New crates: `alacritty_terminal` and `portable-pty`, only on the Mac.
+- Not verified: the real Claude Code, and anything on screen or in a browser.
