@@ -6,18 +6,22 @@
 //! papers/2402.08954v1/source.html             the HTML as fetched from arXiv
 //! papers/2402.08954v1/figures/<name>          figure bytes, downloaded once
 //! ```
+//!
+//! Projects are described in `projects.rs`.
 
 mod cache;
 mod markdown;
+mod projects;
 mod read;
 
-use std::{io, path::PathBuf};
+use std::{io, path::PathBuf, sync::Arc};
 
 use arxiv::{ArxivId, Metadata};
 use document::Document;
 
 pub use cache::Cache;
 pub use markdown::{FORMAT_VERSION, to_markdown};
+pub use projects::{Project, WorkStamp};
 pub use read::{FormatError, from_markdown};
 
 /// Everything stored about one paper version.
@@ -41,12 +45,24 @@ pub enum StoreError {
         #[source]
         source: FormatError,
     },
+    /// Broken, or written by a newer version of the app.
+    #[error("Can't open this project: {key} can't be read ({source})")]
+    Project {
+        key: String,
+        #[source]
+        source: serde_json::Error,
+    },
 }
 
 pub const CACHE_DIR: &str = "cache";
 
+#[derive(Clone)]
 pub struct Store {
     cache: Cache,
+    /// Set if this reads and writes a project's own copy of its paper.
+    project: Option<String>,
+    /// Held by everything that writes to a project.
+    lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Store {
@@ -68,6 +84,8 @@ impl Store {
     pub fn at(root: impl Into<PathBuf>) -> Self {
         Self {
             cache: Cache::at(root),
+            project: None,
+            lock: Arc::default(),
         }
     }
 
@@ -75,12 +93,29 @@ impl Store {
         &self.cache
     }
 
+    /// Where `key`, under `papers/`, is: in the shared folder or in the project's.
+    fn key(&self, key: String) -> String {
+        match &self.project {
+            Some(id) => format!("projects/{id}/{key}"),
+            None => key,
+        }
+    }
+
+    async fn put(&self, key: String, bytes: &[u8]) -> Result<(), StoreError> {
+        let Some(id) = &self.project else {
+            return self.cache.put(&key, bytes).await;
+        };
+        let _lock = self.lock.lock().await;
+        self.check_exists(id).await?;
+        self.cache.put(&self.key(key), bytes).await
+    }
+
     pub async fn has(&self, id: &ArxivId) -> bool {
-        self.cache.has(&paper_key(id)).await
+        self.cache.has(&self.key(paper_key(id))).await
     }
 
     pub async fn read(&self, id: &ArxivId) -> Result<Paper, StoreError> {
-        let key = paper_key(id);
+        let key = self.key(paper_key(id));
         let bytes = self
             .cache
             .get(&key)
@@ -95,17 +130,17 @@ impl Store {
 
     pub async fn write(&self, paper: &Paper) -> Result<(), StoreError> {
         let key = paper_key(&paper.meta.id);
-        self.cache.put(&key, to_markdown(paper).as_bytes()).await
+        self.put(key, to_markdown(paper).as_bytes()).await
     }
 
     /// The paper's HTML as fetched from arXiv, if it was kept.
     pub async fn read_source(&self, id: &ArxivId) -> Result<Option<String>, StoreError> {
-        let bytes = self.cache.get(&source_key(id)).await?;
+        let bytes = self.cache.get(&self.key(source_key(id))).await?;
         Ok(bytes.map(|b| String::from_utf8_lossy(&b).into_owned()))
     }
 
     pub async fn write_source(&self, id: &ArxivId, html: &str) -> Result<(), StoreError> {
-        self.cache.put(&source_key(id), html.as_bytes()).await
+        self.put(source_key(id), html.as_bytes()).await
     }
 
     pub async fn read_figure(
@@ -113,7 +148,7 @@ impl Store {
         id: &ArxivId,
         src: &str,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        self.cache.get(&figure_key(id, src)).await
+        self.cache.get(&self.key(figure_key(id, src))).await
     }
 
     pub async fn write_figure(
@@ -122,7 +157,7 @@ impl Store {
         src: &str,
         bytes: &[u8],
     ) -> Result<(), StoreError> {
-        self.cache.put(&figure_key(id, src), bytes).await
+        self.put(figure_key(id, src), bytes).await
     }
 }
 

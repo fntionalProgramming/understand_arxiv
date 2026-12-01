@@ -11,9 +11,11 @@ mod backend;
 use std::path::{Path, PathBuf};
 
 use crate::StoreError;
+pub(crate) use backend::Stamp;
 
 const LAYOUT: &str = "v1";
 
+#[derive(Clone)]
 pub struct Cache {
     root: PathBuf,
 }
@@ -40,10 +42,60 @@ impl Cache {
     }
 
     pub async fn put(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        self.put_stamped(key, bytes).await.map(drop)
+    }
+
+    /// Like [`put`](Self::put), with what [`stamp`](Self::stamp) returns until the next change.
+    pub(crate) async fn put_stamped(&self, key: &str, bytes: &[u8]) -> Result<Stamp, StoreError> {
         let (base, key) = self.entry(key);
         backend::put(&base, &key, bytes)
             .await
             .map_err(|source| StoreError::Cache { key, source })
+    }
+
+    /// Something that differs once anyone has changed the entry.
+    pub(crate) async fn stamp(&self, key: &str) -> Result<Stamp, StoreError> {
+        let (base, key) = self.entry(key);
+        backend::stamp(&base, &key)
+            .await
+            .map_err(|source| StoreError::Cache { key, source })
+    }
+
+    /// Every key under `prefix`, which ends in `/`.
+    pub(crate) async fn keys(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+        let (base, key) = self.entry(prefix);
+        let keys = backend::keys(&base, &key)
+            .await
+            .map_err(|source| StoreError::Cache {
+                key: key.clone(),
+                source,
+            })?;
+        // `key` is `prefix`, with the layout before it in the browser.
+        let layout = key.len() - prefix.len();
+        Ok(keys.iter().map(|k| k[layout..].to_string()).collect())
+    }
+
+    /// The size in bytes of everything under `prefix`, which ends in `/`.
+    pub(crate) async fn size(&self, prefix: &str) -> Result<u64, StoreError> {
+        let mut total = 0;
+        for key in self.keys(prefix).await? {
+            let (base, key) = self.entry(&key);
+            total += backend::size(&base, &key)
+                .await
+                .map_err(|source| StoreError::Cache { key, source })?;
+        }
+        Ok(total)
+    }
+
+    /// Copies one entry.
+    pub(crate) async fn copy(&self, from: &str, to: &str) -> Result<(), StoreError> {
+        match self.get(from).await? {
+            Some(bytes) => self.put(to, &bytes).await,
+            None => Err(StoreError::Cache {
+                key: from.into(),
+                source: std::io::ErrorKind::NotFound.into(),
+            }),
+        }
     }
 
     /// Where `key` lives: natively in the layout folder; in the browser the database keeps the

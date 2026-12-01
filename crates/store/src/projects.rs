@@ -1,0 +1,407 @@
+//! Projects: one folder each, under these keys. The other files hold everything before
+//! `project.json` is written, so a folder without it is an unfinished copy, not a project.
+//!
+//! ```text
+//! projects/<id>/project.json       name, description, last opened, size
+//! projects/<id>/document.json      the user's work
+//! projects/<id>/view.json          zoom, scroll, open panels
+//! projects/<id>/papers/…           its own copy of the paper, laid out like papers/
+//! ```
+//!
+//! A project whose files can't be read is never written to.
+
+use std::io;
+
+use arxiv::{ArxivId, Metadata};
+use project::{Info, ViewState, Work};
+use serde::{Serialize, de::DeserializeOwned};
+
+use crate::{Store, StoreError, cache::Stamp, paper_key, stem};
+
+const INFO: &str = "project.json";
+const WORK: &str = "document.json";
+const VIEW: &str = "view.json";
+
+/// A project as it was read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Project {
+    pub id: String,
+    pub info: Info,
+    pub work: Work,
+    pub on_disk: WorkStamp,
+    pub view: ViewState,
+}
+
+/// Which `document.json` was last read or written: its date on the Mac, its contents in the
+/// browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkStamp(Stamp);
+
+/// The folder of a project, or the file `name` in it.
+fn key(id: &str, name: &str) -> String {
+    format!("projects/{id}/{name}")
+}
+
+impl Store {
+    /// The project's own copy of its paper. Writing to it fails once the project is gone.
+    pub fn project_papers(&self, id: &str) -> Store {
+        Store {
+            project: Some(id.into()),
+            ..self.clone()
+        }
+    }
+
+    /// Every project's id, with its details or why it can't be opened; the last opened first.
+    pub async fn projects(&self) -> Result<Vec<(String, Result<Info, StoreError>)>, StoreError> {
+        let mut projects = Vec::new();
+        for id in self.project_ids().await? {
+            let info = self.read_project(&id).await.map(|project| project.info);
+            projects.push((id, info));
+        }
+        projects.sort_by_key(|(_, info)| {
+            std::cmp::Reverse(info.as_ref().map_or(0, |info| info.last_opened))
+        });
+        Ok(projects)
+    }
+
+    async fn project_ids(&self) -> Result<Vec<String>, StoreError> {
+        let keys = self.cache.keys("projects/").await?;
+        let id = |key: &String| {
+            let id = key.strip_prefix("projects/")?.strip_suffix(INFO)?;
+            let id = id.strip_suffix('/')?;
+            (!id.contains('/')).then(|| id.to_string())
+        };
+        Ok(keys.iter().filter_map(id).collect())
+    }
+
+    /// The most recently opened project for exactly this version of a paper. Its work may still
+    /// turn out to be unreadable.
+    pub async fn latest_project(&self, paper: &ArxivId) -> Result<Option<String>, StoreError> {
+        let mut latest = None;
+        for id in self.project_ids().await? {
+            if let Ok(info) = self.read_json::<Info>(&key(&id, INFO)).await
+                && info.arxiv_id == paper.to_string()
+            {
+                latest = latest.max(Some((info.last_opened, id)));
+            }
+        }
+        Ok(latest.map(|(_, id)| id))
+    }
+
+    pub async fn read_project(&self, id: &str) -> Result<Project, StoreError> {
+        let info = self.read_json(&key(id, INFO)).await?;
+        let (work, on_disk) = self.read_work(id).await?;
+        let view = if self.cache.has(&key(id, VIEW)).await {
+            self.read_json(&key(id, VIEW)).await?
+        } else {
+            ViewState::default()
+        };
+        Ok(Project {
+            id: id.into(),
+            info,
+            work,
+            on_disk,
+            view,
+        })
+    }
+
+    /// Makes a project for a paper that is in `papers/`, from a copy of it. An empty `name`
+    /// becomes the paper's title. Returns the new project's id. `now` is in ms since 1970.
+    pub async fn create_project(
+        &self,
+        paper: &Metadata,
+        name: &str,
+        description: &str,
+        now: u64,
+    ) -> Result<String, StoreError> {
+        let _lock = self.lock.lock().await;
+        let id = self.new_id(&stem(&paper.id), now).await?;
+        let mut files = self
+            .cache
+            .keys(&format!("papers/{}/", stem(&paper.id)))
+            .await?;
+        files.push(paper_key(&paper.id));
+        for file in files {
+            self.cache.copy(&file, &key(&id, &file)).await?;
+        }
+        self.write_json(&key(&id, WORK), &Work::default()).await?;
+        let name = if name.is_empty() { &paper.title } else { name };
+        let info = Info {
+            name: name.into(),
+            description: description.into(),
+            title: paper.title.clone(),
+            arxiv_id: paper.id.to_string(),
+            last_opened: now,
+            size: None,
+        };
+        self.write_json(&key(&id, INFO), &info).await?;
+        Ok(id)
+    }
+
+    /// An id that no project or unfinished copy has.
+    async fn new_id(&self, stem: &str, mut now: u64) -> Result<String, StoreError> {
+        loop {
+            let id = format!("{stem}-{now}");
+            if self.cache.keys(&key(&id, "")).await?.is_empty() {
+                return Ok(id);
+            }
+            now += 1;
+        }
+    }
+
+    /// Changes a project's details (its name, description or last opened date).
+    pub async fn update_project(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Info),
+    ) -> Result<Info, StoreError> {
+        let _lock = self.lock.lock().await;
+        self.change_info(id, change).await
+    }
+
+    /// Computes the size of a project's folder and keeps it in the project's details.
+    pub async fn refresh_size(&self, id: &str) -> Result<Info, StoreError> {
+        let _lock = self.lock.lock().await;
+        let size = self.cache.size(&key(id, "")).await?;
+        self.change_info(id, |info| info.size = Some(size)).await
+    }
+
+    async fn change_info(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Info),
+    ) -> Result<Info, StoreError> {
+        // Reads the other files too, because nothing is written if one of them is unreadable.
+        let before = self.read_project(id).await?.info;
+        let mut info = before.clone();
+        change(&mut info);
+        if info != before {
+            self.write_json(&key(id, INFO), &info).await?;
+        }
+        Ok(info)
+    }
+
+    /// Copies a project, named "… copy". Returns the copy's id.
+    pub async fn duplicate_project(&self, id: &str, now: u64) -> Result<String, StoreError> {
+        let _lock = self.lock.lock().await;
+        let mut info = self.read_project(id).await?.info;
+        info.name.push_str(" copy");
+        let copy = self.new_id(&info.arxiv_id.replace('/', "_"), now).await?;
+        let from = key(id, "");
+        for file in self.cache.keys(&from).await? {
+            let name = &file[from.len()..];
+            if name != INFO {
+                self.cache.copy(&file, &key(&copy, name)).await?;
+            }
+        }
+        self.write_json(&key(&copy, INFO), &info).await?;
+        Ok(copy)
+    }
+
+    /// The project's work, and which file it came from.
+    pub async fn read_work(&self, id: &str) -> Result<(Work, WorkStamp), StoreError> {
+        let key = key(id, WORK);
+        // Before the contents: a change between the two is then noticed later, not missed.
+        let on_disk = WorkStamp(self.cache.stamp(&key).await?);
+        Ok((self.read_json(&key).await?, on_disk))
+    }
+
+    /// The project's work, if anyone changed the file since it was `known`.
+    pub async fn changed_work(
+        &self,
+        id: &str,
+        known: &WorkStamp,
+    ) -> Result<Option<(Work, WorkStamp)>, StoreError> {
+        if self.cache.stamp(&key(id, WORK)).await? == known.0 {
+            return Ok(None);
+        }
+        self.read_work(id).await.map(Some)
+    }
+
+    pub async fn write_work(&self, id: &str, work: &Work) -> Result<WorkStamp, StoreError> {
+        let _lock = self.lock.lock().await;
+        self.check_exists(id).await?;
+        self.write_json(&key(id, WORK), work).await.map(WorkStamp)
+    }
+
+    pub async fn write_view(&self, id: &str, view: &ViewState) -> Result<(), StoreError> {
+        let _lock = self.lock.lock().await;
+        self.check_exists(id).await?;
+        self.write_json(&key(id, VIEW), view).await.map(drop)
+    }
+
+    /// Fails if the project is gone, so a late write can't bring back part of its folder.
+    pub(crate) async fn check_exists(&self, id: &str) -> Result<(), StoreError> {
+        let key = key(id, INFO);
+        if self.cache.has(&key).await {
+            return Ok(());
+        }
+        Err(StoreError::Cache {
+            key,
+            source: io::ErrorKind::NotFound.into(),
+        })
+    }
+
+    async fn read_json<T: DeserializeOwned>(&self, key: &str) -> Result<T, StoreError> {
+        let bytes = self.cache.get(key).await?;
+        let bytes = bytes.ok_or_else(|| StoreError::Cache {
+            key: key.into(),
+            source: io::ErrorKind::NotFound.into(),
+        })?;
+        serde_json::from_slice(&bytes).map_err(|source| StoreError::Project {
+            key: key.into(),
+            source,
+        })
+    }
+
+    async fn write_json(&self, key: &str, value: &impl Serialize) -> Result<Stamp, StoreError> {
+        let json = serde_json::to_vec_pretty(value).map_err(|source| StoreError::Project {
+            key: key.into(),
+            source,
+        })?;
+        self.cache.put_stamped(key, &json).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use document::{Anchor, Annotation, Color, Document, Mark};
+    use pollster::block_on;
+    use std::fs;
+
+    const FIGURE: &str = "https://arxiv.org/html/a.png";
+
+    /// A store in a temporary folder, with one saved paper.
+    fn with_paper(name: &str) -> (Store, Metadata) {
+        let dir =
+            std::env::temp_dir().join(format!("arxiv-projects-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Store::at(dir);
+        let meta = Metadata {
+            id: arxiv::parse_id("math/0601001v1").unwrap(),
+            title: "A paper".into(),
+            authors: vec![],
+            abstract_text: String::new(),
+            categories: vec![],
+            published: String::new(),
+            updated: String::new(),
+        };
+        let paper = crate::Paper {
+            meta: meta.clone(),
+            doc: Document::default(),
+        };
+        block_on(async {
+            store.write(&paper).await.unwrap();
+            store.write_figure(&meta.id, FIGURE, b"png").await.unwrap();
+        });
+        (store, meta)
+    }
+
+    fn work() -> Work {
+        let at = |offset| Anchor {
+            block: "S1.p1".into(),
+            offset,
+        };
+        Work {
+            annotations: vec![Annotation {
+                id: 1,
+                from: at(0),
+                to: at(4),
+                mark: Mark::Underline,
+                color: Color::Blue,
+                note: Some("why".into()),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_project_keeps_its_own_paper_work_and_details() {
+        let (store, meta) = with_paper("create");
+        block_on(async {
+            let id = store.create_project(&meta, "", "Why", 5).await.unwrap();
+            let papers = store.project_papers(&id);
+            assert_eq!(papers.read(&meta.id).await.unwrap().meta, meta);
+            let figure = papers.read_figure(&meta.id, FIGURE).await.unwrap();
+            assert_eq!(figure.as_deref(), Some(b"png".as_slice()));
+
+            store.write_work(&id, &work()).await.unwrap();
+            let view = ViewState {
+                zoom: 1.5,
+                ..ViewState::default()
+            };
+            store.write_view(&id, &view).await.unwrap();
+            store
+                .update_project(&id, |info| info.name = "Renamed".into())
+                .await
+                .unwrap();
+            let project = store.read_project(&id).await.unwrap();
+            assert_eq!((project.work, project.view), (work(), view));
+            assert_eq!(project.info.name, "Renamed");
+            assert_eq!(project.info.description, "Why");
+            assert_eq!(project.info.title, "A paper");
+        });
+        fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[test]
+    fn the_size_is_the_sum_of_the_folders_files() {
+        let (store, meta) = with_paper("size");
+        block_on(async {
+            let id = store.create_project(&meta, "", "", 5).await.unwrap();
+            let before = store.cache.size(&key(&id, "")).await.unwrap();
+            let size = store.refresh_size(&id).await.unwrap().size;
+            assert_eq!(size, Some(before));
+            store.write_work(&id, &work()).await.unwrap();
+            assert!(store.refresh_size(&id).await.unwrap().size > size);
+        });
+        fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[test]
+    fn a_duplicate_is_separate_and_the_last_opened_project_is_used() {
+        let (store, meta) = with_paper("duplicate");
+        block_on(async {
+            let id = store.create_project(&meta, "Mine", "", 5).await.unwrap();
+            store.write_work(&id, &work()).await.unwrap();
+            let copy = store.duplicate_project(&id, 5).await.unwrap();
+            store.write_work(&id, &Work::default()).await.unwrap();
+            let read = store.read_project(&copy).await.unwrap();
+            assert_eq!((read.info.name.as_str(), read.work), ("Mine copy", work()));
+            assert!(store.project_papers(&copy).has(&meta.id).await);
+
+            for (project, now) in [(&id, 8), (&copy, 7)] {
+                store
+                    .update_project(project, |info| info.last_opened = now)
+                    .await
+                    .unwrap();
+            }
+            let listed = store.projects().await.unwrap();
+            assert_eq!([&listed[0].0, &listed[1].0], [&id, &copy]);
+            assert_eq!(store.latest_project(&meta.id).await.unwrap(), Some(id));
+            let other = meta.id.with_version(2);
+            assert_eq!(store.latest_project(&other).await.unwrap(), None);
+        });
+        fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+
+    #[test]
+    fn a_project_from_a_newer_app_is_listed_but_never_opened_or_changed() {
+        let (store, meta) = with_paper("newer");
+        block_on(async {
+            let id = store.create_project(&meta, "", "", 5).await.unwrap();
+            let newer = br#"{"annotations": [], "arrows": []}"#;
+            store.cache.put(&key(&id, WORK), newer).await.unwrap();
+            let before = store.cache.get(&key(&id, INFO)).await.unwrap();
+
+            assert!(store.read_project(&id).await.is_err());
+            assert!(store.update_project(&id, |i| i.name.clear()).await.is_err());
+            assert!(store.refresh_size(&id).await.is_err());
+            assert!(store.duplicate_project(&id, 5).await.is_err());
+            assert_eq!(store.cache.get(&key(&id, INFO)).await.unwrap(), before);
+            let listed = store.projects().await.unwrap();
+            assert!(listed.len() == 1 && listed[0].0 == id && listed[0].1.is_err());
+        });
+        fs::remove_dir_all(store.cache().root()).unwrap();
+    }
+}
